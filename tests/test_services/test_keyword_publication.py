@@ -46,6 +46,8 @@ from recall.services.coordinator import (
     capture_path,
     commit_prepared_raw_sources,
     observe_path,
+    persist_prepared_inventory,
+    prepare_raw_cycle,
     prepare_raw_sources,
 )
 from recall.services.daemon import run_startup_fts_sidecar_sync
@@ -412,11 +414,20 @@ def test_req_fts_sidecar_018_locked_sidecar_commits_raw_turn_and_defers_keyword_
 ) -> None:
     server = lane.server
     sidecar = sidecar_path(server._config.data_dir)
+
+    def scan(conn: duckdb.DuckDBPyConnection) -> None:
+        generation = None
+        for item in prepare_raw_cycle(server._config):
+            generation, _ = persist_prepared_inventory(item, generation, conn=conn)
+
+    server._database.call("fixture:inventory", scan)
     assert sidecar.exists()
     assert server._database.call(
         "fixture", lambda conn: conn.execute("SELECT COUNT(*) FROM fts_sidecar_pending").fetchone()
     ) == (0,)
-    assert _reconciliation(lane).get("keyword_publish_error") is None
+    before = _reconciliation(lane)
+    assert before["keyword_search_state"] == "ready"
+    assert before["keyword_publish_error"] is None
     deferrals = _counter(recorder, "keyword_publish_deferrals")
 
     with _exclusive_lock(sidecar):
@@ -445,7 +456,10 @@ def test_req_fts_sidecar_018_locked_sidecar_commits_raw_turn_and_defers_keyword_
         )
         assert pending is not None and pending[0] > 0
         assert _counter(recorder, "keyword_publish_deferrals") == deferrals + 1
-        assert _reconciliation(lane)["keyword_publish_error"] is not None
+        held = _reconciliation(lane)
+        assert held["keyword_publish_error"] is not None
+        assert held["keyword_search_state"] == "unready"
+        assert held["keyword_search_ready"] is False
 
     server._keyword_gate.due_at = 0.0
     server._next_fts_repair_at = 0.0
@@ -456,7 +470,9 @@ def test_req_fts_sidecar_018_locked_sidecar_commits_raw_turn_and_defers_keyword_
     assert server._database.call(
         "fixture", lambda conn: conn.execute("SELECT COUNT(*) FROM fts_sidecar_pending").fetchone()
     ) == (0,)
-    assert _reconciliation(lane)["keyword_publish_error"] is None
+    released = _reconciliation(lane)
+    assert released["keyword_publish_error"] is None
+    assert released["keyword_search_state"] == "ready"
 
 
 @dataclass

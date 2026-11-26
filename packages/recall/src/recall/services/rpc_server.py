@@ -32,7 +32,11 @@ import duckdb
 from pydantic import ValidationError
 
 from recall.core.config import AppConfig, create_private_dir
-from recall.core.daemon_status import StorageMaintenanceStatus, WriteAdmissionStatus
+from recall.core.daemon_status import (
+    KeywordSearchState,
+    StorageMaintenanceStatus,
+    WriteAdmissionStatus,
+)
 from recall.core.host_text import HostMessage
 from recall.core.read_cancellation import ReadCancelled
 from recall.core.repair_state import PublicationRole
@@ -3479,22 +3483,40 @@ class RpcServer:
                 and row["scan_started_at"] >= self._process_started_at
             )
         walked_since_start = all(row["scan_current_process"] for row in coverage["coverage"])
-        observed = observation_stable and walked_since_start and noticed_pending == 0
-        raw_indexing_ready = coverage["raw_indexing_ready"] and observed
+        writes_observed = observation_stable and noticed_pending == 0
+        raw_indexing_ready = (
+            coverage["raw_indexing_ready"] and walked_since_start and writes_observed
+        )
+        keyword_catalog_ready = coverage["keyword_search_ready"]
+        keyword_read_error = self._keyword_read_gate.error
+        keyword_publish_error = self._keyword_gate.error
+        keyword_publication_blocked = (
+            not keyword_catalog_ready and keyword_publish_error is not None
+        )
+        keyword_coverage_sound = (
+            coverage["catalog_scan_complete"]
+            and walked_since_start
+            and not self._keyword_dirty
+            and self._fts_repair_error is None
+            and keyword_read_error is None
+            and not self._keyword_sync_owed
+            and not self._keyword_startup_failed
+            and not keyword_publication_blocked
+        )
+        if not keyword_coverage_sound:
+            keyword_search_state = KeywordSearchState.UNREADY
+        elif writes_observed and keyword_catalog_ready:
+            keyword_search_state = KeywordSearchState.READY
+        else:
+            keyword_search_state = KeywordSearchState.RECENT_WRITES
         reconciliation: ReconciliationStatus = {
             **coverage,
             "noticed_pending": noticed_pending,
             "raw_indexing_ready": raw_indexing_ready,
-            "keyword_search_ready": coverage["keyword_search_ready"]
-            and observed
-            and not self._keyword_dirty
-            and self._fts_repair_error is None
-            and self._keyword_read_gate.error is None
-            and not self._keyword_sync_owed
-            and not self._keyword_startup_failed,
-            "keyword_repair_error": self._fts_repair_error
-            or _optional_text(self._keyword_read_gate.error),
-            "keyword_publish_error": _optional_text(self._keyword_gate.error),
+            "keyword_search_ready": keyword_search_state is KeywordSearchState.READY,
+            "keyword_search_state": keyword_search_state,
+            "keyword_repair_error": self._fts_repair_error or _optional_text(keyword_read_error),
+            "keyword_publish_error": _optional_text(keyword_publish_error),
             "paused": is_paused(self._config),
             "runtime_mode": "watch" if self._runtime_watch else "poll",
             "rpc_ready": self._server is not None,

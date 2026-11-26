@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Literal, TypedDict
 
 from recall.core.types import DaemonMode, RunKind, SchedulerKind
@@ -35,6 +36,14 @@ class RecoveryProgress(TypedDict):
 
 
 RecoveryState = Literal["running", "stalled", "interrupted", "stale"]
+
+
+class KeywordSearchState(StrEnum):
+    """Keyword readiness as observed by the daemon."""
+
+    READY = "ready"
+    RECENT_WRITES = "recent_writes"
+    UNREADY = "unready"
 
 
 class RecoveryStatus(TypedDict):
@@ -292,6 +301,7 @@ class ReconciliationStatus(ReconciliationCoverage):
     """
 
     noticed_pending: int
+    keyword_search_state: KeywordSearchState
     keyword_repair_error: str | None
     # The last deferred keyword publication's cause, until a publication or
     # repair succeeds (REQ-FTS-SIDECAR-006).
