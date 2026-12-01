@@ -139,3 +139,41 @@ def test_periodic_inventory_finds_changes_without_notifications(
     assert inventory() == expected
     scope = DiscoveryScope.build(parser)
     assert scope.revalidate()
+
+
+def test_inventory_lists_each_directory_once(tmp_path: Path, monkeypatch) -> None:
+    for day in ("01", "02"):
+        (tmp_path / day).mkdir()
+        (tmp_path / day / f"rollout-{day}.jsonl").write_text("{}\n")
+    parser = CodexParser(roots=(tmp_path,))
+    scandir = os.scandir
+    listed = []
+
+    def count(path):
+        listed.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", count)
+    events = list(iter_inventory_batches(parser, tmp_path, clock=lambda: 1.0))
+    captures = [
+        item.source_path
+        for event in events
+        if isinstance(event, InventoryBatch)
+        for item in event.files
+    ]
+    assert sorted(captures) == [
+        str(tmp_path / day / f"rollout-{day}.jsonl") for day in ("01", "02")
+    ]
+    assert sorted(listed) == sorted({tmp_path, tmp_path / "01", tmp_path / "02"})
+
+
+def test_plain_representation_appearing_after_listing_fails_revalidation(tmp_path: Path):
+    compressed = tmp_path / "rollout-history.jsonl.zst"
+    compressed.write_bytes(b"compressed representation")
+    scope = DiscoveryScope.build(CodexParser(roots=(tmp_path,)))
+    (tmp_path / "rollout-history.jsonl").write_text("{}\n")
+    # The listing predates the plain file, so it still selects the compressed
+    # bytes; revalidation is what reports that the selection is stale.
+    assert [item.physical for item in scope.iter_observations()] == [compressed]
+    assert not scope.revalidate()
+    assert any("directory changed during scan" in failure for failure in scope.failures)

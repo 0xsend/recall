@@ -80,6 +80,10 @@ class FileObservation:
     root: Path
     physical: Path
     status: os.stat_result
+    # True when the file came from a scope directory's listing, so
+    # `revalidate` covers a sibling that appears after selection. A file link
+    # target's parent may lie outside the scope, so nothing covers it.
+    listed: bool
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,12 @@ class DiscoveryScope:
         self.failures: list[str] = []
         self.failure_count = 0
         self.examined_entries = 0
+        # Transcript entries from each directory's build listing. The first
+        # iteration of a directory consumes them, so a stat a DirEntry caches
+        # never serves a later iteration; later ones list the directory again.
+        # `revalidate` compares directory mtimes, so a complete scan proves the
+        # consumed listing was still the directory's membership.
+        self._unread: dict[Path, list[os.DirEntry[str]]] = {}
         self._cancelled = cancelled or _CANCELLED.get()
         self._exhausted = False
         self.source_wide = False
@@ -262,6 +272,9 @@ class DiscoveryScope:
         if entries is None:
             return
         self.directories[path] = Directory(path, root, _identity(status), parent, entrance or path)
+        self._unread[path] = [
+            entry for entry in entries if transcript_name_matches(entry.name, self.pattern)
+        ]
         for entry in entries:
             if self._stopped(root):
                 return
@@ -357,20 +370,25 @@ class DiscoveryScope:
     def iter_observations(self, root: Path | None = None) -> Iterator[FileObservation]:
         """Stream selected physical files with their directory-entry metadata.
 
-        Metadata is local to this iteration, never cached between scans: an
-        append need not change its parent directory's timestamps.
+        A directory's first iteration reuses the listing taken when the scope
+        was built. Metadata is local to this iteration, never cached between
+        scans: an append need not change its parent directory's timestamps.
         """
         for directory in self.directories.values():
             if root is not None and directory.root != root:
                 continue
-            entries = self._entries(directory.path, directory.root)
+            entries = self._unread.pop(directory.path, None)
             if entries is None:
-                continue
+                listing = self._entries(directory.path, directory.root)
+                if listing is None:
+                    continue
+                entries = [
+                    entry for entry in listing if transcript_name_matches(entry.name, self.pattern)
+                ]
+            listed = frozenset(entry.name for entry in entries)
             for entry in entries:
                 if self._stopped(directory.root):
                     return
-                if not transcript_name_matches(entry.name, self.pattern):
-                    continue
                 try:
                     status = entry.stat(follow_symlinks=False)
                 except OSError as error:
@@ -383,7 +401,9 @@ class DiscoveryScope:
                     path = physical
                     if entry.name.endswith(".jsonl.zst"):
                         path = plain_transcript_path(physical)
-                        selected = transcript_file(physical)
+                        # A plain sibling absent from the listing cannot be
+                        # selected; one that appears later fails revalidation.
+                        selected = transcript_file(physical) if path.name in listed else physical
                         if selected != physical:
                             selected.stat()
                             continue
@@ -396,7 +416,7 @@ class DiscoveryScope:
                     continue
                 linked_root = self.file_links.get(path)
                 if linked_root is None or directory.root <= linked_root:
-                    yield FileObservation(path, directory.root, physical, status)
+                    yield FileObservation(path, directory.root, physical, status, listed=True)
         for path, linked_root in sorted(self.file_links.items()):
             owner = self.owner(path)
             assert owner is not None
@@ -415,7 +435,7 @@ class DiscoveryScope:
                 except OSError as error:
                     self.fail(linked_root, error)
                     continue
-                yield FileObservation(path, owner, physical, status)
+                yield FileObservation(path, owner, physical, status, listed=False)
 
     def revalidate(self) -> bool:
         for spelling, canonical in self.root_spellings:
