@@ -275,3 +275,33 @@ def test_long_roots_preserve_failure_reasons_within_the_diagnostic_bound(tmp_pat
     assert "source=claude_code" in limited.failures[0]
     assert "root=" in limited.failures[0]
     assert len(limited.failures[0]) <= 256
+
+
+def test_every_source_scope_is_reused_across_a_full_capture_pass(tmp_path, monkeypatch) -> None:
+    """A watch capture resolves every source's scope in turn; none may evict another."""
+    import recall.parsers.discovery as discovery
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(discovery, "_SCOPE_CACHE", {})
+    parsers = all_parsers()
+    assert len(parsers) == len(Source)
+
+    first = [discovery.current_scope(parser) for parser in parsers]
+    second = [discovery.current_scope(parser) for parser in parsers]
+
+    assert all(again is scope for again, scope in zip(second, first, strict=True))
+
+
+def test_changed_roots_for_a_source_replace_its_cached_scope(tmp_path, monkeypatch) -> None:
+    import recall.parsers.discovery as discovery
+
+    monkeypatch.setattr(discovery, "_SCOPE_CACHE", {})
+
+    old = ClaudeCodeParser(roots=(tmp_path / "old",))
+    moved = ClaudeCodeParser(roots=(tmp_path / "moved",))
+
+    stale = discovery.current_scope(old)
+    fresh = discovery.current_scope(moved)
+
+    assert fresh is not stale
+    assert fresh.roots == ((tmp_path / "moved").resolve(),)

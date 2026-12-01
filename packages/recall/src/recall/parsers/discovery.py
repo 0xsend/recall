@@ -6,7 +6,6 @@ import logging
 import os
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -33,7 +32,6 @@ SCAN_ENTRY_LIMIT = 2_000_000
 DIAGNOSTIC_LIMIT = 32
 DETAIL_LIMIT = 256
 DELEGATED_WATCH_LIMIT = 1_024
-_SCOPE_CACHE_LIMIT = 5
 _SCOPE_MAX_AGE_SECONDS = 30.0
 _CANCELLED: ContextVar[Callable[[], bool]] = ContextVar(
     "discovery_cancelled", default=lambda: False
@@ -50,9 +48,9 @@ def discovery_cancellation(cancelled: Callable[[], bool]) -> Iterator[None]:
 
 
 _SCOPE_LOCK = threading.Lock()
-_SCOPE_CACHE: OrderedDict[tuple[str, str, tuple[Path, ...]], tuple[float, DiscoveryScope]] = (
-    OrderedDict()
-)
+# One entry per source: every capture walks all sources in turn, so a cache
+# smaller than the source set evicts each entry before its next use.
+_SCOPE_CACHE: dict[str, tuple[tuple[str, tuple[Path, ...]], float, DiscoveryScope]] = {}
 
 
 class DiscoveryFacts(Protocol):
@@ -202,12 +200,12 @@ class DiscoveryScope:
             spelling = next(raw for raw, canonical in scope.root_spellings if canonical == root)
             scope._visit(root, root, 0, top=True, entrance=spelling)
         if scope.source_wide:
-            key = (source, parser.file_pattern, tuple(raw_roots))
             with _SCOPE_LOCK:
-                _SCOPE_CACHE[key] = (time.monotonic(), scope)
-                _SCOPE_CACHE.move_to_end(key)
-                while len(_SCOPE_CACHE) > _SCOPE_CACHE_LIMIT:
-                    _SCOPE_CACHE.popitem(last=False)
+                _SCOPE_CACHE[source] = (
+                    (parser.file_pattern, tuple(raw_roots)),
+                    time.monotonic(),
+                    scope,
+                )
         return scope
 
     def _entries(self, path: Path, root: Path) -> list[os.DirEntry[str]] | None:
@@ -470,11 +468,14 @@ def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> Disco
     """
     roots = parser.default_roots() if parser.roots is None else parser.roots
     source = str(getattr(parser.source, "value", parser.source))
-    key = (source, parser.file_pattern, tuple(roots))
     with _SCOPE_LOCK:
-        cached = _SCOPE_CACHE.get(key)
-    if cached is not None and time.monotonic() - cached[0] < _SCOPE_MAX_AGE_SECONDS:
-        scope = cached[1]
+        cached = _SCOPE_CACHE.get(source)
+    if (
+        cached is not None
+        and cached[0] == (parser.file_pattern, tuple(roots))
+        and time.monotonic() - cached[1] < _SCOPE_MAX_AGE_SECONDS
+    ):
+        scope = cached[2]
         if path is None:
             return scope
         try:
