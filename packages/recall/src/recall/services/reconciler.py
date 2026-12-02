@@ -393,8 +393,9 @@ def iter_inventory_batches(
             if not isinstance(observation, SpecialEntry):
                 # A plain sibling can supersede compressed bytes even when its
                 # parent is outside the directory scope behind a file link.
+                # Within a listed directory, revalidation reports that sibling.
                 physical = item.physical
-                if str(physical).endswith(".jsonl.zst"):
+                if not item.listed and str(physical).endswith(".jsonl.zst"):
                     physical = transcript_file(item.path)
                 after = physical.stat()
                 status = item.status
