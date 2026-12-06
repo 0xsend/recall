@@ -3995,9 +3995,11 @@ The daemon must reconcile filesystem discovery, live session state, indexing, an
   File-link exceptions retain encountered-name eligibility without admitting their
   siblings. Sidecars belong beside the resolved transcript. Captured directory
   identities and link topology are revalidated before absence settles; a mutation
-  leaves coverage incomplete and periodic inventory retries. Incomplete scans may
-  admit content but cannot transfer old ownership or finalize absence. Complete
-  scans reconcile catalog membership in pages, including formerly configured roots;
+  leaves coverage incomplete and periodic inventory retries. A plain Codex
+  representation absent beside a compressed rollout in the listing is checked
+  by name before coverage settles, including when directory timestamps match.
+  Incomplete scans may admit content but cannot transfer old ownership or finalize
+  absence. Complete scans reconcile catalog membership in pages, including formerly configured roots;
   losing the final route marks the file missing even if its target still exists,
   without deleting history or invoking physical-move proof. Retained/reassigned
   targets preserve generations, IDs, cursors and equivalent derived rows. REQ-INDEX-027
@@ -4009,9 +4011,10 @@ The daemon must reconcile filesystem discovery, live session state, indexing, an
   to 128 and never exceed 256. Cancellation is checked between entries/batches;
   diagnostics retain at most 32 samples of at most 256 characters and name source,
   root and exceeded limit. Checks: `test_source_roots.py`, `test_reconciler.py`,
-  `test_moves.py`, `test_reconciliation_public.py`. Populated resource floors remain
-  required. **[RISK-HIGH — public discovery/coverage]** Human approved #151 plan
-  revision 1 and the source-path schema amendment on 2026-10-23; normalization and
+  `test_moves.py`, `test_reconciliation_public.py`, and
+  `test_plain_representation_appearing_after_listing_fails_revalidation`.
+  Populated resource floors remain required. **[RISK-HIGH — public discovery/coverage]**
+  Human approved #151 plan revision 1 and the source-path schema amendment on 2026-10-23; normalization and
   historical repair remain outside this change.
 
 - `REQ-LIVE-015`: Watch routing uses canonical component membership and configured

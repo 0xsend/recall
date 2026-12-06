@@ -142,9 +142,10 @@ def test_periodic_inventory_finds_changes_without_notifications(
 
 
 def test_inventory_lists_each_directory_once(tmp_path: Path, monkeypatch) -> None:
-    for day in ("01", "02"):
-        (tmp_path / day).mkdir()
-        (tmp_path / day / f"rollout-{day}.jsonl").write_text("{}\n")
+    (tmp_path / "01").mkdir()
+    (tmp_path / "02").mkdir()
+    (tmp_path / "01" / "rollout-01.jsonl").write_text("{}\n")
+    (tmp_path / "02" / "rollout-02.jsonl.zst").write_bytes(b"compressed representation")
     parser = CodexParser(roots=(tmp_path,))
     scandir = os.scandir
     listed = []
@@ -167,13 +168,31 @@ def test_inventory_lists_each_directory_once(tmp_path: Path, monkeypatch) -> Non
     assert sorted(listed) == sorted({tmp_path, tmp_path / "01", tmp_path / "02"})
 
 
-def test_plain_representation_appearing_after_listing_fails_revalidation(tmp_path: Path):
-    compressed = tmp_path / "rollout-history.jsonl.zst"
+def test_plain_representation_appearing_after_listing_fails_revalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    compressed = root / "rollout-history.jsonl.zst"
+    plain = root / "rollout-history.jsonl"
     compressed.write_bytes(b"compressed representation")
-    scope = DiscoveryScope.build(CodexParser(roots=(tmp_path,)))
-    (tmp_path / "rollout-history.jsonl").write_text("{}\n")
+    directory_status = root.stat()
+    stat = Path.stat
+
+    def same_tick(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == root:
+            return directory_status
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", same_tick)
+    parser = CodexParser(roots=(root,))
+    scope = DiscoveryScope.build(parser)
+    plain.write_text("{}\n")
     # The listing predates the plain file, so it still selects the compressed
     # bytes; revalidation is what reports that the selection is stale.
     assert [item.physical for item in scope.iter_observations()] == [compressed]
     assert not scope.revalidate()
     assert any("directory changed during scan" in failure for failure in scope.failures)
+
+    fresh = DiscoveryScope.build(parser)
+    assert [item.physical for item in fresh.iter_observations()] == [plain]
+    assert fresh.revalidate()

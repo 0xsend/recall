@@ -27,11 +27,17 @@ def transcript_identity(path: Path) -> Path:
         return plain
 
 
+def plain_transcript_name(name: str) -> str:
+    if name.endswith(".jsonl.zst") and transcript_name_matches(name, CODEX_PATTERN):
+        return name.removesuffix(".zst")
+    return name
+
+
 def plain_transcript_path(path: Path) -> Path:
     """The lexical identity, for directory walkers that already resolved aliases."""
-    if path.name.endswith(".jsonl.zst") and transcript_name_matches(path.name, CODEX_PATTERN):
-        return path.with_suffix("")
-    return path
+    name = path.name
+    plain = plain_transcript_name(name)
+    return path if plain == name else path.with_name(plain)
 
 
 def transcript_file(path: Path) -> Path:
