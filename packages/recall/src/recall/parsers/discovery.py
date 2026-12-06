@@ -15,6 +15,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import Protocol
 
 from recall.core.transcripts import (
+    plain_transcript_name,
     plain_transcript_path,
     transcript_file,
     transcript_identity,
@@ -110,9 +111,9 @@ def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
 class DiscoveryScope:
     """One source scan owns directory membership, limits, and traversal failures.
 
-    Ordinary files are streamed, never retained. Directory ownership and bounded
-    file-link exceptions establish canonical membership before captures are emitted.
-    A failed scope can admit observed content but cannot prove absence.
+    Directory ownership and bounded file-link exceptions establish canonical
+    membership before captures are streamed. A failed scope can admit observed
+    content but cannot prove absence.
     """
 
     def __init__(
@@ -141,9 +142,10 @@ class DiscoveryScope:
         # Transcript entries from each directory's build listing. The first
         # iteration of a directory consumes them, so a stat a DirEntry caches
         # never serves a later iteration; later ones list the directory again.
-        # `revalidate` compares directory mtimes, so a complete scan proves the
-        # consumed listing was still the directory's membership.
         self._unread: dict[Path, list[os.DirEntry[str]]] = {}
+        # A plain sibling can appear without advancing the directory timestamps.
+        # Keep names absent from a compressed entry's listing until revalidation.
+        self._absent_plain: dict[Path, dict[str, None]] = {}
         self._cancelled = cancelled or _CANCELLED.get()
         self._exhausted = False
         self.source_wide = False
@@ -385,7 +387,8 @@ class DiscoveryScope:
                 entries = [
                     entry for entry in listing if transcript_name_matches(entry.name, self.pattern)
                 ]
-            listed = frozenset(entry.name for entry in entries)
+            listed: set[str] | None = None
+            absent_plain = self._absent_plain.get(directory.path)
             for entry in entries:
                 if self._stopped(directory.root):
                     return
@@ -397,16 +400,23 @@ class DiscoveryScope:
                 if entry.is_symlink():
                     continue
                 physical = Path(entry.path)
+                plain_name = plain_transcript_name(entry.name)
+                path = physical
                 try:
-                    path = physical
-                    if entry.name.endswith(".jsonl.zst"):
-                        path = plain_transcript_path(physical)
-                        # A plain sibling absent from the listing cannot be
-                        # selected; one that appears later fails revalidation.
-                        selected = transcript_file(physical) if path.name in listed else physical
-                        if selected != physical:
-                            selected.stat()
-                            continue
+                    if plain_name != entry.name:
+                        path = directory.path / plain_name
+                        if listed is None:
+                            listed = {entry.name for entry in entries}
+                        if plain_name in listed:
+                            selected = transcript_file(path)
+                            if selected != physical:
+                                selected.stat()
+                                continue
+                        else:
+                            if absent_plain is None:
+                                absent_plain = {}
+                                self._absent_plain[directory.path] = absent_plain
+                            absent_plain[plain_name] = None
                 except OSError as error:
                     reason = error.strerror or str(error)
                     self.fail(
@@ -414,7 +424,7 @@ class DiscoveryScope:
                         f"stat failed for: {type(error).__name__}: {reason}; path={physical}",
                     )
                     continue
-                linked_root = self.file_links.get(path)
+                linked_root = self.file_links.get(path) if self.file_links else None
                 if linked_root is None or directory.root <= linked_root:
                     yield FileObservation(path, directory.root, physical, status, listed=True)
         for path, linked_root in sorted(self.file_links.items()):
@@ -438,6 +448,9 @@ class DiscoveryScope:
                 yield FileObservation(path, owner, physical, status, listed=False)
 
     def revalidate(self) -> bool:
+        """Finish checking the scope and the plain siblings absent from its observations."""
+        absent_plain = self._absent_plain
+        self._absent_plain = {}
         for spelling, canonical in self.root_spellings:
             try:
                 if spelling.resolve() != canonical:
@@ -448,10 +461,25 @@ class DiscoveryScope:
             if self._stopped(directory.root):
                 return False
             try:
-                if _identity(directory.path.stat()) != directory.identity:
-                    self.fail(directory.root, f"directory changed during scan: {directory.path}")
+                changed = _identity(directory.path.stat()) != directory.identity
             except OSError as error:
                 self.fail(directory.root, error)
+                continue
+            if not changed:
+                for name in absent_plain.get(directory.path, ()):
+                    if self._stopped(directory.root):
+                        return False
+                    try:
+                        os.lstat(os.path.join(directory.path, name))
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        self.fail(directory.root, error)
+                    else:
+                        changed = True
+                    break
+            if changed:
+                self.fail(directory.root, f"directory changed during scan: {directory.path}")
         for link in self.links:
             if self._stopped(link.root):
                 return False
