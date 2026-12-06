@@ -258,9 +258,6 @@ def _rebuild_indexes_locally(
     (or another indexer) owns the database, and the operator must stop it
     rather than have this command race the writer.
     """
-    # CliError is a frozen dataclass; it must be raised outside the
-    # `advisory_lock` context manager, whose generator-based __exit__ assigns
-    # `exc.__traceback__` and would trip FrozenInstanceError on the way out.
     from recall.services.manual_repair import ManualRepair
 
     try:
