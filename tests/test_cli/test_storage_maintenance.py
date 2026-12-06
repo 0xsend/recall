@@ -52,7 +52,13 @@ def test_storage_cli_rejects_missing_operation_state(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.parametrize(
-    "args", [["--timeout", "nan"], ["--timeout", "0"], ["--dry-run", "--wait"]]
+    "args",
+    [
+        ["--timeout", "nan"],
+        ["--timeout", "0"],
+        ["--params", '{"timeout": null}'],
+        ["--dry-run", "--wait"],
+    ],
 )
 def test_storage_cli_rejects_invalid_request_before_apply(
     monkeypatch: pytest.MonkeyPatch, args: list[str]
