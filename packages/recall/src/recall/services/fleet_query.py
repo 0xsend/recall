@@ -394,6 +394,13 @@ def _parse_finite_score(value: Any) -> float:
     return score
 
 
+def _decode_search_array(value: Any) -> list[dict[str, Any]]:
+    rows = decode_array(value)
+    for row in rows:
+        _parse_finite_score(row.get("score"))
+    return rows
+
+
 def _decode_filtered_search_array(
     value: Any,
     *,
@@ -426,17 +433,6 @@ def _decode_filtered_search_array(
     return validated
 
 
-def _safe_search_score(row: dict[str, Any]) -> float:
-    raw = row.get("score")
-    if isinstance(raw, bool):
-        return 0.0
-    try:
-        score = float(raw or 0.0)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return score if math.isfinite(score) else 0.0
-
-
 def _merge_search_with_endpoints(
     rows: Sequence[dict[str, Any]],
     endpoints: Sequence[HostValue],
@@ -445,7 +441,7 @@ def _merge_search_with_endpoints(
     per_session: int | None = None,
 ) -> tuple[list[dict[str, Any]], tuple[HostValue, ...]]:
     paired = list(zip(rows, endpoints, strict=True))
-    ordered = sorted(paired, key=lambda item: _safe_search_score(item[0]), reverse=True)
+    ordered = sorted(paired, key=lambda item: float(item[0]["score"]), reverse=True)
     if per_session is None:
         if limit > 0:
             ordered = ordered[:limit]
@@ -533,7 +529,7 @@ def fleet_search(
             "recall.search",
             SearchParams(query=query, tool=tool, source=source, mode=mode, limit=limit),
             argv,
-            decode_array,
+            _decode_search_array,
             local_seconds=timeout,
             remote_seconds=timeout,
         )

@@ -1100,6 +1100,50 @@ def test_fleet_inventory_only_all_endpoints_rejected_exits_one(
 
 
 @pytest.mark.parametrize("output", ["--json", "--format=text"])
+@pytest.mark.parametrize(
+    "score_fields",
+    [{"score": "not-a-score"}, {"score": None}, {}, {"score": True}],
+    ids=["string", "null", "missing", "boolean"],
+)
+def test_fleet_search_rejects_remote_reply_with_invalid_score(
+    fleet_fixture, monkeypatch, score_fields, output
+):
+    directory, inventory, contacts = fleet_fixture
+
+    def remote(host, remote_argv, **kwargs):
+        rows = [
+            {"session_id": "edge-valid", "score": 0.9},
+            {"session_id": "edge-invalid", **score_fields},
+        ]
+        return FleetRemoteResult(True, json.dumps(rows), "", 0)
+
+    monkeypatch.setattr("recall.services.fleet_transport.run_remote", remote)
+    with peer(directory, "search", contacts):
+        partial = CliRunner().invoke(app, argv("search", inventory, output))
+    failed = CliRunner().invoke(app, argv("search", inventory, "--fleet-inventory-only", output))
+
+    skip = "fleet: skip edge: invalid JSON: search row score must be a finite number\n"
+    assert partial.exit_code == 0, (partial.output, partial.exception)
+    if output == "--json":
+        assert partial.stderr == skip
+        assert [row["session_id"] for row in json.loads(partial.stdout)] == ["caller-item"]
+    else:
+        assert partial.stderr.splitlines().count(skip.rstrip()) == 1
+        assert "[2.00] caller-item (codex) host=caller" in partial.stdout
+        assert "edge-valid" not in partial.stdout
+        assert "edge-invalid" not in partial.stdout
+
+    assert failed.exit_code == 1, (failed.output, failed.exception)
+    error = "fleet search: all hosts failed"
+    if output == "--json":
+        assert failed.stderr == skip
+        assert json.loads(failed.stdout)["error"]["message"] == error
+    else:
+        assert failed.stdout == ""
+        assert failed.stderr == f"{skip}error: {error}\n"
+
+
+@pytest.mark.parametrize("output", ["--json", "--format=text"])
 def test_fleet_show_unknown_host_wording(fleet_fixture, monkeypatch, output):
     directory, inventory, contacts = fleet_fixture
     remote_fixture(monkeypatch, "show", contacts)
