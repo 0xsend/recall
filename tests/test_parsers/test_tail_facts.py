@@ -14,6 +14,9 @@ from pathlib import Path
 import pytest
 from recall.core.models import StopMarker
 from recall.parsers.claude_code import ClaudeCodeParser
+from recall.parsers.codex import CodexParser
+from recall.parsers.kimi_code import KimiCodeParser
+from recall.parsers.protocol import SessionParser
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
@@ -94,8 +97,6 @@ def test_existing_fixtures_keep_their_messages_and_tool_calls(name: str) -> None
 
 
 def _parse_codex(relative: str):
-    from recall.parsers.codex import CodexParser
-
     return CodexParser().parse(FIXTURES / "codex" / relative)
 
 
@@ -120,17 +121,59 @@ def test_codex_carries_call_id_onto_its_tool_calls() -> None:
     assert sorted(call.tool_use_id or "" for call in calls) == ["call_alpha", "call_beta"]
 
 
-def test_codex_task_complete_is_the_end_of_turn_marker() -> None:
+def test_codex_tool_only_task_completion_has_no_message_anchor() -> None:
     result = _parse_codex("live_tool_pair/rollout.jsonl")
 
-    assert result.tail_facts.stop_markers[-1].reason == "task_complete"
-    assert result.tail_facts.stop_markers[-1].ends_turn is True
+    assert result.session.messages == []
+    assert result.tail_facts.stop_markers == ()
+
+
+@pytest.mark.parametrize(
+    ("parser", "fixture", "reason"),
+    [
+        (CodexParser(), "codex/stop_marker_anchor/rollout.jsonl", "task_complete"),
+        (KimiCodeParser(), "kimi_code/stop_marker_anchor/agents/main/wire.jsonl", "stop"),
+    ],
+    ids=["codex", "kimi"],
+)
+def test_stop_events_require_a_preceding_message(
+    tmp_path: Path, parser: SessionParser, fixture: str, reason: str
+) -> None:
+    records = (FIXTURES / fixture).read_bytes().splitlines(keepends=True)
+    path = tmp_path / fixture
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"".join(records))
+    full = parser.parse(path)
+    assert full.diagnostics == ()
+    assert [message.idx for message in full.session.messages] == [0]
+    assert full.tail_facts.stop_markers == (StopMarker(idx=0, reason=reason, ends_turn=True),)
+
+    # Resume both before the first message and after it, where the last stop
+    # event must anchor to the message from the prefix.
+    for split in range(1, len(records)):
+        path.write_bytes(b"".join(records[:split]))
+        prefix = parser.parse(path)
+        checkpoint = prefix.normalization_checkpoint
+        assert prefix.diagnostics == ()
+        assert checkpoint is not None
+        assert prefix.tail_facts.stop_markers == ()
+        with path.open("ab") as stream:
+            stream.write(b"".join(records[split:]))
+        suffix = parser.parse(
+            path,
+            offset=checkpoint.offset,
+            message_idx_base=checkpoint.message_idx_base,
+            orphan_tool_call_idx_base=checkpoint.orphan_tool_call_idx_base,
+            resume_state=checkpoint.adapter_state,
+        )
+        assert suffix.diagnostics == ()
+        assert suffix.next_byte_offset == full.next_byte_offset
+        assert prefix.session.messages + suffix.session.messages == full.session.messages
+        assert suffix.tail_facts == full.tail_facts
 
 
 def test_codex_turn_aborted_is_the_end_of_turn_marker(tmp_path: Path) -> None:
     """Live Codex interrupts emit event_msg turn_aborted, not task_complete."""
-    from recall.parsers.codex import CodexParser
-
     path = tmp_path / "rollout.jsonl"
     path.write_text(
         "\n".join(
@@ -237,8 +280,6 @@ def test_pi_agent_records_native_stop_reason_and_a_text_only_fallback() -> None:
 
 def test_kimi_pairs_tool_results_and_records_finish_reasons() -> None:
     """Kimi emits tool.call / tool.result / step.end loop events."""
-    from recall.parsers.kimi_code import KimiCodeParser
-
     result = KimiCodeParser().parse(
         FIXTURES / "kimi_code" / "session1" / "agents" / "main" / "wire.jsonl"
     )

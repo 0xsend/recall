@@ -1,0 +1,4 @@
+{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"stop"},"time":1784300000000}
+{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"stop"},"time":1784300001000}
+{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"Kimi anchor"}]},"time":1784300002000}
+{"type":"context.append_loop_event","event":{"type":"step.end","finishReason":"stop"},"time":1784300003000}

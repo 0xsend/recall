@@ -3536,7 +3536,9 @@ TurnState
   terminal marker → `subagents_running`; a final assistant message with an
   end-of-turn stop reason and no later user record → `awaiting_input`; a
   session-end marker → `ended`. A harness that emits none of these resolves
-  to `unknown`, never to a guess. Codex `task_started` keeps subsequent
+  to `unknown`, never to a guess. A stop event that carries no message anchors
+  to the preceding normalized message, if one exists. That message can be in
+  the committed prefix of a resumed parse. Codex `task_started` keeps subsequent
   main-thread assistant records mid-turn until `task_complete` or `turn_aborted`.
   A later lifecycle event at the same message position replaces that marker,
   including repeated positions across input batches;
@@ -3664,7 +3666,7 @@ TurnState
 | REQ-LIVE-002 | `tests/test_services/test_live_view.py`, `tests/test_cli/test_live.py` |
 | REQ-LIVE-003 | `tests/test_cli/test_live.py` (unreadable-source text and readable controls), `tests/test_services/test_fresh_reads.py`, `tests/test_cli/test_show_fresh.py`, `tests/test_core/test_config.py` (`fresh_timeout`) |
 | REQ-LIVE-004 | `tests/test_services/test_tail_snapshots.py`, `tests/test_services/test_show_tail.py`, `tests/test_cli/test_show_tail.py`, `tests/test_services/test_show_follow.py`, `tests/test_cli/test_show_follow.py` |
-| REQ-LIVE-005 | `tests/test_services/test_live_derivations.py` (turn state), `tests/test_parsers/test_tail_facts.py` |
+| REQ-LIVE-005 | `tests/test_services/test_live_derivations.py` (turn state), `tests/test_parsers/test_tail_facts.py` (including `test_stop_events_require_a_preceding_message`) |
 | REQ-LIVE-006 | `tests/test_db/test_migrations.py` (0024), `tests/test_services/test_indexer.py` (tool results) |
 | REQ-LIVE-007 | `tests/test_services/test_fleet_query.py` (`merge_live_rows`, `fleet_live`), `tests/test_cli/test_live.py` (`--fleet`) |
 | REQ-LIVE-008 | `tests/test_services/test_live_marks.py`, `tests/test_services/test_live_mark_rpc.py`, `tests/test_cli/test_live_mark.py` |

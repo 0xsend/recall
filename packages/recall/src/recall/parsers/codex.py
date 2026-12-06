@@ -41,6 +41,7 @@ from recall.parsers.common import (
     extract_content_blocks,
     first_int,
     parse_timestamp,
+    record_stop_at_previous_message,
     resolve_home,
     summarize_tool_result,
 )
@@ -423,32 +424,19 @@ class CodexParser:
                         orphan_tool_calls.append(tool_call)
                     elif payload_type == "task_started":
                         turn_in_progress = True
-                    elif payload_type == "task_complete":
+                    elif payload_type in ("task_complete", "turn_aborted"):
                         turn_in_progress = False
-                        # Codex's end-of-turn marker. It is an event, not a
-                        # message, so it anchors to the last message parsed.
-                        stop_markers.append(
-                            StopMarker(
-                                idx=message_idx_base + len(messages) - 1,
-                                reason="task_complete",
-                                ends_turn=True,
-                            )
+                        reason = payload_type
+                        if payload_type == "turn_aborted":
+                            abort_reason = payload.get("reason")
+                            if isinstance(abort_reason, str) and abort_reason:
+                                reason = abort_reason
+                        record_stop_at_previous_message(
+                            stop_markers,
+                            next_message_idx=message_idx_base + len(messages),
+                            reason=reason,
+                            ends_turn=True,
                         )
-                    elif payload_type == "turn_aborted":
-                        turn_in_progress = False
-                        # Interrupted turns never emit task_complete. The
-                        # harness reason is passed through; the turn is over.
-                        if message_idx_base + len(messages) > 0:
-                            reason = payload.get("reason")
-                            if not isinstance(reason, str) or not reason:
-                                reason = "turn_aborted"
-                            stop_markers.append(
-                                StopMarker(
-                                    idx=message_idx_base + len(messages) - 1,
-                                    reason=reason,
-                                    ends_turn=True,
-                                )
-                            )
                     elif payload_type == "token_count":
                         info = payload.get("info")
                         total = info.get("total_token_usage") if isinstance(info, dict) else None

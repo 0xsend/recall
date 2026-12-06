@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from recall.core.bash import parse_bash_command
-from recall.core.models import ToolCall, ToolResult
+from recall.core.models import StopMarker, ToolCall, ToolResult
 from recall.parsers.skills import derive_skill_name
 
 # Alternate home for multi-host ingest (REQ-MULTIHOST-001). discover/watch_roots
@@ -171,6 +171,14 @@ class ContentBlocks:
     thinking: list[str]
     tool_calls: list[ToolCall]
     tool_results: list[ToolResult]
+
+
+def record_stop_at_previous_message(
+    markers: list[StopMarker], *, next_message_idx: int, reason: str, ends_turn: bool
+) -> None:
+    """Anchor a stop event to a normalized message, including a resumed prefix."""
+    if next_message_idx > 0:
+        markers.append(StopMarker(idx=next_message_idx - 1, reason=reason, ends_turn=ends_turn))
 
 
 def summarize_tool_result(content: Any) -> str:
