@@ -21,6 +21,7 @@ from recall.cli.contract import (
     CliError,
     ErrorCode,
     OutputFormat,
+    emit_data,
     emit_data_with_cta,
     emit_error,
     is_explicit_source,
@@ -1607,24 +1608,24 @@ def _set_reconciliation_pause(
         output_format = resolve_output_format_from_params(
             ctx, payload, json_output=json_output, format_name=format_name
         )
+        action = "pause" if paused else "resume"
         fields_value = parse_fields(resolve_param(ctx, payload, "fields", fields))
-        validate_structured_fields(output_format=output_format, fields=fields_value)
-        result = rpc_call_or_error(
-            "recall.daemon_pause" if paused else "recall.daemon_resume", {}, auto_fork=False
+        validate_structured_fields(
+            output_format=output_format,
+            fields=fields_value,
+            allowed_fields=output_fields_for(f"daemon {action}"),
         )
+        result = rpc_call_or_error(f"recall.daemon_{action}", {}, auto_fork=False)
         if not isinstance(result, dict) or result.get("paused") is not paused:
             raise CliError(
                 code=ErrorCode.RUNTIME,
                 message="daemon did not confirm the requested maintenance state",
             )
-        emit_data_with_cta(
-            result,
-            [],
-            output_format=output_format,
-            include_cta=False,
-            fields=fields_value,
-            allowed_fields=output_fields_for("daemon pause"),
-        )
+        if output_format == OutputFormat.TEXT:
+            state = "paused" if paused else "resumed"
+            typer.echo(f"Reconciliation {state}.")
+        else:
+            emit_data(result, output_format=output_format, fields=fields_value)
     except CliError as err:
         emit_error(err, output_format=output_format)
         raise typer.Exit(code=err.exit_code) from None
@@ -1640,7 +1641,7 @@ def _set_reconciliation_pause(
 def pause_command(
     ctx: typer.Context,
     format_name: str | None = typer.Option(
-        None, "--format", help="Output format: auto, text, json"
+        None, "--format", help="Output format: auto, text, json, jsonl, toon"
     ),
     fields: str | None = typer.Option(None, "--fields", help="Project structured output fields"),
     json_output: bool = typer.Option(False, "--json", help="JSON output"),
@@ -1664,7 +1665,9 @@ def migrate_storage_command(
     plan_id: str | None = typer.Option(None, "--plan-id", help="Require the inspected plan digest"),
     wait: bool = typer.Option(False, "--wait", help="Wait for the accepted operation to finish"),
     timeout: float = typer.Option(5.0, "--timeout", help="Overall wait deadline in seconds"),
-    format_name: str | None = typer.Option(None, "--format", help="Output format"),
+    format_name: str | None = typer.Option(
+        None, "--format", help="Output format: auto, text, json, jsonl, toon"
+    ),
     fields: str | None = typer.Option(None, "--fields", help="Project structured output fields"),
     json_output: bool = typer.Option(False, "--json", help="JSON output"),
     params: str | None = typer.Option(None, "--params", help="Raw JSON input payload"),
@@ -1699,7 +1702,11 @@ def migrate_storage_command(
         if dry_run and wait:
             raise ValueError("--wait requires apply; omit --dry-run")
         fields_value = parse_fields(resolve_param(ctx, payload, "fields", fields))
-        validate_structured_fields(output_format=output_format, fields=fields_value)
+        validate_structured_fields(
+            output_format=output_format,
+            fields=fields_value,
+            allowed_fields=output_fields_for("daemon migrate-storage"),
+        )
         deadline = time.monotonic() + timeout
         request: dict[str, Any] = {"dry_run": dry_run}
         if plan_id is not None:
@@ -1713,15 +1720,16 @@ def migrate_storage_command(
         result = _validate_storage_response(result)
         if wait:
             result = _wait_for_storage_maintenance(result, deadline=deadline)
-        emit_data_with_cta(
-            result,
-            [],
-            output_format=output_format,
-            include_cta=False,
-            fields=fields_value,
-            allowed_fields=output_fields_for("daemon migrate-storage"),
-        )
-        if result.get("status") in {"failed", "timed_out"}:
+        status = result["status"]
+        failed = status in {"failed", "timed_out"}
+        if output_format == OutputFormat.TEXT:
+            typer.echo(f"Storage operation {result['operation_id']} {status}.")
+            error = result.get("error")
+            if failed and isinstance(error, str) and error.strip():
+                typer.echo(f"error: {error}", err=True)
+        else:
+            emit_data(result, output_format=output_format, fields=fields_value)
+        if failed:
             raise typer.Exit(code=1)
     except CliError as err:
         emit_error(err, output_format=output_format)
@@ -1784,7 +1792,7 @@ def _wait_for_storage_maintenance(result: Any, *, deadline: float) -> dict[str, 
 def resume_command(
     ctx: typer.Context,
     format_name: str | None = typer.Option(
-        None, "--format", help="Output format: auto, text, json"
+        None, "--format", help="Output format: auto, text, json, jsonl, toon"
     ),
     fields: str | None = typer.Option(None, "--fields", help="Project structured output fields"),
     json_output: bool = typer.Option(False, "--json", help="JSON output"),
