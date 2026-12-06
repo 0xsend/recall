@@ -312,6 +312,9 @@ def _plain_message(
     )
 
 
+_BASH_EXECUTION_ID_PREFIX = "pi-bash-execution:"
+
+
 def _parse_bash_execution(
     payload: dict[str, Any],
     *,
@@ -327,11 +330,11 @@ def _parse_bash_execution(
     is_error = payload.get("cancelled") is True or (type(exit_code) is int and exit_code != 0)
     message_id = make_message_id(session_id, idx)
     if entry_id is None:
-        tool_use_id = f"pi-bash-execution:message:{message_id}"
+        tool_use_id = f"{_BASH_EXECUTION_ID_PREFIX}message:{message_id}"
     else:
         # Imported entries can repeat IDs or contain Unicode surrogates.
         entry_digest = hashlib.sha256(entry_id.encode("utf-8", errors="surrogatepass")).hexdigest()
-        tool_use_id = f"pi-bash-execution:entry:{idx}:{entry_digest}"
+        tool_use_id = f"{_BASH_EXECUTION_ID_PREFIX}entry:{idx}:{entry_digest}"
     tool_call = build_tool_call("bash", {"command": command}, tool_use_id=tool_use_id)
     prefix = f"$ {command}" if command else ""
     content = "\n".join(part for part in (prefix, output_text) if part) or None
@@ -354,6 +357,13 @@ def _parse_bash_execution(
     ]
 
 
+def _provider_tool_use_id(tool_use_id: str) -> str:
+    # The writer resolves both kinds of Pi tool call in the same session.
+    if tool_use_id.startswith(_BASH_EXECUTION_ID_PREFIX):
+        return f"{_BASH_EXECUTION_ID_PREFIX}provider:{tool_use_id}"
+    return tool_use_id
+
+
 def _parse_message(
     message_payload: dict[str, Any],
     session_id: str,
@@ -374,7 +384,11 @@ def _parse_message(
                 is_error=bool(message_payload.get("isError", False)),
             )
         )
+    for tool_call in blocks.tool_calls:
+        if tool_call.tool_use_id is not None:
+            tool_call.tool_use_id = _provider_tool_use_id(tool_call.tool_use_id)
     for tool_result in blocks.tool_results:
+        tool_result.tool_use_id = _provider_tool_use_id(tool_result.tool_use_id)
         tool_result.completed_at = timestamp
     message = Message(
         id=make_message_id(session_id, idx),
