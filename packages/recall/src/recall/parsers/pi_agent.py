@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -156,6 +157,7 @@ class PiAgentParser:
                     ):
                         message, message_tool_results = _parse_bash_execution(
                             message_payload,
+                            entry_id=_coerce_str(entry.get("id")),
                             session_id=session_id_value,
                             idx=message_idx_base + len(messages),
                             timestamp=timestamp,
@@ -313,6 +315,7 @@ def _plain_message(
 def _parse_bash_execution(
     payload: dict[str, Any],
     *,
+    entry_id: str | None,
     session_id: str,
     idx: int,
     timestamp: datetime | None,
@@ -321,13 +324,19 @@ def _parse_bash_execution(
     output = payload.get("output")
     output_text = output if isinstance(output, str) else ""
     exit_code = payload.get("exitCode")
-    is_error = bool(payload.get("cancelled")) or (isinstance(exit_code, int) and exit_code != 0)
-    tool_call = build_tool_call("bash", {"command": command})
-    tool_call.idx = 0
+    is_error = payload.get("cancelled") is True or (type(exit_code) is int and exit_code != 0)
+    message_id = make_message_id(session_id, idx)
+    if entry_id is None:
+        tool_use_id = f"pi-bash-execution:message:{message_id}"
+    else:
+        # Imported entries can repeat IDs or contain Unicode surrogates.
+        entry_digest = hashlib.sha256(entry_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+        tool_use_id = f"pi-bash-execution:entry:{idx}:{entry_digest}"
+    tool_call = build_tool_call("bash", {"command": command}, tool_use_id=tool_use_id)
     prefix = f"$ {command}" if command else ""
     content = "\n".join(part for part in (prefix, output_text) if part) or None
     message = Message(
-        id=make_message_id(session_id, idx),
+        id=message_id,
         session_id=session_id,
         idx=idx,
         role=Role.SYSTEM,
@@ -335,17 +344,14 @@ def _parse_bash_execution(
         timestamp=timestamp,
         tool_calls=[tool_call],
     )
-    results: list[ToolResult] = []
-    if tool_call.tool_use_id:
-        results.append(
-            ToolResult(
-                tool_use_id=tool_call.tool_use_id,
-                result_summary=summarize_tool_result(output_text),
-                is_error=is_error,
-                completed_at=timestamp,
-            )
+    return message, [
+        ToolResult(
+            tool_use_id=tool_use_id,
+            result_summary=summarize_tool_result(output_text),
+            is_error=is_error,
+            completed_at=timestamp,
         )
-    return message, results
+    ]
 
 
 def _parse_message(
