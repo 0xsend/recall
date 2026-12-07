@@ -71,6 +71,73 @@ def test_pi_agent_parser_maps_custom_message_and_compaction_to_system() -> None:
     assert compaction.content == "No prior history."
 
 
+def test_pi_bash_execution_pairs_results_across_checkpoint(tmp_path: Path) -> None:
+    parser = PiAgentParser()
+    path = tmp_path / "session.jsonl"
+    commands = [
+        ({"id": "abcd1234"}, "echo ok", "ok", 0, False),
+        ({"id": "abcd1234"}, "exit 7", "failed", 7, False),
+        ({"id": "\ud800"}, "sleep 10", "cancelled", None, True),
+        ({}, "echo legacy", "legacy", 0, False),
+        ({"id": ""}, "echo unchecked", "unchecked", True, "false"),
+    ]
+    lines = [
+        json.dumps(
+            {
+                "type": "message",
+                **entry,
+                "message": {
+                    "role": "bashExecution",
+                    "command": command,
+                    "output": output,
+                    "exitCode": exit_code,
+                    "cancelled": cancelled,
+                },
+            }
+        )
+        + "\n"
+        for entry, command, output, exit_code, cancelled in commands
+    ]
+    header = json.dumps({"type": "session", "id": "pi-bash-session"}) + "\n"
+    path.write_text(header + lines[0], encoding="utf-8")
+    prefix = parser.parse(path)
+    checkpoint = prefix.normalization_checkpoint
+    assert checkpoint is not None
+
+    with path.open("a", encoding="utf-8") as transcript:
+        transcript.writelines(lines[1:])
+    suffix = parser.parse(
+        path,
+        offset=checkpoint.offset,
+        message_idx_base=checkpoint.message_idx_base,
+        resume_state=checkpoint.adapter_state,
+    )
+    full = parser.parse(path)
+
+    assert [
+        (result.result_summary, result.is_error) for result in full.tail_facts.tool_results
+    ] == [
+        ("ok", False),
+        ("failed", True),
+        ("cancelled", True),
+        ("legacy", False),
+        ("unchecked", False),
+    ]
+    calls = [message.tool_calls[0] for message in full.session.messages]
+    assert all(call.tool_use_id and call.tool_use_id.isascii() for call in calls)
+    assert len({call.tool_use_id for call in calls}) == 5
+    assert [result.tool_use_id for result in full.tail_facts.tool_results] == [
+        call.tool_use_id for call in calls
+    ]
+    assert not suffix.is_full_parse
+    assert [
+        message.tool_calls[0] for message in prefix.session.messages + suffix.session.messages
+    ] == calls
+    assert prefix.tail_facts.tool_results + suffix.tail_facts.tool_results == (
+        full.tail_facts.tool_results
+    )
+
+
 def test_pi_agent_parser_skips_empty_custom_message_and_compaction(tmp_path: Path) -> None:
     path = tmp_path / "session.jsonl"
     records = [
