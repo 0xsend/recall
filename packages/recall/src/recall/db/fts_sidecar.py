@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from itertools import batched
@@ -975,7 +975,7 @@ def is_lock_contention(err: sqlite3.Error) -> bool:
 @contextmanager
 def publish_sidecar(
     conn: sqlite3.Connection, *, deadline: PublicationDeadline | None = None
-) -> Iterator[_Publication]:
+) -> Generator[_Publication, None, None]:
     """Own a bounded publication transaction, including the caller's progress marker.
 
     Without a deadline the connection's own busy timeout applies (bootstrap,

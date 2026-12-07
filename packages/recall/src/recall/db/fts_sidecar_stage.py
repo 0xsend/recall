@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from itertools import batched
@@ -205,7 +205,7 @@ class KeywordTurn:
         conn: duckdb.DuckDBPyConnection,
         *,
         on_failure: Callable[[BaseException], None] | None = None,
-    ) -> Iterator[KeywordStage]:
+    ) -> Generator[KeywordStage, None, None]:
         """Own one DuckDB transaction; its staged rows join the turn after COMMIT.
 
         `on_failure` runs before the rollback, the last point where a failed
@@ -223,7 +223,7 @@ class KeywordTurn:
         lease: DbLease,
         *,
         on_failure: Callable[[BaseException], None] | None = None,
-    ) -> Iterator[KeywordStage]:
+    ) -> Generator[KeywordStage, None, None]:
         assert not self._transaction_open, "a keyword turn runs one transaction at a time"
         lease.call("keyword:begin", lambda conn: conn.execute("BEGIN").fetchone())
         transaction = TransactionCapability(lease)
@@ -332,7 +332,7 @@ class KeywordTurn:
 @contextmanager
 def _registered(
     unit: DbLease | TransactionCapability, name: str, **columns: list[str] | list[int]
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Expose columns to one statement as a registered Arrow table.
 
     DuckDB 1.5.5 searches for an absent optional `pandas` for every bound
@@ -427,7 +427,7 @@ class OwnedKeywordTurn:
         conn: duckdb.DuckDBPyConnection,
         *,
         on_failure: Callable[[BaseException], None] | None = None,
-    ) -> Iterator[KeywordStage]:
+    ) -> Generator[KeywordStage, None, None]:
         assert self._lease.call("keyword:connection_identity", lambda active: active is conn), (
             "keyword transaction belongs to a different connection"
         )

@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -42,7 +42,7 @@ _CANCELLED: ContextVar[Callable[[], bool]] = ContextVar(
 
 
 @contextmanager
-def discovery_cancellation(cancelled: Callable[[], bool]) -> Iterator[None]:
+def discovery_cancellation(cancelled: Callable[[], bool]) -> Generator[None, None, None]:
     token = _CANCELLED.set(cancelled)
     try:
         yield

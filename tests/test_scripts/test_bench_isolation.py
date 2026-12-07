@@ -17,7 +17,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -114,7 +114,7 @@ def snapshot(root: Path) -> dict[str, bytes | None]:
 
 
 @contextmanager
-def write_roots(*roots: Path) -> Iterator[WriteRoots]:
+def write_roots(*roots: Path) -> Generator[WriteRoots, None, None]:
     policy = Policy.for_host()
     with policy.open_write_roots({"BENCH_WRITE_ROOTS": ":".join(map(str, roots))}) as opened:
         yield opened
@@ -162,7 +162,7 @@ def own_build() -> Build:
 
 
 @contextmanager
-def opened(template: Path) -> Iterator[Template]:
+def opened(template: Path) -> Generator[Template, None, None]:
     with Template.open(Policy.for_host(), "--t", template, NEVER) as held:
         yield held
 
@@ -1272,7 +1272,7 @@ def test_option_shaped_values_cannot_reach_the_product_parser() -> None:
 
 
 @contextmanager
-def supervised(lane: Path, run: RunDir, build: Build) -> Iterator[Supervisor]:
+def supervised(lane: Path, run: RunDir, build: Build) -> Generator[Supervisor, None, None]:
     """A job's supervisor over `run` and `build`, writing its evidence in the lane."""
     with (
         write_roots(lane) as roots,
@@ -1806,7 +1806,7 @@ time.sleep(600)
 
 
 @contextmanager
-def sentinel(tmp_path: Path) -> Iterator[tuple[subprocess.Popen[str], Path]]:
+def sentinel(tmp_path: Path) -> Generator[tuple[subprocess.Popen[str], Path], None, None]:
     """An unrelated process that records every signal it receives; this test's own child."""
     log = tmp_path / "sentinel-signals"
     process = subprocess.Popen(

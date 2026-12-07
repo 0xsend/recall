@@ -417,7 +417,7 @@ def test_index_run_harvest_failure_carries_traceback(
 
     record = next(r for r in caplog.records if "usage harvest failed" in r.getMessage())
     assert "index run" in record.getMessage()
-    assert record.exc_info is not None
+    assert record.exc_info
     assert record.exc_info[0] is IndexError
 
 

@@ -11,7 +11,7 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,7 +35,7 @@ SPOOL_DIRECTORY = "fatal-events"
 
 
 @contextmanager
-def serialized_events() -> Iterator[None]:
+def serialized_events() -> Generator[None, None, None]:
     """Order in-process publication against recovery admission and commit.
 
     Reentrancy lets an observed error publish before its own transaction

@@ -276,7 +276,7 @@ class TestUsageHarvestFailsSoft:
         assert result is None
         assert not server._shutdown_event.is_set()
         record = next(r for r in caplog.records if "usage harvest failed" in r.getMessage())
-        assert record.exc_info is not None and record.exc_info[0] is IndexError
+        assert record.exc_info and record.exc_info[0] is IndexError
 
     def test_fatal_invalidation_stops_the_daemon(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

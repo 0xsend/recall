@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from threading import Lock, RLock
@@ -117,7 +117,7 @@ def owned_resource[T: Closable](
     lifetime: DbLifetime,
     operation: str,
     opener: Callable[[], T],
-) -> Iterator[T]:
+) -> Generator[T, None, None]:
     """Observe a scoped resource before close and preserve independent failures."""
     resource = lifetime.call_db(f"{operation}:open", opener)
     try:
@@ -140,7 +140,7 @@ def owned_connection(
     lifetime: DbLifetime,
     operation: str,
     opener: Callable[[], duckdb.DuckDBPyConnection],
-) -> Iterator[DbLease]:
+) -> Generator[DbLease, None, None]:
     """Keep a private auxiliary handle observed through its entire scope."""
     with (
         owned_resource(lifetime, operation, lambda: _OwnedConnection(opener())) as owned,
@@ -228,13 +228,13 @@ class StandaloneLifetime:
                 self._terminal_error = error
 
     @contextmanager
-    def admitting(self) -> Iterator[None]:
+    def admitting(self) -> Generator[None, None, None]:
         with self._arbiter:
             self.call_db("admission", lambda: None)
             yield
 
     @contextmanager
-    def completing(self, permit: CompletionPermit) -> Iterator[CompletionRelease]:
+    def completing(self, permit: CompletionPermit) -> Generator[CompletionRelease, None, None]:
         with self._arbiter:
             permit.assert_unused()
 
@@ -256,7 +256,7 @@ class StandaloneLifetime:
         return connection_epoch(connection)
 
     @contextmanager
-    def lease(self, connection: duckdb.DuckDBPyConnection) -> Iterator[DbLease]:
+    def lease(self, connection: duckdb.DuckDBPyConnection) -> Generator[DbLease, None, None]:
         lease = DbLease(self, connection)
         try:
             yield lease
@@ -293,7 +293,7 @@ class DbLease:
             ) from self._completion_state.failed_completion.error
 
     @contextmanager
-    def admitting(self) -> Iterator[None]:
+    def admitting(self) -> Generator[None, None, None]:
         assert self._active and self._generation == self._owner.generation, "expired DB lease"
         with self._owner.admitting():
             self._require_native_admission()
@@ -335,7 +335,7 @@ class DbLease:
         return self._completion_state.closed
 
     @contextmanager
-    def completing(self, permit: CompletionPermit) -> Iterator[CompletionRelease]:
+    def completing(self, permit: CompletionPermit) -> Generator[CompletionRelease, None, None]:
         assert self._active and self._generation == self._owner.generation, "expired DB lease"
         with self._owner.completing(permit) as release:
             yield release
@@ -356,7 +356,7 @@ class DbLease:
         return self._owner, self._generation
 
     @contextmanager
-    def transaction(self, operation: str) -> Iterator[TransactionCapability]:
+    def transaction(self, operation: str) -> Generator[TransactionCapability, None, None]:
         self.call(f"{operation}:begin", lambda conn: conn.execute("BEGIN").fetchone())
         transaction = TransactionCapability(self)
         try:

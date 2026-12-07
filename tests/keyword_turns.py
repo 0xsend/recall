@@ -7,7 +7,7 @@ finished writer turn leaves it (REQ-FTS-SIDECAR-018).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -47,7 +47,7 @@ def staged(
     data_dir: Path,
     *,
     fields: tuple[str, ...] | None = None,
-) -> Iterator[KeywordStage]:
+) -> Generator[KeywordStage, None, None]:
     """Run one DuckDB transaction and publish its keyword rows once it commits."""
     turn = sidecar_turn(data_dir, fields=fields)
     with turn.transaction(conn) as stage:

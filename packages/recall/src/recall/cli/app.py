@@ -82,20 +82,20 @@ class _CommandTable(dict[str, click.Command]):
     # dict's own lookups and views read only the stored entries. These read
     # through `__iter__` and `__missing__`, so unconverted commands are present;
     # their signatures narrow dict's, which the type checker reports.
-    def get(  # ty: ignore[invalid-method-override]
+    def get(  # ty: ignore[incompatible-method-override]
         self, key: str, default: click.Command | None = None, /
     ) -> click.Command | None:
         if key not in self:
             return default
         return self[key]
 
-    def keys(self) -> KeysView[str]:  # ty: ignore[invalid-method-override]
+    def keys(self) -> KeysView[str]:  # ty: ignore[incompatible-method-override]
         return KeysView(self)
 
-    def items(self) -> ItemsView[str, click.Command]:  # ty: ignore[invalid-method-override]
+    def items(self) -> ItemsView[str, click.Command]:  # ty: ignore[incompatible-method-override]
         return ItemsView(self)
 
-    def values(self) -> ValuesView[click.Command]:  # ty: ignore[invalid-method-override]
+    def values(self) -> ValuesView[click.Command]:  # ty: ignore[incompatible-method-override]
         return ValuesView(self)
 
 

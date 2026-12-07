@@ -6,7 +6,7 @@ import os
 import stat
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -187,7 +187,9 @@ class _SnapshotTree:
         self.snapshots = self.stack.enter_context(self._open_directory("snapshots", self.root))
 
     @contextmanager
-    def _open_directory(self, name: str | Path, parent: int | None = None) -> Iterator[int]:
+    def _open_directory(
+        self, name: str | Path, parent: int | None = None
+    ) -> Generator[int, None, None]:
         if self.descriptors >= _DESCRIPTORS_MAX:
             raise _ScanFailure("snapshot descriptor budget exhausted")
         descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -215,7 +217,7 @@ class _SnapshotTree:
         return sorted(names)
 
     @contextmanager
-    def _directory(self, components: tuple[str, ...]) -> Iterator[int]:
+    def _directory(self, components: tuple[str, ...]) -> Generator[int, None, None]:
         assert self.snapshots is not None
         if len(components) > _DEPTH_MAX:
             raise _ScanFailure("snapshot depth budget exhausted")

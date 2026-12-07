@@ -7,7 +7,7 @@ import os
 import platform
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
@@ -126,7 +126,9 @@ class Diagnostics:
 
 
 @contextmanager
-def collect(path: Path, *, requested_backend: str, configured_model: str) -> Iterator[Diagnostics]:
+def collect(
+    path: Path, *, requested_backend: str, configured_model: str
+) -> Generator[Diagnostics, None, None]:
     diagnostics = Diagnostics(
         path, requested_backend=requested_backend, configured_model=configured_model
     )

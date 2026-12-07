@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import wraps
 from typing import Concatenate
@@ -185,7 +185,7 @@ class ConnectionOwner:
             self._observed("database_close", connection.close)
 
     @contextmanager
-    def _shared(self) -> Iterator[None]:
+    def _shared(self) -> Generator[None, None, None]:
         self._gate.acquire_read()
         try:
             assert not self._closed, "connection lifetime is closed"
@@ -308,7 +308,7 @@ class ConnectionOwner:
             return "close_clear"
 
     @contextmanager
-    def exclusive(self) -> Iterator[ExclusiveDatabase]:
+    def exclusive(self) -> Generator[ExclusiveDatabase, None, None]:
         self._gate.acquire_write()
         database = ExclusiveDatabase(self)
         try:
@@ -349,7 +349,7 @@ class ConnectionOwner:
             self._observed("read_interrupt", token.cancel)
 
     @contextmanager
-    def maintenance(self) -> Iterator[None]:
+    def maintenance(self) -> Generator[None, None, None]:
         """Keep the file exclusively owned across close, replacement and reopen."""
         with self.exclusive():
             self._close()

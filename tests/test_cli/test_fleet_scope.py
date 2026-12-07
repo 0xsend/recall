@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -110,7 +110,7 @@ def peer(
     status_value: dict[str, Any] | None = None,
     status_error: bool = False,
     operation_error: dict[str, Any] | None = None,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(str(directory / "recall.sock"))
     listener.listen(8)

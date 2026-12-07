@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
@@ -104,7 +104,7 @@ def remove_progress(data_dir: Path) -> None:
 
 
 @contextmanager
-def progress_parked(data_dir: Path) -> Iterator[None]:
+def progress_parked(data_dir: Path) -> Generator[None, None, None]:
     """Keep a dead repair's record out of readers' sight while an offline writer owns the database.
 
     A record found under an owner that holds the ownership gate belongs to a repair that is

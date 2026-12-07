@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import batched
@@ -479,7 +479,7 @@ def id_set_predicate(column: str, identifiers: Sequence[str]) -> tuple[str, list
 @contextmanager
 def _bound_identifiers(
     conn: duckdb.DuckDBPyConnection, identifiers: Sequence[str]
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Bind a bounded writer-owned ID set without per-scalar Python conversion."""
     import pyarrow as pa
 

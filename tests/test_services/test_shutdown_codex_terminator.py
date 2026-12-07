@@ -14,7 +14,7 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec
@@ -46,7 +46,7 @@ class _UninstalledModuleFinder(MetaPathFinder):
 
 
 @contextmanager
-def codex_cli_uninstalled() -> Iterator[None]:
+def codex_cli_uninstalled() -> Generator[None, None, None]:
     """Make `import recall.…codex_cli` fail for the duration of the block."""
     finder = _UninstalledModuleFinder(CODEX_CLI_MODULE)
     evicted = sys.modules.pop(CODEX_CLI_MODULE, None)

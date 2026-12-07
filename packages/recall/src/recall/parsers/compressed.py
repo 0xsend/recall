@@ -6,7 +6,7 @@ import hashlib
 import os
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
@@ -41,7 +41,7 @@ class CompressedCapture(JsonlCapture):
         self._physical_stat: os.stat_result | None = None
 
     @contextmanager
-    def _open(self) -> Iterator[BinaryIO]:
+    def _open(self) -> Generator[BinaryIO, None, None]:
         with tempfile.TemporaryFile() as decoded:
             with open_source(self.path) as source:
                 self._physical_stat = os.fstat(source.fileno())

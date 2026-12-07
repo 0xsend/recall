@@ -12,10 +12,11 @@ import threading
 import time
 from collections import deque
 from collections.abc import (
-    AsyncIterator,
+    AsyncGenerator,
     Awaitable,
     Callable,
     Coroutine,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
@@ -1258,7 +1259,7 @@ class RpcServer:
         )
 
     @contextmanager
-    def database_maintenance(self) -> Iterator[None]:
+    def database_maintenance(self) -> Generator[None, None, None]:
         """Own close/reopen for a file-maintenance operation as one scope."""
         with self._database.maintenance():
             yield
@@ -1791,7 +1792,7 @@ class RpcServer:
             )
 
     @asynccontextmanager
-    async def _temporary_roster(self, table: str) -> AsyncIterator[None]:
+    async def _temporary_roster(self, table: str) -> AsyncGenerator[None, None]:
         try:
             yield
         except BaseException as primary:
@@ -6177,7 +6178,7 @@ class RpcServer:
         errors: list[BaseException] = []
 
         @contextmanager
-        def cleanup(operation: str) -> Iterator[None]:
+        def cleanup(operation: str) -> Generator[None, None, None]:
             try:
                 yield
             except BaseException as error:

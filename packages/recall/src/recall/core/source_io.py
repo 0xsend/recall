@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +23,7 @@ def require_regular_source(path: Path, status: os.stat_result) -> None:
 
 
 @contextmanager
-def open_source(path: Path) -> Iterator[BinaryIO]:
+def open_source(path: Path) -> Generator[BinaryIO, None, None]:
     """Open only a regular source, without waiting for a FIFO writer.
 
     Follow supported source aliases. The path check avoids opening known

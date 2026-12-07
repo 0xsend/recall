@@ -7,7 +7,7 @@ importing the command tree.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -35,7 +35,7 @@ class ReadBudget:
 
 
 @contextmanager
-def cli_read_budget() -> Iterator[None]:
+def cli_read_budget() -> Generator[None, None, None]:
     token = CLI_READ_BUDGET.set(ReadBudget.start())
     try:
         yield

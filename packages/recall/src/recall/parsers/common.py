@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -49,7 +49,7 @@ def resolve_grok_home(*, home: Path | None = None) -> Path:
 
 
 @contextmanager
-def use_home_root(path: Path | None) -> Iterator[None]:
+def use_home_root(path: Path | None) -> Generator[None, None, None]:
     """Temporarily treat *path* as $HOME for parser discovery."""
     token = _HOME_ROOT.set(path)
     try:

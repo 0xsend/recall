@@ -431,7 +431,8 @@ def _cli_refusal(argv: list[str]) -> str | None:
     if name not in ALLOWED_CLI:
         return f"`recall {name or ' '.join(argv)}` is not an allowed bench call"
     try:
-        context = command.make_context(name, remaining)  # ty: ignore[unresolved-attribute]
+        # Typer supplies the command through the dynamically loaded CLI tree.
+        context = command.make_context(name, remaining)  # ty: ignore[missing-attribute]
     except Exception as error:
         # `--help` prints the command's help and exits 0 through the parser; nothing else runs.
         if getattr(error, "exit_code", None) == 0:

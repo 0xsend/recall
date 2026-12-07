@@ -23,7 +23,7 @@ import pwd
 import shlex
 import stat
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -510,7 +510,9 @@ def scan(argument: str, root: Directory) -> Inventory:
 
 
 @contextmanager
-def open_parent(root: Directory, relative: PurePosixPath, argument: str) -> Iterator[Directory]:
+def open_parent(
+    root: Directory, relative: PurePosixPath, argument: str
+) -> Generator[Directory, None, None]:
     """The held directory containing `relative`, opened from `root` without following."""
     if relative.parent.parts:
         with root.descend(argument, relative.parent) as parent:
@@ -1005,7 +1007,7 @@ class RunDir:
         return _launcher_argv(self.path, self.usage, build, mode, gated=True)
 
     @contextmanager
-    def held(self) -> Iterator[Directory]:
+    def held(self) -> Generator[Directory, None, None]:
         """The run directory as its name resolves now, refused unless it is still this run.
 
         Its top level may gain product files (the database is replaced by
