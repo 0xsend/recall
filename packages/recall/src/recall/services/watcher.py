@@ -31,7 +31,12 @@ from watchdog.utils import platform as watchdog_platform
 from recall.core.config import AppConfig, ContextConfig
 from recall.core.failure_observation import FailureObserver
 from recall.core.models import ParseResult, Session
-from recall.core.transcripts import transcript_file, transcript_identity, transcript_name_matches
+from recall.core.transcripts import (
+    require_transcript_path,
+    transcript_file,
+    transcript_identity,
+    transcript_name_matches,
+)
 from recall.core.types import DaemonMode, Source
 from recall.db.fts_sidecar_stage import KeywordTurn, OwnedKeywordTurn
 from recall.db.lease import DbLease, StandaloneLifetime
@@ -236,15 +241,14 @@ class LiveWatchRuntime:
         """Identify watcher mutations across a catalog snapshot read."""
         return self.queue.generation(), self.discovered.generation(), self.topology.generation()
 
-    def settle(self, path: str, observed_from: float, *, failure: str | None = None) -> None:
+    def settle(self, key: str, observed_from: float, *, failure: str | None = None) -> None:
         """Clear only the marks covered by this catalog observation.
 
         Durable pending work owns successful captures. Exhausted capture retries
         become visible limitations instead of pinning readiness indefinitely.
         """
-        key = live_path_key(path)
-        discovered_settled = self.discovered.settle(path, observed_from)
-        queued_settled = self.queue.settle(path, observed_from)
+        discovered_settled = self.discovered.settle(key, observed_from)
+        queued_settled = self.queue.settle(key, observed_from)
         if failure is None:
             self._observation_failures.pop(key, None)
         elif not (discovered_settled or queued_settled):
@@ -382,15 +386,14 @@ class DebouncedIndexQueue:
                 if now - last_event >= self._debounce
             )
 
-    def settle(self, path: str, observed_from: float) -> bool:
-        """Take a path off the queue when an observation starting at `observed_from` covers it.
+    def settle(self, key: str, observed_from: float) -> bool:
+        """Settle the admitted key when an observation starting at `observed_from` covers it.
 
         A write marked after that observation started may have missed it, so its
         mark stays for the next one. `index_session_now` settles the paths it
         observes (REQ-LIVE-011), which also keeps the drain loop from indexing
         them a second time a moment later.
         """
-        key = live_path_key(path)
         with self._lock:
             last_event = self._events.get(key)
             if last_event is None or last_event > observed_from:
@@ -562,7 +565,7 @@ class SessionFileHandler(FileSystemEventHandler):
                     monotonic_now,
                     bump_event=True,
                 )
-            self._queue.mark(live_path_key(path), now=monotonic_now)
+            self._queue.mark(path, now=monotonic_now)
 
 
 # watchdog turns this filter into the inotify mask IN_CREATE | IN_MOVE |
@@ -656,7 +659,7 @@ class SourceRootHandler(FileSystemEventHandler):
 
     def _mark(self, path: str) -> None:
         if self._content.accepts(path):
-            self._queue.mark(live_path_key(path), now=self._clock.monotonic())
+            self._queue.mark(path, now=self._clock.monotonic())
 
 
 class _SessionPathMatcher:
@@ -1394,12 +1397,17 @@ def _index_single_session(
     a path preserves keyword document identities and needs no keyword rebuild.
     """
 
-    path = transcript_identity(path)
+    if prepared_result is None:
+        path = transcript_identity(path)
+    else:
+        require_transcript_path(path)
+        if prepared_result.session.source_path != str(path):
+            raise RuntimeError("prepared capture belongs to a different transcript path")
     stat = transcript_file(path).stat()
     discovered = DiscoveredSessionPath(
         parser=parser,
         path=path,
-        resolved_path=str(transcript_identity(path)),
+        resolved_path=str(path),
         file_mtime=stat.st_mtime,
         file_size=stat.st_size,
     )
@@ -1447,6 +1455,7 @@ def _index_single_session(
                 path,
                 parse_result.session.id,
             )
+            require_transcript_path(path)
             parse_result = parser.parse(path, offset=0)
     session = parse_result.session
 

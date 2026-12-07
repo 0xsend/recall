@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 from collections.abc import Callable
 from dataclasses import replace
@@ -1162,8 +1163,9 @@ def test_moving_one_subagent_preserves_its_parent_and_sibling(
     assert conn.execute("SELECT COUNT(DISTINCT source_session_id) FROM sessions").fetchone() == (1,)
 
 
+@pytest.mark.parametrize("final_name", ["final.jsonl", "Staged.jsonl"])
 def test_a_rename_between_preparation_and_commit_preserves_history_until_reobserved(
-    tmp_path: Path, conn: duckdb.DuckDBPyConnection
+    tmp_path: Path, conn: duckdb.DuckDBPyConnection, final_name: str
 ) -> None:
     from recall.services.coordinator import (
         capture_path,
@@ -1181,7 +1183,7 @@ def test_a_rename_between_preparation_and_commit_preserves_history_until_reobser
     item = observe_path(parser, capture_path(parser, staged), conn=conn)
     prepared = prepare_raw_sources((item,), {"claude_code": parser})
     assert prepared[0].result is not None
-    final = staged.with_name("final.jsonl")
+    final = staged.with_name(final_name)
     staged.rename(final)
 
     assert commit_prepared_raw_sources(prepared, AppConfig.load(), conn=conn).changed == 0
@@ -1191,6 +1193,181 @@ def test_a_rename_between_preparation_and_commit_preserves_history_until_reobser
     assert commit_prepared_raw_sources(prepared, AppConfig.load(), conn=conn).changed == 1
     _walk(conn, root)
     assert _session_ids(conn) == [predecessor]
+
+
+def test_a_case_only_rename_preserves_session_and_message_ids(
+    tmp_path: Path, conn: duckdb.DuckDBPyConnection
+) -> None:
+    root = tmp_path.resolve() / "custom"
+    original = _custom_transcript(root, "project/Transcript.jsonl", LINES[:3])
+    alternate = original.with_name("tRANSCRIPT.jsonl")
+    if not alternate.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+
+    session_id = _index(conn, original, root=root)
+    messages = conn.execute("SELECT id FROM messages ORDER BY idx").fetchall()
+    assert messages
+    original.rename(alternate)
+    assert _index(conn, alternate, root=root) == session_id
+    assert conn.execute("SELECT id, source_path FROM sessions").fetchall() == [
+        (session_id, str(alternate))
+    ]
+
+    with alternate.open("a", encoding="utf-8") as stream:
+        stream.writelines(LINES[3:])
+    assert _index(conn, alternate, root=root) == session_id
+    extended = conn.execute("SELECT id FROM messages ORDER BY idx").fetchall()
+    assert len(extended) > len(messages)
+    assert extended[: len(messages)] == messages
+
+    alternate.rename(original)
+    assert _index(conn, original, root=root) == session_id
+    assert conn.execute("SELECT id, source_path FROM sessions").fetchall() == [
+        (session_id, str(original))
+    ]
+    assert conn.execute("SELECT id FROM messages ORDER BY idx").fetchall() == extended
+
+
+def test_a_case_only_rename_of_a_compressed_rollout_preserves_its_identity(
+    tmp_path: Path, conn: duckdb.DuckDBPyConnection
+) -> None:
+    from recall.parsers.compressed import zstd
+
+    root = tmp_path.resolve()
+    original = root / "rollout-Transcript.jsonl.zst"
+    alternate = root / "rollout-transcript.jsonl.zst"
+    original.write_bytes(
+        zstd.compress((FIXTURE.parents[1] / "codex/session1/rollout.jsonl").read_bytes())
+    )
+    if not alternate.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+
+    session_id = _publish_codex(conn, original)
+    children = conn.execute("SELECT id FROM messages ORDER BY idx").fetchall()
+    assert children
+    original.rename(alternate)
+
+    assert _publish_codex(conn, alternate) == session_id
+    assert conn.execute("SELECT id, source_path FROM sessions").fetchall() == [
+        (session_id, str(alternate.with_suffix("")))
+    ]
+    assert conn.execute("SELECT id FROM messages ORDER BY idx").fetchall() == children
+
+
+def test_case_only_file_link_target_rename_preserves_the_session(
+    tmp_path: Path, conn: duckdb.DuckDBPyConnection
+) -> None:
+    from recall.services.coordinator import capture_path
+
+    root = tmp_path.resolve() / "configured"
+    root.mkdir()
+    original = tmp_path.resolve() / "Transcript.data"
+    original.write_text("".join(LINES))
+    alternate = original.with_name("transcript.data")
+    if not alternate.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    alias = root / "link.jsonl"
+    alias.symlink_to(original)
+    parser = ClaudeCodeParser(roots=(root,))
+    old_id = _index(conn, original, root=root, parser=parser)
+
+    original.rename(alternate)
+    assert capture_path(parser, alias)[1] == str(alternate)
+    assert _index(conn, alternate, root=root, parser=parser) == old_id
+    _walk(conn, root, parser=parser)
+
+    assert conn.execute("SELECT id, source_path FROM sessions").fetchall() == [
+        (old_id, str(alternate))
+    ]
+
+
+def test_hard_links_keep_separate_sessions_during_a_case_only_rename(
+    tmp_path: Path, conn: duckdb.DuckDBPyConnection
+) -> None:
+    root = tmp_path.resolve()
+    original = _custom_transcript(root, "project/Transcript.jsonl", LINES)
+    alternate = original.with_name("transcript.jsonl")
+    if not alternate.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    neighbor = original.with_name("Other.jsonl")
+    neighbor.hardlink_to(original)
+
+    first = _index(conn, original, root=root)
+    second = _index(conn, neighbor, root=root)
+    assert first != second
+    original.rename(alternate)
+    with neighbor.open("rb") as reader:
+        assert reader.read(1)
+        third = _index(conn, alternate, root=root)
+        _walk(conn, root)
+
+    # A surviving committed holder prevents adoption, even when the rename
+    # and the surviving hard link are both proven filesystem entries.
+    assert len({first, second, third}) == 3
+    assert _session_ids(conn) == sorted([first, second, third])
+    assert conn.execute("SELECT source_path FROM sessions WHERE id = ?", [second]).fetchone() == (
+        str(neighbor),
+    )
+
+
+@pytest.mark.parametrize(
+    ("replacement_kind", "different_spelling"),
+    [("fifo", True), ("empty-directory", True), ("populated-directory", True), ("fifo", False)],
+)
+def test_special_entry_membership_uses_the_recorded_spelling(
+    tmp_path: Path,
+    conn: duckdb.DuckDBPyConnection,
+    replacement_kind: str,
+    different_spelling: bool,
+) -> None:
+    root = tmp_path.resolve()
+    original = _custom_transcript(root, "project/Transcript.jsonl", LINES)
+    variant = original.with_name("transcript.jsonl")
+    if different_spelling and not variant.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+
+    control = _custom_transcript(root, "control/Other.jsonl", _other_lines(1))
+    control_id = _index(conn, control, root=root)
+    retained_id = _index(conn, original, root=root)
+    survivor = original.with_name("Copy.jsonl")
+    shutil.copyfile(original, survivor)
+    copy_id = _index(conn, survivor, root=root)
+    assert copy_id != retained_id
+    messages = conn.execute(
+        "SELECT id FROM messages WHERE session_id = ? ORDER BY idx", [retained_id]
+    ).fetchall()
+    assert messages
+
+    original.unlink()
+    replacement = variant if different_spelling else original
+    if replacement_kind == "fifo":
+        os.mkfifo(replacement)
+    else:
+        replacement.mkdir()
+        if replacement_kind == "populated-directory":
+            (replacement / "nested").mkdir()
+
+    _walk(conn, root)
+    old = SourceCatalog(conn, clock=lambda: 0.0).get("claude_code", str(original))
+    assert old is not None
+    if different_spelling:
+        assert old.missing
+        assert _session_ids(conn) == sorted([control_id, retained_id])
+        expected_path = survivor
+    else:
+        assert not old.missing
+        assert old.last_error is not None and "not a regular file" in old.last_error
+        assert _session_ids(conn) == sorted([control_id, retained_id, copy_id])
+        expected_path = original
+    assert conn.execute(
+        "SELECT source_path FROM sessions WHERE id = ?", [retained_id]
+    ).fetchone() == (str(expected_path),)
+    assert (
+        conn.execute(
+            "SELECT id FROM messages WHERE session_id = ? ORDER BY idx", [retained_id]
+        ).fetchall()
+        == messages
+    )
 
 
 def test_inserting_a_second_holder_keeps_an_ambiguous_predecessor(

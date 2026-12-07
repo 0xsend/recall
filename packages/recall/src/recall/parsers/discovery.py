@@ -15,6 +15,9 @@ from stat import S_ISDIR, S_ISREG
 from typing import Protocol
 
 from recall.core.transcripts import (
+    DIRECTORY_ENTRY_LIMIT,
+    physical_leaf_spelling,
+    physical_transcript_path,
     plain_transcript_name,
     plain_transcript_path,
     transcript_file,
@@ -28,7 +31,6 @@ ROOT_LIMIT = 1_024
 DIRECTORY_LIMIT = 100_000
 FILE_LINK_LIMIT = 100_000
 DEPTH_LIMIT = 256
-DIRECTORY_ENTRY_LIMIT = 65_536
 SCAN_ENTRY_LIMIT = 2_000_000
 DIAGNOSTIC_LIMIT = 32
 DETAIL_LIMIT = 256
@@ -299,6 +301,7 @@ class DiscoveryScope:
                             self.links.append(Link(child, target, root, _identity(status)))
                         self._visit(target, root, depth + 1, parent=path, entrance=child)
                     elif transcript_name_matches(entry.name, self.pattern):
+                        target = physical_leaf_spelling(target)
                         canonical = transcript_identity(child)
                         if canonical in self.file_links:
                             continue
@@ -484,11 +487,16 @@ class DiscoveryScope:
             if self._stopped(link.root):
                 return False
             try:
-                if (
-                    _identity(link.path.lstat()) != link.identity
-                    or Path(os.path.realpath(transcript_file(link.path), strict=True))
-                    != link.target
-                ):
+                if _identity(link.path.lstat()) != link.identity:
+                    self.fail(link.root, f"link changed during scan: {link.path}")
+                    continue
+                selected = transcript_file(link.path)
+                target = (
+                    Path(os.path.realpath(selected, strict=True))
+                    if link.target in self.directories
+                    else physical_transcript_path(selected)
+                )
+                if target != link.target:
                     self.fail(link.root, f"link changed during scan: {link.path}")
             except (OSError, RuntimeError) as error:
                 self.fail(link.root, error)

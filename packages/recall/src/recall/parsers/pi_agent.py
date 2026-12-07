@@ -21,6 +21,7 @@ from recall.core.models import (
     ToolCall,
     ToolResult,
 )
+from recall.core.transcripts import transcript_identity
 from recall.core.types import Role, Source
 from recall.parsers.capture import JsonlCapture
 from recall.parsers.checkpoint import (
@@ -87,7 +88,7 @@ class PiAgentParser:
         # accumulates across them (REQ-INDEX-026).
         carried = read_resume_state(resume_state, offset=offset, supported=frozenset())
         metadata = read_resume_metadata(carried, offset=offset)
-        absolute_path = str(path.expanduser().resolve())
+        absolute_path = str(transcript_identity(path))
         session_id_value = make_session_id(self.source.value, absolute_path)
         stat = path.stat()
         file_mtime = stat.st_mtime

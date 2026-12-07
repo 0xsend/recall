@@ -155,7 +155,9 @@ def test_offline_pages_equal_the_daemon_pages(lane: Lane) -> None:
     code, body = _status("--fields", "reconciliation")
     assert code == 0, body
     assert body["reconciliation"]["rpc_ready"] is False
-    assert len(body["reconciliation"]["source_page"]) == 5
+    rows = body["reconciliation"]["source_page"]
+    assert len(rows) == 5
+    assert all("session_id" not in row for row in rows)
     for forged in ("garbage", "codex\x1f/nonexistent/path.jsonl"):
         code, body = _status("--limit", "1", "--cursor", forged)
         assert code == 2, (forged, body)

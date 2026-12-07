@@ -4100,7 +4100,7 @@ class RpcServer:
                     captured[path] = NoParserForPath(f"no parser for {path}")
                     continue
                 try:
-                    root, resolved, signature = capture_path(parser, Path(path.path))
+                    root, resolved, signature = capture_path(parser, path)
                 except OSError as err:
                     captured[path] = err
                 else:

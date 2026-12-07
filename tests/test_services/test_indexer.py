@@ -934,6 +934,9 @@ def test_indexer_workers_prepare_sessions_concurrently_and_preserve_rows(
         ),
     ]
 
+    for item in discovered:
+        item.path.write_bytes(b"\n")
+
     config = AppConfig(
         data_dir=tmp_path / ".local/share/recall",
         db_path=tmp_path / ".local/share/recall/recall.duckdb",
