@@ -58,7 +58,7 @@ from recall.cli.rpc import (
     rpc_call_or_error,
 )
 from recall.cli.status_notices import _render_status_notice_from_status
-from recall.core.config import AppConfig
+from recall.core.config import AppConfig, StoragePaths
 from recall.core.daemon_status import SourcePage
 from recall.core.entrypoint import DetachedStartError, spawn_detached_recall
 from recall.core.poll_reads import PollRead, PollSnapshot, PollSnapshotSelected
@@ -86,18 +86,18 @@ def refuse_service_auto_fork(config: AppConfig) -> None:
 
 
 def _refuse_managed_auto_fork(config: AppConfig) -> None:
-    from recall.services.daemon import resolve_service_scope
+    from recall.services.daemon import service_for_read
 
     try:
-        scope = resolve_service_scope(config)
+        service, _ = service_for_read(config)
     except RuntimeError as err:
         raise RpcConnectionError(
             message=f"cannot identify installed service; refusing to auto-fork: {err}"
         ) from err
-    if scope.service is not None and scope.other_service is None:
+    if service is not None:
         raise RpcConnectionError(
             message=(
-                f"installed {scope.service.scheduler.value} service for data dir "
+                f"installed {service.scheduler.value} service for data dir "
                 f"{config.data_dir} has no reachable daemon; refusing to auto-fork. "
                 f"Start with: RECALL_DATA_DIR={shlex.quote(str(config.data_dir))} "
                 "recall daemon start"
@@ -109,7 +109,7 @@ def select_poll_snapshot(config: AppConfig, request: PollRead) -> None:
     """Admit a typed read only after positive installed systemd inactivity."""
     from recall.core.types import DaemonMode, SchedulerKind
     from recall.db.connection import check_database_schema
-    from recall.services.daemon import resolve_service_scope
+    from recall.services.daemon import service_for_read
 
     def unknown(reason: str) -> RpcConnectionError:
         return RpcConnectionError(
@@ -121,11 +121,10 @@ def select_poll_snapshot(config: AppConfig, request: PollRead) -> None:
         )
 
     try:
-        scope = resolve_service_scope(config)
+        service, needs_reload = service_for_read(config)
     except RuntimeError as err:
         raise unknown(str(err)) from err
-    service = scope.service
-    if service is None or scope.other_service is not None:
+    if service is None:
         check_database_schema(config)
         return
     if service.scheduler is not SchedulerKind.SYSTEMD or service.mode is not DaemonMode.POLL:
@@ -152,7 +151,7 @@ def select_poll_snapshot(config: AppConfig, request: PollRead) -> None:
         )
     detail = (
         "pending reload"
-        if scope.record.needs_reload
+        if needs_reload
         else f"pending job {activity.job}"
         if activity.job
         else state
@@ -160,7 +159,7 @@ def select_poll_snapshot(config: AppConfig, request: PollRead) -> None:
     if (
         state in {"active", "activating", "deactivating", "reloading"}
         or activity.job
-        or scope.record.needs_reload
+        or needs_reload
     ):
         raise RpcConnectionError(
             message=(
@@ -767,7 +766,7 @@ def start_command(
     params: str | None = typer.Option(None, "--params", help="Raw JSON input payload"),
     cta: bool = typer.Option(False, "--cta", help="Include call-to-action suggestions"),
 ) -> None:
-    """Start the installed daemon service; refuses when it runs another data dir."""
+    """Start the installed daemon service for the selected storage paths."""
     from recall.db.connection import check_database_schema
     from recall.services.daemon import start_daemon_durable
 
@@ -888,7 +887,7 @@ def stop_command(
     params: str | None = typer.Option(None, "--params", help="Raw JSON input payload"),
     cta: bool = typer.Option(False, "--cta", help="Include call-to-action suggestions"),
 ) -> None:
-    """Stop the installed daemon service; refuses when it runs another data dir (see --soft)."""
+    """Stop the installed daemon service for the selected storage paths (see --soft)."""
     from recall.services.daemon import (
         ServiceScope,
         lifecycle_scope,
@@ -944,14 +943,15 @@ def stop_command(
         )
         raise typer.Exit(code=2) from None
 
-    ctas_list = (
-        cta_for_daemon_stop(
-            service_runs_other_data_dir=isinstance(scope, ServiceScope)
-            and scope.other_service is not None
-        )
-        if (cta or output_format == OutputFormat.TEXT)
-        else []
-    )
+    ctas_list = []
+    if cta or output_format == OutputFormat.TEXT:
+        other = scope.other_service if isinstance(scope, ServiceScope) else None
+        if other is not None and other.data_dir != config.data_dir.resolve():
+            ctas_list = cta_for_daemon_stop(service_runs_other_data_dir=True)
+        elif result.get("stopped"):
+            ctas_list = cta_for_daemon_stop()
+        else:
+            ctas_list = cta_for_daemon_start()
 
     if output_format != OutputFormat.TEXT:
         try:
@@ -995,7 +995,7 @@ def restart_command(
     params: str | None = typer.Option(None, "--params", help="Raw JSON input payload"),
     cta: bool = typer.Option(False, "--cta", help="Include call-to-action suggestions"),
 ) -> None:
-    """Restart the installed daemon service; refuses when it runs another data dir."""
+    """Restart the installed daemon service for the selected storage paths."""
     from recall.services.daemon import restart_daemon_durable
 
     output_format = resolve_output_format_early(
@@ -1512,13 +1512,14 @@ def status_command(
         page_requested = (
             is_explicit_source(ctx, "limit") or "limit" in payload or cursor is not None
         )
+        config = AppConfig.load()
         # Only absence-class failures permit an owned offline snapshot.
         try:
             status = rpc_call_or_error("recall.daemon_status", rpc_params, auto_fork=False)
         except DaemonUnreachableError as err:
             from recall.services.daemon import offline_daemon_status
 
-            local_status, page = offline_daemon_status(AppConfig.load(), limit=limit, cursor=cursor)
+            local_status, page = offline_daemon_status(config, limit=limit, cursor=cursor)
             if page is None and page_requested:
                 raise DaemonUnreachableError(
                     code=ErrorCode.RUNTIME,
@@ -1530,6 +1531,8 @@ def status_command(
                 **serialize_data(local_status),
                 "reconciliation": _unreached_reconciliation(page),
             }
+        else:
+            status = _scope_rpc_service_status(status, config)
     except CliError as err:
         emit_error(err, output_format=output_format)
         raise typer.Exit(code=err.exit_code) from None
@@ -1565,7 +1568,7 @@ def status_command(
         # rather than issuing a second daemon_status RPC.
         health_notice = _render_status_notice_from_status(
             status_dict,
-            interval_seconds=AppConfig.load().daemon.interval,
+            interval_seconds=config.daemon.interval,
             include_informational=False,
         )
         if health_notice:
@@ -1586,6 +1589,42 @@ def status_command(
 
     _print_daemon_status_text(status_dict, limit=limit, cursor=cursor)
     render_cta_hints(ctas_list)
+
+
+def _scope_rpc_service_status(status: dict[str, Any], config: AppConfig) -> dict[str, Any]:
+    """Scope the daemon's cached measurement to this caller using the same socket."""
+    from recall.services.daemon import configured_daemon_command, describe_storage_mismatch
+
+    data_dir = status.get("service_data_dir")
+    db_path = status.get("service_db_path")
+    lock_path = status.get("service_lock_path")
+    if not (
+        status.get("installed")
+        and isinstance(data_dir, str)
+        and isinstance(db_path, str)
+        and isinstance(lock_path, str)
+    ):
+        return status
+    storage = StoragePaths(Path(data_dir), Path(db_path), Path(lock_path))
+    selected = config.storage_paths.resolved(Path.cwd())
+    if storage == selected:
+        return status
+    return {
+        **status,
+        "installed": False,
+        "scheduler": None,
+        "artifact_paths": (),
+        "command": configured_daemon_command(config),
+        "installed_mode": None,
+        "installed_binary_path": None,
+        "installed_binary_stale": False,
+        "launchd_legacy_label": False,
+        "launchd_legacy_leftover": False,
+        "scheduler_last_exit_status": None,
+        "scheduler_health_state": None,
+        "mode_mismatch_reason": None,
+        "service_identity_mismatch": describe_storage_mismatch(storage, selected),
+    }
 
 
 def _set_reconciliation_pause(
@@ -1910,7 +1949,11 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
     scheduler = s.get("scheduler") or ("unknown" if _service_status_unknown(s) else "none")
     if hasattr(scheduler, "value"):
         scheduler = scheduler.value
-    header = f"Daemon: version={version} mode={mode} scheduler={scheduler}"
+    header = f"Daemon: version={version} mode={mode}"
+    if s.get("service_identity_mismatch"):
+        header += " (service uses different storage)"
+    else:
+        header += f" scheduler={scheduler}"
     pid = s.get("daemon_pid")
     if pid is not None:
         header += f" pid={pid}"
@@ -2150,9 +2193,19 @@ def _print_daemon_status_text(
     # local fallback above has a snapshot failure to add.
     typer.echo(f"Configured scheduler: {configured}")
     installed = "unknown" if _service_status_unknown(s) else "yes" if s.get("installed") else "no"
-    typer.echo(f"Installed: {installed} ({actual})")
-    if s.get("service_data_dir") and not s.get("installed"):
+    if s.get("service_identity_mismatch"):
+        typer.echo("Installed for selected storage: no")
+    else:
+        typer.echo(f"Installed: {installed} ({actual})")
+    if s.get("service_db_path") and s.get("service_lock_path"):
+        typer.echo(
+            f"Service storage: data dir {s['service_data_dir']}, "
+            f"database {s['service_db_path']}, lock {s['service_lock_path']}"
+        )
+    elif s.get("service_data_dir") and not s.get("installed"):
         typer.echo(f"Service: runs data dir {s['service_data_dir']}, not this one")
+    if s.get("service_identity_mismatch"):
+        typer.echo(f"Service storage mismatch: {s['service_identity_mismatch']}")
     if s.get("service_identity_error"):
         typer.echo(f"Service: cannot identify: {s['service_identity_error']}")
     watched_dirs = s.get("watched_dirs", ())

@@ -215,11 +215,8 @@ def test_unavailable_schema_snapshot_preserves_service_refusal(
 
     monkeypatch.setattr(rpc_cli, "_in_process_server", None)
     monkeypatch.setattr(
-        "recall.services.daemon.resolve_service_scope",
-        lambda config: SimpleNamespace(
-            service=SimpleNamespace(scheduler=SimpleNamespace(value="systemd")),
-            other_service=None,
-        ),
+        "recall.services.daemon.service_for_read",
+        lambda config: (SimpleNamespace(scheduler=SimpleNamespace(value="systemd")), False),
     )
     process = None
     owner = None
@@ -439,11 +436,8 @@ def test_confirmed_future_recreation_respects_managed_service(
 
     monkeypatch.setattr(rpc_cli, "_in_process_server", None)
     monkeypatch.setattr(
-        "recall.services.daemon.resolve_service_scope",
-        lambda _config: SimpleNamespace(
-            service=SimpleNamespace(scheduler=SimpleNamespace(value="systemd")),
-            other_service=None,
-        ),
+        "recall.services.daemon.service_for_read",
+        lambda _config: (SimpleNamespace(scheduler=SimpleNamespace(value="systemd")), False),
     )
     before = _hashes(future_database)
     result = CliRunner().invoke(app, ["index", "--recreate", "--yes", "--json"])

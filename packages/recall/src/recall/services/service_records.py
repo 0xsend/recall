@@ -16,7 +16,7 @@ from enum import StrEnum
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from recall.core.config import default_data_dir_for
+from recall.core.config import StoragePaths, default_data_dir_for
 from recall.core.types import DaemonMode, SchedulerKind
 from recall.services.service_environment import (
     IdentityKey,
@@ -67,8 +67,7 @@ class SystemdActivity:
 @dataclass(frozen=True)
 class Service:
     scheduler: SchedulerKind
-    data_dir: Path
-    effective_data_dir: Path
+    storage: StoragePaths
     name: str
     path: Path | None
     command: str | None
@@ -82,6 +81,17 @@ class Service:
     # The final source of each identity key systemd sets or unsets (systemd only).
     identity_sources: tuple[tuple[IdentityKey, IdentitySource], ...] = ()
     activity: SystemdActivity | None = None
+    running_storage: StoragePaths | None = None
+
+    @property
+    def data_dir(self) -> Path:
+        return self.storage.data_dir
+
+    @property
+    def storage_drift(self) -> str | None:
+        if self.running_storage is None:
+            return None
+        return _running_drift(self.running_storage, self.storage)
 
 
 @dataclass(frozen=True)
@@ -110,11 +120,12 @@ class ArtifactSnapshot:
 
 @dataclass(frozen=True)
 class ServiceCapability:
-    """A record checked against the selected data dir, carried through recovery."""
+    """A record checked against the selected storage paths, carried through recovery."""
 
     record: SchedulerRecord
+    storage: StoragePaths
 
-    def snapshot_artifacts(self, data_dir: Path) -> tuple[ArtifactSnapshot, ...]:
+    def snapshot_artifacts(self) -> tuple[ArtifactSnapshot, ...]:
         if self.record.needs_reload:
             raise RuntimeError(
                 "cannot replace service artifacts: the manager requires daemon-reload"
@@ -137,9 +148,18 @@ class ServiceCapability:
                         service = _parse_plist_service(
                             snapshot.content, snapshot.path, label, dict(self.record.environment)
                         )
-                        if service.effective_data_dir != data_dir.resolve():
+                        differences = service.storage.differences(self.storage)
+                        if differences:
+                            paths = ", ".join(
+                                f"{key}={actual} (selected {selected})"
+                                for key, actual, selected in differences
+                            )
+                            if service.storage.data_dir != self.storage.data_dir:
+                                raise ValueError(
+                                    f"plist {snapshot.path} runs another data dir: {paths}"
+                                )
                             raise ValueError(
-                                f"plist {snapshot.path} runs another data dir: {service.data_dir}"
+                                f"plist {snapshot.path} uses different storage: {paths}"
                             )
             return snapshots
         except (
@@ -221,17 +241,25 @@ def account_home() -> Path:
     return path
 
 
-def _data_dir(environment: dict[str, str], cwd: Path) -> tuple[Path, Path]:
+def _storage_paths(
+    environment: dict[str, str], cwd: Path | None, *, for_read: bool = False
+) -> StoragePaths:
     if "RECALL_DATA_DIR" in environment:
-        literal = Path(environment["RECALL_DATA_DIR"])
+        data_dir = Path(environment["RECALL_DATA_DIR"])
     else:
         home = environment.get("HOME")
         if not home or not Path(home).is_absolute():
             raise ValueError("effective scheduler HOME is unavailable")
-        literal = default_data_dir_for(Path(home))
+        data_dir = default_data_dir_for(Path(home))
     # Tilde is an ordinary character in scheduler environment values.
-    effective = literal if literal.is_absolute() else cwd / literal
-    return literal, effective.resolve()
+    # Read admission only measures the socket's data directory.
+    if not for_read:
+        return StoragePaths.from_environment(data_dir, environment).resolved(cwd)
+    if not data_dir.is_absolute():
+        if cwd is None:
+            raise ValueError("no usable working directory for the relative data dir")
+        data_dir = cwd / data_dir
+    return StoragePaths.from_environment(data_dir.resolve(), {})
 
 
 def _scheduler_words(text: str) -> list[str]:
@@ -339,15 +367,17 @@ def _read(path: Path) -> bytes | None:
     return value
 
 
-def discover(scheduler: SchedulerKind, *, run: Query = query) -> SchedulerRecord:
+def discover(
+    scheduler: SchedulerKind, *, run: Query = query, for_read: bool = False
+) -> SchedulerRecord:
     try:
         match scheduler:
             case SchedulerKind.SYSTEMD:
-                return _systemd(run)
+                return _systemd(run, for_read=for_read)
             case SchedulerKind.LAUNCHD:
-                return _launchd(run)
+                return _launchd(run, for_read=for_read)
             case SchedulerKind.CRON:
-                return _cron(run)
+                return _cron(run, for_read=for_read)
             case _:
                 raise ValueError(f"unsupported scheduler {scheduler}")
     except (
@@ -362,7 +392,7 @@ def discover(scheduler: SchedulerKind, *, run: Query = query) -> SchedulerRecord
         raise ServiceLookupError(scheduler, str(err)) from err
 
 
-def _systemd(run: Query) -> SchedulerRecord:
+def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
     kind = SchedulerKind.SYSTEMD
     fields = [
         "LoadState",
@@ -480,13 +510,9 @@ def _systemd(run: Query) -> SchedulerRecord:
     # than the "-" used in unit files (including the default user home).
     cwd = service["WorkingDirectory"].removeprefix("!")
     working = account_home() if cwd in {"", "~"} else _absolute(cwd, "working directory")
-    if (
-        service["WorkingDirectory"].startswith("!")
-        and not working.is_dir()
-        and not Path(environment.get("RECALL_DATA_DIR", "/")).is_absolute()
-    ):
-        raise ValueError("optional working directory is unavailable for a relative data dir")
-    literal, effective = _data_dir(environment, working)
+    if service["WorkingDirectory"].startswith("!") and not working.is_dir():
+        working = None
+    storage = _storage_paths(environment, working, for_read=for_read)
     mode = DaemonMode.POLL if service["Type"] == "oneshot" else DaemonMode.WATCH
     command_match = re.search(r"argv\[\]=(.*?)(?: ;|$)", service["ExecStart"])
     if command_match is None or service["ExecStart"].count("argv[]=") != 1:
@@ -500,10 +526,11 @@ def _systemd(run: Query) -> SchedulerRecord:
     if job and re.fullmatch(r"[1-9][0-9]*", job) is None:
         raise ValueError("malformed systemd Job")
     activity = SystemdActivity(service["ActiveState"], pid, job)
+    running = None
     if pid and service["ActiveState"] in _SYSTEMD_RUNNING_STATES:
         _require_spawned_main_process(service, pid)
         scope, _ = show("init.scope", ["LoadState", "ControlGroup"])
-        running = _running_data_dir(pid, scope.get("ControlGroup", ""))
+        running = _running_storage(pid, scope.get("ControlGroup", ""), for_read=for_read)
         # The process read above is the manager's child, so its number stays its
         # own until the manager reaps it; systemd clears MainPID before reaping and
         # restamps the main process whenever it changes. The same pair now means
@@ -515,20 +542,15 @@ def _systemd(run: Query) -> SchedulerRecord:
                 "recall-daemon.service's main process changed during identification "
                 f"(MainPID {pid} -> {again.get('MainPID') or 'none'}); retry"
             )
-        if running != effective:
-            raise ValueError(
-                f"recall-daemon.service is running data dir {running} but its next start "
-                f"would use {effective} (changed since it started); restart it with "
-                "systemctl --user restart recall-daemon.service, or restore the previous setting"
-            )
+        if for_read and (drift := _running_drift(running, storage, for_read=True)) is not None:
+            raise ValueError(drift)
     if mode is DaemonMode.POLL:
         again, again_files = show("recall-daemon.service", fields)
         if again != service or again_files != environment_files:
             raise ValueError("recall-daemon.service changed during identification; retry")
     record = Service(
         kind,
-        literal,
-        effective,
+        storage,
         "recall-daemon.service",
         service_path,
         command,
@@ -541,6 +563,7 @@ def _systemd(run: Query) -> SchedulerRecord:
         ),
         tuple((key, sources[key.value]) for key in IdentityKey if key.value in sources),
         activity,
+        running,
     )
     return SchedulerRecord(
         kind,
@@ -590,25 +613,34 @@ def _require_spawned_main_process(service: dict[str, str], pid: int) -> None:
         )
 
 
-def _running_data_dir(pid: int, manager_scope: str) -> Path:
-    """The data dir the service's running process uses, from its exec-time state.
-
-    The process keeps the environment and working directory it started with,
-    even after its unit, manager or environment files change. This assumes the
-    daemon neither rewrites its environment block nor changes directory.
-    """
+def _running_storage(pid: int, manager_scope: str, *, for_read: bool) -> StoragePaths:
+    """Read the exec-time paths of a daemon that keeps its environment and cwd."""
     process = read_process_identity(pid, manager_scope)
-    data_dir = process.environment.get("RECALL_DATA_DIR")
-    if data_dir is not None and not Path(data_dir).is_absolute():
-        if process.working_directory is None:
-            raise ValueError(f"recall-daemon.service process {pid} has no usable working directory")
-        cwd = process.working_directory
-    else:
-        cwd = Path("/")
     try:
-        return _data_dir(process.environment, cwd)[1]
+        return _storage_paths(process.environment, process.working_directory, for_read=for_read)
     except ValueError as err:
         raise ValueError(f"recall-daemon.service process {pid}: {err}") from None
+
+
+def _running_drift(
+    running: StoragePaths, next_start: StoragePaths, *, for_read: bool = False
+) -> str | None:
+    differences = running.differences(next_start)
+    if for_read:
+        differences = tuple(
+            difference for difference in differences if difference[0] == "RECALL_DATA_DIR"
+        )
+    if not differences:
+        return None
+    paths = []
+    for key, actual, expected in differences:
+        label = "data dir" if key == "RECALL_DATA_DIR" else key
+        paths.append(f"running {label} {actual} but its next start would use {expected}")
+    detail = ". ".join(paths)
+    return (
+        f"recall-daemon.service is {detail} (changed since it started); restart it with "
+        "systemctl --user restart recall-daemon.service, or restore the previous setting"
+    )
 
 
 @dataclass(frozen=True)
@@ -790,11 +822,13 @@ def _launchd_print_schedule(record: LaunchdPrint) -> DaemonMode:
     return _launchd_schedule(schedule)
 
 
-def _plist_service(path: Path, label: str, inherited: dict[str, str]) -> Service | None:
+def _plist_service(
+    path: Path, label: str, inherited: dict[str, str], *, for_read: bool
+) -> Service | None:
     content = _read(path)
     if content is None:
         return None
-    return _parse_plist_service(content, path, label, inherited)
+    return _parse_plist_service(content, path, label, inherited, for_read=for_read)
 
 
 class _PlistDictionary(dict[str, object]):
@@ -810,7 +844,7 @@ class _PlistDictionary(dict[str, object]):
 
 
 def _parse_plist_service(
-    content: bytes, path: Path, label: str, inherited: dict[str, str]
+    content: bytes, path: Path, label: str, inherited: dict[str, str], *, for_read: bool = False
 ) -> Service:
     value = plistlib.loads(content, dict_type=_PlistDictionary)
     if not isinstance(value, dict) or value.get("Label") != label:
@@ -826,13 +860,13 @@ def _parse_plist_service(
     ):
         raise ValueError(f"invalid launchd plist program/environment: {path}")
     working = _absolute(value.get("WorkingDirectory", "/"), "WorkingDirectory")
-    literal, effective = _data_dir(inherited | environment, working)
+    storage = _storage_paths(inherited | environment, working, for_read=for_read)
     _validate_command(shlex.join(args))
     mode = _launchd_schedule(value)
-    return Service(SchedulerKind.LAUNCHD, literal, effective, label, path, shlex.join(args), mode)
+    return Service(SchedulerKind.LAUNCHD, storage, label, path, shlex.join(args), mode)
 
 
-def _launchd(run: Query) -> SchedulerRecord:
+def _launchd(run: Query, *, for_read: bool) -> SchedulerRecord:
     kind = SchedulerKind.LAUNCHD
     domain = f"gui/{os.getuid()}"
     result = _ask(kind, ["launchctl", "print", domain], run)
@@ -853,9 +887,8 @@ def _launchd(run: Query) -> SchedulerRecord:
         record = _launchd_print(result.stdout, f"{domain}/{label}")
         path = _absolute(record.fields["path"], "launchd path")
         environment = inherited | _launchd_environment(record)
-        literal, effective = _data_dir(
-            environment, _absolute(record.fields.get("working directory", "/"), "working directory")
-        )
+        working = _absolute(record.fields.get("working directory", "/"), "working directory")
+        storage = _storage_paths(environment, working, for_read=for_read)
         arguments = record.blocks.get("arguments")
         args = arguments.arguments if arguments is not None else ()
         command = shlex.join(args) if args else record.fields.get("program")
@@ -864,19 +897,17 @@ def _launchd(run: Query) -> SchedulerRecord:
         _validate_command(command)
         mode = _launchd_print_schedule(record)
         pid = int(record.fields.get("pid", "0"))
-        services.append(
-            Service(kind, literal, effective, label, path, command, mode, True, pid or None)
-        )
+        services.append(Service(kind, storage, label, path, command, mode, True, pid or None))
     if len(absent) == 2:
         services = [
             service
             for path, label in zip(paths, absent, strict=True)
-            if (service := _plist_service(path, label, inherited)) is not None
+            if (service := _plist_service(path, label, inherited, for_read=for_read)) is not None
         ]
     else:
         for path in paths:
             if path.stem in absent:
-                stopped = _plist_service(path, path.stem, inherited)
+                stopped = _plist_service(path, path.stem, inherited, for_read=for_read)
                 if stopped is not None:
                     services.append(stopped)
         services.sort(key=lambda service: service.name != LAUNCHD_LABEL)
@@ -892,7 +923,7 @@ def _launchd(run: Query) -> SchedulerRecord:
     )
 
 
-def _cron(run: Query) -> SchedulerRecord:
+def _cron(run: Query, *, for_read: bool) -> SchedulerRecord:
     kind = SchedulerKind.CRON
     result = _ask(kind, ["crontab", "-l"], run)
     if result.returncode:
@@ -921,10 +952,15 @@ def _cron(run: Query) -> SchedulerRecord:
         return SchedulerRecord(kind, (), (), crontab=result.stdout)
     if job.command is not None:
         _validate_command(job.command)
-    environment = {"HOME": str(account_home())} | job.environment
-    cwd = _absolute(environment["HOME"], "cron HOME")
-    literal, effective = _data_dir(environment, cwd)
-    service = Service(kind, literal, effective, "recall daemon", None, job.command, DaemonMode.POLL)
+    cron_environment = {"HOME": str(account_home())} | job.environment
+    environment = cron_environment | job.command_environment
+    # cron changes directory before the shell applies inline assignments.
+    home = environment["HOME"] if for_read else cron_environment["HOME"]
+    cwd = _absolute(home, "cron HOME")
+    storage = _storage_paths(
+        environment, cwd if for_read or cwd.is_dir() else None, for_read=for_read
+    )
+    service = Service(kind, storage, "recall daemon", None, job.command, DaemonMode.POLL)
     return SchedulerRecord(kind, (service,), (), crontab=result.stdout)
 
 
@@ -936,9 +972,10 @@ class CronJob:
     """The recall block of a crontab, read as cron runs it."""
 
     environment: dict[str, str]
-    """What cron gives the job: earlier `NAME = value` lines, then the entry's own prefix."""
+    """What cron gives the shell from earlier `NAME = value` lines."""
     command: str | None
     """The entry line after its schedule, prefix included; None when the block has no entry."""
+    command_environment: dict[str, str]
 
 
 def cron_job(crontab: str) -> CronJob | None:
@@ -957,7 +994,7 @@ def cron_job(crontab: str) -> CronJob | None:
             inside_block = True
             continue
         if stripped == CRON_END_MARKER and inside_block:
-            return CronJob(environment, None)
+            return CronJob(environment, None, {})
         if not stripped or stripped.startswith("#"):
             continue
         assignment = _CRON_ENVIRONMENT_LINE.fullmatch(stripped)
@@ -966,7 +1003,7 @@ def cron_job(crontab: str) -> CronJob | None:
             continue
         if inside_block:
             return _cron_entry(environment, stripped)
-    return CronJob(environment, None) if inside_block else None
+    return CronJob(environment, None, {}) if inside_block else None
 
 
 def _cron_entry(environment: dict[str, str], line: str) -> CronJob:
@@ -974,7 +1011,7 @@ def _cron_entry(environment: dict[str, str], line: str) -> CronJob:
     schedule_fields = 1 if line.startswith("@") else 5
     words = (_shell_words(line) or [])[schedule_fields:]
     command = " ".join(shlex.quote(word) for word in words) if words else None
-    return CronJob(environment | _assignments(words), command)
+    return CronJob(environment, command, _assignments(words))
 
 
 def _unquote_cron_value(value: str) -> str:

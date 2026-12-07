@@ -682,6 +682,55 @@ def _load_source_configs(data: dict[str, object]) -> dict[str, SourceConfig]:
 
 
 @dataclass(frozen=True)
+class StoragePaths:
+    """The data directory, database and lock selected by a daemon."""
+
+    data_dir: Path
+    db_path: Path
+    lock_path: Path
+
+    @classmethod
+    def from_environment(cls, data_dir: Path, environment: Mapping[str, str]) -> StoragePaths:
+        return cls(
+            data_dir,
+            Path(environment.get("RECALL_DB_PATH", data_dir / "recall.duckdb")),
+            Path(environment.get("RECALL_LOCK_PATH", data_dir / "recall.lock")),
+        )
+
+    def resolved(self, cwd: Path | None) -> StoragePaths:
+        return StoragePaths(
+            _resolve_storage_path(self.data_dir, cwd),
+            _resolve_storage_path(self.db_path, cwd),
+            _resolve_storage_path(self.lock_path, cwd),
+        )
+
+    @property
+    def environment(self) -> dict[str, Path]:
+        return {
+            "RECALL_DATA_DIR": self.data_dir,
+            "RECALL_DB_PATH": self.db_path,
+            "RECALL_LOCK_PATH": self.lock_path,
+        }
+
+    def differences(self, other: StoragePaths) -> tuple[tuple[str, Path, Path], ...]:
+        return tuple(
+            (key, path, other_path)
+            for (key, path), other_path in zip(
+                self.environment.items(), other.environment.values(), strict=True
+            )
+            if path != other_path
+        )
+
+
+def _resolve_storage_path(path: Path, cwd: Path | None) -> Path:
+    if path.is_absolute():
+        return path.resolve()
+    if cwd is None:
+        raise ValueError("no usable working directory for relative storage paths")
+    return (cwd / path).resolve()
+
+
+@dataclass(frozen=True)
 class AppConfig:
     data_dir: Path
     db_path: Path
@@ -697,6 +746,10 @@ class AppConfig:
     # Per-source discovery roots; a source absent here uses its parser default.
     sources: Mapping[str, SourceConfig] = field(default_factory=dict)
 
+    @property
+    def storage_paths(self) -> StoragePaths:
+        return StoragePaths(self.data_dir, self.db_path, self.lock_path)
+
     @classmethod
     def load(cls) -> AppConfig:
         home = Path.home()
@@ -704,8 +757,7 @@ class AppConfig:
         default_config_path = Path(
             os.environ.get("RECALL_CONFIG_PATH", home / ".config/recall/config.toml")
         )
-        db_path = Path(os.environ.get("RECALL_DB_PATH", default_data_dir / "recall.duckdb"))
-        lock_path = Path(os.environ.get("RECALL_LOCK_PATH", default_data_dir / "recall.lock"))
+        storage = StoragePaths.from_environment(default_data_dir, os.environ)
 
         fts_section: dict[str, object] | None = None
         embed_section: dict[str, object] | None = None
@@ -899,8 +951,8 @@ class AppConfig:
 
         return cls(
             data_dir=default_data_dir,
-            db_path=db_path,
-            lock_path=lock_path,
+            db_path=storage.db_path,
+            lock_path=storage.lock_path,
             config_path=default_config_path,
             fts=fts,
             embedding=embedding,

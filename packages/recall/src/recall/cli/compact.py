@@ -410,7 +410,7 @@ def _stop_daemon(config: AppConfig) -> tuple[bool, ServiceCapability | None]:
         if capability is not None:
             record = capability.record
             if record.scheduler == SchedulerKind.LAUNCHD:
-                capability.snapshot_artifacts(config.data_dir)
+                capability.snapshot_artifacts()
             if record.scheduler == SchedulerKind.CRON:
                 assert record.crontab is not None
                 _write_crontab(_remove_cron_block(record.crontab))
@@ -457,9 +457,10 @@ def _blocking_scheduler_for_compact(
             "Alternatively, stop and remove the service for this data dir from such a session "
             "before retrying.",
         ) from err
-    if scope.other_service is not None or scope.service is None:
+    capability = scope.authorize_compaction()
+    if capability is None:
         return None, None
-    capability = scope.authorize(config, "stop")
+    assert scope.service is not None
     return capability, scope.service.pid
 
 

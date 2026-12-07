@@ -113,4 +113,4 @@ def test_systemd_default_working_directory_is_account_home(
 
     record = service_records.discover(SchedulerKind.SYSTEMD, run=query)
     assert record.service is not None
-    assert record.service.effective_data_dir == account / "relative"
+    assert record.service.data_dir == account / "relative"

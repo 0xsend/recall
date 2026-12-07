@@ -63,11 +63,8 @@ def poll_host(socket_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setenv(key, str(path))
     monkeypatch.setattr(rpc_cli, "_in_process_server", None)
     monkeypatch.setattr(
-        "recall.services.daemon.resolve_service_scope",
-        lambda _config: SimpleNamespace(
-            service=SimpleNamespace(scheduler=SimpleNamespace(value="systemd")),
-            other_service=None,
-        ),
+        "recall.services.daemon.service_for_read",
+        lambda _config: (SimpleNamespace(scheduler=SimpleNamespace(value="systemd")), False),
     )
 
     def no_fork(*_args: object, **_kwargs: object) -> None:
