@@ -477,12 +477,7 @@ def test_req_fts_sidecar_018_locked_sidecar_commits_raw_turn_and_defers_keyword_
 
 @dataclass
 class PublicationWaits:
-    """Charge a controlled clock when SQLite admits a contended retry.
-
-    SQLite still owns the locks and executes the transactions. Its positive
-    busy_timeout marks retry admission; advancing the injected clock there
-    excludes fixture work and host scheduling from the lock-wait contract.
-    """
+    """Advance a controlled clock while real SQLite holds the reader locks."""
 
     now: float = 0.0
     release_reader: sqlite3.Connection | None = None
@@ -490,14 +485,9 @@ class PublicationWaits:
     def clock(self) -> float:
         return self.now
 
-    def trace(self, statement: str) -> None:
-        if not statement.startswith("PRAGMA busy_timeout = "):
-            return
-        milliseconds = int(statement.removeprefix("PRAGMA busy_timeout = "))
-        if milliseconds == 0:
-            return
+    def sleep(self, seconds: float) -> None:
         if self.release_reader is None:
-            self.now += milliseconds / 1000
+            self.now += seconds
         else:
             # The first reader consumes 0.7 s of the budget and then releases
             # its lock. The next batch must receive only the remainder.
@@ -512,14 +502,7 @@ def publication_waits(monkeypatch: pytest.MonkeyPatch) -> PublicationWaits:
 
     class ControlledDeadline(fts_sidecar.PublicationDeadline):
         def __init__(self) -> None:
-            super().__init__(clock=waits.clock)
-
-        def run_locking(self, conn: sqlite3.Connection, statement: str) -> None:
-            conn.set_trace_callback(waits.trace)
-            try:
-                super().run_locking(conn, statement)
-            finally:
-                conn.set_trace_callback(None)
+            super().__init__(clock=waits.clock, sleep=waits.sleep)
 
     monkeypatch.setattr(fts_sidecar_stage, "PublicationDeadline", ControlledDeadline)
     return waits
@@ -588,6 +571,61 @@ def test_req_fts_sidecar_018_publication_wait_is_one_deadline(
     assert all((key in published) != (key in pending) for key in staged)
     assert _counter(recorder, "keyword_publish_deferrals") == deferrals + 1
     assert _counter(recorder, "keyword_publish_commits") == commits + 1
+
+
+@pytest.mark.parametrize(
+    ("wake_at", "committed"),
+    [(0.0009, True), (0.001, False), (0.0011, False)],
+    ids=["before-deadline", "at-deadline", "after-deadline"],
+)
+def test_req_fts_sidecar_018_commit_admission_and_late_success(
+    tmp_path: Path, wake_at: float, committed: bool
+) -> None:
+    path = sidecar_path(tmp_path)
+    open_sidecar(path).close()
+    now = 0.0
+    reader_released = False
+
+    with (
+        closing(_native.sqlite_connect(path, isolation_level=None)) as reader,
+        closing(fts_sidecar.open_sidecar_for_publication(path)) as writer,
+    ):
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM message_fts_rowid").fetchone()
+
+        def wake(seconds: float) -> None:
+            nonlocal now, reader_released
+            assert seconds == pytest.approx(0.001)
+            reader.execute("COMMIT")
+            reader_released = True
+            now = wake_at
+
+        def finish_late(sql: str) -> None:
+            nonlocal now
+            if sql == "COMMIT" and reader_released:
+                now = 0.002
+
+        writer.set_trace_callback(finish_late)
+        deadline = fts_sidecar.PublicationDeadline(
+            remaining_seconds=0.001, clock=lambda: now, sleep=wake
+        )
+
+        def publish() -> None:
+            with fts_sidecar.publish_sidecar(writer, deadline=deadline) as publication:
+                publication.messages([("new", "publishedtoken", "")])
+
+        if committed:
+            publish()
+            assert now == 0.002
+        else:
+            with pytest.raises(fts_sidecar.PublicationDeadlineExceededError) as caught:
+                publish()
+            assert str(caught.value.__cause__) == "database is locked"
+        assert reader_released
+        assert deadline.exhausted
+        assert not writer.in_transaction
+
+    assert _keyword_hits(path, "publishedtoken") == (["new"] if committed else [])
 
 
 def _changed_context_cycle(

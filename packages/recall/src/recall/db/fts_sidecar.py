@@ -29,6 +29,7 @@ KEYWORD_PUBLISH_DEADLINE_S = 1.0
 # A longer hold defers the sync to keyword repair instead of failing the
 # daemon, and keeps one retry inside a writer turn's bound (REQ-FTS-SIDECAR-018).
 KEYWORD_SYNC_LOCK_WAIT_S = 1.0
+_LOCK_RETRY_INTERVAL_S = 0.001
 _FTS_ROWID_LOOKUP_CHUNK = 500
 
 type _FtsKind = Literal["message", "tool_call"]
@@ -926,6 +927,7 @@ class PublicationDeadline:
 
     remaining_seconds: float = KEYWORD_PUBLISH_DEADLINE_S
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
+    sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
 
     @property
     def exhausted(self) -> bool:
@@ -937,39 +939,60 @@ class PublicationDeadline:
         A busy `COMMIT` leaves its transaction open, so the retry is valid for
         both statements.
         """
-        conn.execute("PRAGMA busy_timeout = 0")
         try:
             conn.execute(statement)
-            return
         except sqlite3.OperationalError as err:
             if not is_lock_contention(err):
                 raise
-            if self.exhausted:
+            started = self.clock()
+            try:
+                with Span(Stage.KEYWORD_PUBLISH_LOCK):
+                    _retry_contended(
+                        lambda: conn.execute(statement),
+                        err,
+                        expires_at=started + self.remaining_seconds,
+                        clock=self.clock,
+                        sleep=self.sleep,
+                    )
+            except sqlite3.OperationalError as contention:
+                if not is_lock_contention(contention):
+                    raise
                 raise PublicationDeadlineExceededError(
-                    f"keyword publication lock wait exceeded {KEYWORD_PUBLISH_DEADLINE_S}s"
-                ) from err
-        started = self.clock()
-        conn.execute(f"PRAGMA busy_timeout = {max(1, int(self.remaining_seconds * 1000))}")
-        try:
-            with Span(Stage.KEYWORD_PUBLISH_LOCK):
-                conn.execute(statement)
-        except sqlite3.OperationalError as err:
-            if not is_lock_contention(err):
-                raise
-            raise PublicationDeadlineExceededError(
-                f"keyword publication lock wait exceeded {KEYWORD_PUBLISH_DEADLINE_S}s: {err}"
-            ) from err
-        finally:
-            self.remaining_seconds -= self.clock() - started
-            # Body statements never wait: under a reader, a cache spill would
-            # otherwise spend the whole timeout uncharged and then succeed.
-            conn.execute("PRAGMA busy_timeout = 0")
+                    f"keyword publication lock wait exceeded {KEYWORD_PUBLISH_DEADLINE_S}s: "
+                    f"{contention}"
+                ) from contention
+            finally:
+                self.remaining_seconds -= self.clock() - started
 
 
 def is_lock_contention(err: sqlite3.Error) -> bool:
     """Whether SQLite refused the statement because another connection holds a lock."""
     code = getattr(err, "sqlite_errorcode", 0) & 0xFF
     return code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+
+def _retry_contended[T](
+    operation: Callable[[], T],
+    contention: sqlite3.OperationalError,
+    *,
+    expires_at: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    retryable: Callable[[sqlite3.OperationalError], bool] = is_lock_contention,
+) -> T:
+    """Admit zero-wait retries before expiry and preserve their SQLite error."""
+    while (remaining := expires_at - clock()) > 0:
+        sleep(min(_LOCK_RETRY_INTERVAL_S, remaining))
+        check_read_cancelled()
+        if clock() >= expires_at:
+            break
+        try:
+            return operation()
+        except sqlite3.OperationalError as err:
+            if not retryable(err):
+                raise
+            contention = err
+    raise contention
 
 
 @contextmanager
@@ -993,6 +1016,9 @@ def publish_sidecar(
     if deadline is None:
         conn.execute("BEGIN IMMEDIATE")
     else:
+        # Body statements must also stay zero-wait. A cache spill cannot wait
+        # outside the lock interval the deadline owns.
+        conn.execute("PRAGMA busy_timeout = 0")
         deadline.run_locking(conn, "BEGIN IMMEDIATE")
     publication = _Publication(conn)
     try:
