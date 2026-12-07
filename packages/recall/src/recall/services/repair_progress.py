@@ -335,3 +335,13 @@ def repair_in_progress_notice(config: AppConfig) -> str | None:
     if view is None:
         return None
     return f"{view['message']}; see `recall daemon status`"
+
+
+def repair_lock_message(config: AppConfig, fallback: str) -> str:
+    """Describe an active repair when explaining an existing lock refusal."""
+    try:
+        notice = repair_in_progress_notice(config)
+    except UnicodeDecodeError:
+        # A partial refusal marker can outlive its writer. Keep the lock diagnostic.
+        return fallback
+    return notice or fallback

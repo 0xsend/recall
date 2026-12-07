@@ -1,5 +1,6 @@
 """`daemon status` and the CLI say what an automatic index repair is doing, without a daemon."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -657,6 +658,28 @@ def test_confirmed_compaction_names_the_repair_on_ownership_conflict(scratch, ef
     assert error["message"].startswith("automatic index repair in progress")
     assert "recall daemon status" in error["message"]
     assert "recall daemon stop" not in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("marker", "message"),
+    [
+        (None, "automatic index repair in progress"),
+        (b"\xc3", "another recall index is running"),
+    ],
+    ids=["no-marker", "incomplete-marker"],
+)
+def test_compaction_keeps_the_advisory_lock_refusal(scratch, effects, marker, message) -> None:
+    config, _ = scratch
+    with _owner(config), config.lock_path.open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if marker is not None:
+            (config.data_dir / REFUSAL_FILENAME).write_bytes(marker)
+        result = CliRunner().invoke(app, ["compact", "--yes", "--json"])
+
+    assert result.exit_code == 1
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "LOCKED"
+    assert error["message"].startswith(message)
 
 
 def test_a_cli_data_call_refuses_with_the_repair_instead_of_forking(

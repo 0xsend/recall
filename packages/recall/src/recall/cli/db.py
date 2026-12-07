@@ -52,7 +52,7 @@ from recall.db.ownership import (
 from recall.services.move_census import MoveCensus, census_moved_duplicates
 from recall.services.moves import MovedDuplicate, apply_moved_duplicates
 from recall.services.recovery_admission import RecoveryAdmission
-from recall.services.repair_progress import repair_in_progress_notice
+from recall.services.repair_progress import repair_in_progress_notice, repair_lock_message
 from recall.services.self_repair import DaemonStartupRefused
 
 app = typer.Typer(help="Local database maintenance commands")
@@ -300,7 +300,7 @@ def _probe_indexes_locally(config: AppConfig, sample: int) -> dict[str, Any]:
         if is_lock_conflict(err):
             raise CliError(
                 code=ErrorCode.RUNTIME,
-                message=repair_in_progress_notice(config) or READONLY_BLOCKED_MESSAGE,
+                message=repair_lock_message(config, READONLY_BLOCKED_MESSAGE),
                 exit_code=2,
             ) from None
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=2) from err
