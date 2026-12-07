@@ -21,7 +21,15 @@ RECALL = str(Path(sys.executable).with_name("recall"))
 def data(socket_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("RECALL_DATA_DIR", str(socket_dir))
     monkeypatch.setenv("RECALL_CONFIG_PATH", str(socket_dir / "config.toml"))
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "RECALL_CONTEXT_API_KEY",
+        "RECALL_CONTEXT_MODE",
+        "RECALL_CONTEXT_EXECUTABLE",
+        "RECALL_DAEMON_EMBED",
+        "RECALL_DAEMON_MODE",
+    ):
+        monkeypatch.delenv(name, raising=False)
     return socket_dir
 
 
@@ -92,6 +100,51 @@ def test_watch_refuses_unavailable_context_before_bind(data: Path, embed: bool) 
         assert json.loads(status.stdout)["daemon_pid"] == process.pid
 
 
+@pytest.mark.parametrize("embed", [False, True])
+def test_watch_refuses_a_missing_mlx_extra_at_start(data: Path, embed: bool) -> None:
+    configure(data, "llm-local", embed=embed)
+    # The development environment installs MLX. Simulate absent metadata only
+    # in this CLI process so its real startup path has to reject it.
+    launch = (
+        "import importlib.util, sys\n"
+        "find_spec = importlib.util.find_spec\n"
+        "def find(name, *args, **kwargs):\n"
+        "    if name in {'mlx', 'mlx_lm'}: return None\n"
+        "    return find_spec(name, *args, **kwargs)\n"
+        "importlib.util.find_spec = find\n"
+        "sys.argv = sys.argv[1:]\n"
+        "from recall.cli import main\n"
+        "main()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", launch, RECALL, "daemon"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 1 and not result.stdout, result
+    assert_context_error(result.stderr, "llm-local", "No module named 'mlx_lm'")
+    assert "recall[mlx]" in result.stderr
+    assert_offline(data)
+
+
+@pytest.mark.parametrize("embed", [False, True])
+def test_watch_refuses_an_installed_remote_sdk_without_a_credential(
+    data: Path, monkeypatch: pytest.MonkeyPatch, embed: bool
+) -> None:
+    configure(data, "llm-remote", embed=embed)
+    modules = module_path(data, monkeypatch)
+    (modules / "anthropic.py").write_text(
+        "def Anthropic(**kwargs):\n    raise AssertionError('unexpected SDK initialization')\n"
+    )
+    result = recall("daemon")
+    assert result.returncode == 1 and not result.stdout, result
+    assert_context_error(result.stderr, "llm-remote", "anthropic api_key is not set")
+    assert "ANTHROPIC_API_KEY" in result.stderr
+    assert_offline(data)
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -135,14 +188,19 @@ def test_running_daemon_checks_empty_index_and_recreate_at_admission(data: Path)
         assert json.loads(successful.stdout)["total"] == 0
 
 
-def fake_mlx(data: Path, monkeypatch: pytest.MonkeyPatch, module_body: str) -> None:
+def module_path(data: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     modules = data / "modules"
     modules.mkdir()
-    (modules / "mlx.py").touch()
-    (modules / "mlx_lm.py").write_text(module_body)
     monkeypatch.setenv(
         "PYTHONPATH", os.pathsep.join((str(modules), os.environ.get("PYTHONPATH", "")))
     )
+    return modules
+
+
+def fake_mlx(data: Path, monkeypatch: pytest.MonkeyPatch, module_body: str) -> None:
+    modules = module_path(data, monkeypatch)
+    (modules / "mlx.py").touch()
+    (modules / "mlx_lm.py").write_text(module_body)
 
 
 def test_mlx_startup_imports_dependencies_and_leaves_weights_cold(
@@ -207,21 +265,33 @@ def test_inconclusive_native_import_is_reaped_and_startup_continues(
         )
 
 
-def test_once_interrupted_during_native_check_reaps_its_child(
-    data: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("arguments", "interruption", "exit_status"),
+    [
+        (("--once", "--json"), signal.SIGINT, 130),
+        (("--once", "--json"), signal.SIGTERM, -signal.SIGTERM),
+        ((), signal.SIGTERM, -signal.SIGTERM),
+    ],
+)
+def test_startup_interrupted_during_native_check_reaps_its_child(
+    data: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: tuple[str, ...],
+    interruption: signal.Signals,
+    exit_status: int,
 ) -> None:
     pid_file = _stall_import(data, monkeypatch)
     with subprocess.Popen(
-        [RECALL, "daemon", "--once", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        [RECALL, "daemon", *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as process:
         try:
             deadline = time.monotonic() + 5
             while not (pid_file.exists() and pid_file.stat().st_size):
                 assert process.poll() is None and time.monotonic() < deadline
                 time.sleep(0.025)
-            process.send_signal(signal.SIGINT)
+            process.send_signal(interruption)
             stdout, _ = process.communicate(timeout=5)
-            assert process.returncode == 130 and not stdout
+            assert process.returncode == exit_status and not stdout
         finally:
             if process.poll() is None:
                 process.kill()

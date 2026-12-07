@@ -662,6 +662,10 @@ class CycleInterrupted(Exception):
 class StartupInterrupted(Exception):
     """A shutdown request interrupted context prerequisite checking."""
 
+    def __init__(self, term_signal: signal.Signals | None) -> None:
+        super().__init__("startup interrupted during context prerequisite checking")
+        self.term_signal = term_signal
+
 
 class CyclePhase(StrEnum):
     """How far an owned one-cycle run got."""
@@ -2196,7 +2200,10 @@ class RpcServer:
         if context.mode not in LLM_CONTEXT_MODES:
             return
         if context.mode != "llm-local":
-            ensure_context_backend(context)
+            await self._jobs.start(
+                JobLane.PREPARATION, "check_index_context", bind(ensure_context_backend, context)
+            )
+            self._require_reconciliation(config)
             return
         require_mlx_package()
         async with self._enrichment_lock:
@@ -5465,8 +5472,9 @@ class RpcServer:
             if outcome is not None and not outcome.stream.closed:
                 outcome.refuse(str(err))
             raise
-        except StartupInterrupted:
-            return
+        except StartupInterrupted as err:
+            if err.term_signal is not None:
+                raise
         finally:
             if outcome is not None:
                 outcome.close()
@@ -5576,14 +5584,21 @@ class RpcServer:
             return
         loop = asyncio.get_running_loop()
         handles_signals = threading.current_thread() is threading.main_thread()
+        term_signal: signal.Signals | None = None
+
+        def terminate_startup() -> None:
+            nonlocal term_signal
+            term_signal = signal.SIGTERM
+            self._shutdown_event.set()
+
         if handles_signals:
-            loop.add_signal_handler(signal.SIGTERM, self._shutdown_event.set)
+            loop.add_signal_handler(signal.SIGTERM, terminate_startup)
         probe = asyncio.create_task(require_context_prerequisites(context))
         shutdown = asyncio.create_task(self._shutdown_event.wait())
         try:
             await asyncio.wait({probe, shutdown}, return_when=asyncio.FIRST_COMPLETED)
             if self._shutdown_event.is_set():
-                raise StartupInterrupted
+                raise StartupInterrupted(term_signal)
             await probe
         finally:
             probe.cancel()

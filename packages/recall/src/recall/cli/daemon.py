@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import typer
 
@@ -572,6 +572,12 @@ def command(
 _CYCLE_OWNERSHIP_ATTEMPTS = 3
 
 
+def _propagate_startup_signal(received: signal.Signals) -> Never:
+    # Ownership is already released and the temporary handler is removed.
+    signal.raise_signal(received)
+    raise typer.Exit(code=128 + received)
+
+
 def _run_one_cycle(params: dict[str, object], *, verbose: bool) -> Any:
     """Run one cycle as this data dir's daemon, or have its running daemon serve it.
 
@@ -649,11 +655,12 @@ def _run_one_cycle(params: dict[str, object], *, verbose: bool) -> Any:
                 ),
                 exit_code=1,
             ) from err
-        except StartupInterrupted:
-            # The startup scope drained the child and restored the default
-            # signal disposition. Preserve a pre-cycle SIGTERM's outcome.
-            signal.raise_signal(signal.SIGTERM)
-            raise typer.Exit(code=128 + signal.SIGTERM) from None
+        except StartupInterrupted as err:
+            if err.term_signal is not None:
+                _propagate_startup_signal(err.term_signal)
+            raise CliError(
+                code=ErrorCode.RUNTIME, message=no_cycle_ran(str(err)), exit_code=1
+            ) from err
     raise CliError(code=ErrorCode.RUNTIME, message=no_cycle_ran(unreachable), exit_code=1)
 
 
@@ -691,7 +698,7 @@ def _start_foreground_server(
 
     from recall.core.socket_path import validate_socket_path
     from recall.core.types import DaemonMode, parse_daemon_mode, parse_source
-    from recall.services.rpc_server import start_server_blocking
+    from recall.services.rpc_server import StartupInterrupted, start_server_blocking
     from recall.services.watcher import resolve_daemon_mode
 
     config = AppConfig.load()
@@ -744,6 +751,9 @@ def _start_foreground_server(
         raise CliError(
             code=ErrorCode.RUNTIME, message=f"recall daemon cannot start: {err}", exit_code=1
         ) from err
+    except StartupInterrupted as err:
+        assert err.term_signal is not None
+        _propagate_startup_signal(err.term_signal)
     except DaemonStartupRefused as err:
         # REQ-RESIL-016: the same fatal signature recurred after an index
         # rebuild. A non-zero exit keeps the supervisor's restart cheap and the

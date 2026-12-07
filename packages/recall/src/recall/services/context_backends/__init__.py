@@ -69,8 +69,9 @@ class ContextBackendUnavailableError(RuntimeError):
         detail = f": {reason}" if reason is not None else ""
         super().__init__(
             f"context mode {mode!r} is configured but its backend is unavailable on "
-            f"this host{detail}. To fix, {hint}, then restart the daemon — or set "
-            f"[embedding.context].mode to 'template' or 'off' to run without an LLM."
+            f"this host{detail}. To fix, {hint}, then retry startup or indexing. "
+            "To run without an LLM, set [embedding.context].mode to 'template' or 'off'. "
+            "For an index run against a running daemon, use --context template or --context off."
         )
 
 
