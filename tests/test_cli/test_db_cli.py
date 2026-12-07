@@ -7,7 +7,9 @@ make index/table divergence visible without reading the log.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import socket
 import threading
 from pathlib import Path
@@ -22,6 +24,7 @@ from recall.cli.manifest import command_manifest, output_fields_for
 from recall.core.config import AppConfig
 from recall.db import advisory_lock, connect
 from recall.db.maintenance import IndexRebuildResult
+from recall.db.ownership import offline_ownership
 from typer.testing import CliRunner
 
 from conftest import _can_acquire_duckdb_lock
@@ -86,6 +89,57 @@ class TestManifest:
     def test_daemon_status_manifest_exposes_the_live_daemon_fields(self) -> None:
         fields = output_fields_for("daemon status") or set()
         assert {"daemon_pid", "runtime_unavailable_reason"} <= fields
+
+
+class TestOfflineOwnership:
+    @pytest.mark.parametrize("output_format", ["json", "text"])
+    def test_supersede_moved_reports_unwritable_data_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output_format: str
+    ) -> None:
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(mode=0o555)
+        monkeypatch.setenv("RECALL_DATA_DIR", str(data_dir))
+        monkeypatch.delenv("RECALL_DB_PATH", raising=False)
+        try:
+            if os.access(data_dir, os.W_OK):
+                pytest.skip("test account can write to the read-only directory")
+            result = CliRunner().invoke(app, ["db", "supersede-moved", "--format", output_format])
+        finally:
+            data_dir.chmod(0o700)
+
+        assert result.exit_code == 2, result.output
+        if output_format == "json":
+            assert result.stderr == ""
+            error = json.loads(result.stdout)["error"]
+            assert error["code"] == "RUNTIME"
+            message = error["message"]
+        else:
+            assert result.stdout == ""
+            (message,) = result.stderr.splitlines()
+            assert message.startswith("error: ")
+        assert str(data_dir / "recall.duckdb.ownership") in message
+        assert os.strerror(errno.EACCES) in message
+        assert "check the path and directory permissions, then retry" in message
+
+    @pytest.mark.parametrize(
+        ("command", "diagnostic"),
+        [
+            ("rebuild-indexes", "run `recall daemon stop`"),
+            ("supersede-moved", "arrange a separately authorized shutdown"),
+        ],
+    )
+    def test_contended_gate_preserves_command_diagnostic(
+        self, command: str, diagnostic: str
+    ) -> None:
+        with offline_ownership(AppConfig.load().db_path):
+            result = CliRunner().invoke(app, ["db", command, "--json"])
+
+        assert result.exit_code == 2, result.output
+        assert result.stderr == ""
+        error = json.loads(result.stdout)["error"]
+        assert error["code"] == "RUNTIME"
+        assert diagnostic in error["message"]
+        assert ("recall daemon stop" in error["message"]) == (command == "rebuild-indexes")
 
 
 @_requires_duckdb_lock

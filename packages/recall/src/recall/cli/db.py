@@ -9,6 +9,8 @@ read-only local probe when no daemon is serving.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -236,6 +238,17 @@ def _daemon_holds_message(config: AppConfig) -> str:
     return DAEMON_HOLDS_DB_MESSAGE if notice is None else f"{DAEMON_HOLDS_DB_MESSAGE}; {notice}"
 
 
+@contextmanager
+def _translate_writer_lock_errors(held_message: Callable[[], str]) -> Iterator[None]:
+    """Translate lock failures after the guarded operation has unwound."""
+    try:
+        yield
+    except (RecallLockError, DatabaseOwnershipBusyError) as err:
+        raise CliError(code=ErrorCode.RUNTIME, message=held_message(), exit_code=2) from err
+    except DatabaseOwnershipError as err:
+        raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=2) from err
+
+
 def _rebuild_indexes_locally(
     config: AppConfig, *, external_oracle: Path | None = None
 ) -> IndexRebuildResult:
@@ -251,24 +264,18 @@ def _rebuild_indexes_locally(
     from recall.services.manual_repair import ManualRepair
 
     try:
-        result = ManualRepair(config, external_oracle=external_oracle).execute()
+        with _translate_writer_lock_errors(lambda: _daemon_holds_message(config)):
+            return ManualRepair(config, external_oracle=external_oracle).execute()
     except SchemaTooNewError as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=1) from err
     except DaemonStartupRefused as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=err.exit_code) from err
-    except (RecallLockError, DatabaseOwnershipBusyError) as err:
-        raise CliError(
-            code=ErrorCode.RUNTIME, message=_daemon_holds_message(config), exit_code=2
-        ) from err
-    except DatabaseOwnershipError as err:
-        raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=2) from err
     except duckdb.IOException as err:
         if is_lock_conflict(err):
             raise CliError(
                 code=ErrorCode.RUNTIME, message=_daemon_holds_message(config), exit_code=2
             ) from None
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=2) from err
-    return result
 
 
 def _probe_indexes(sample: int) -> dict[str, Any]:
@@ -476,6 +483,7 @@ def _supersede_moved_locally(
         lifetime = StandaloneLifetime()
         admission = RecoveryAdmission(config, lifetime)
         with (
+            _translate_writer_lock_errors(lambda: SUPERSEDE_DAEMON_MESSAGE),
             offline_writer_ownership(config),
             advisory_lock(config.lock_path),
             owned_connection(
@@ -500,10 +508,6 @@ def _supersede_moved_locally(
         ) from error
     except SchemaTooNewError as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=1) from err
-    except (RecallLockError, DatabaseOwnershipBusyError) as err:
-        raise CliError(
-            code=ErrorCode.RUNTIME, message=SUPERSEDE_DAEMON_MESSAGE, exit_code=2
-        ) from err
     except duckdb.IOException as err:
         if is_lock_conflict(err):
             raise CliError(
