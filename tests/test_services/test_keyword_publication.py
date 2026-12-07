@@ -1093,6 +1093,45 @@ def test_req_fts_sidecar_018_locked_sidecar_at_startup_defers_the_keyword_sync(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("holder_begin", "contended_sql"),
+    [("BEGIN IMMEDIATE", "BEGIN IMMEDIATE"), ("BEGIN", "COMMIT")],
+    ids=["metadata-begin", "metadata-commit"],
+)
+def test_req_fts_sidecar_018_startup_metadata_write_survives_released_lock(
+    tmp_path: Path, holder_begin: str, contended_sql: str
+) -> None:
+    path = sidecar_path(tmp_path)
+    with closing(open_sidecar(path)) as conn:
+        fts_sidecar.set_fts_fields_signature(conn, ("content", "thinking"))
+        fts_sidecar.set_rescope_in_progress(conn, ("message",))
+
+    with closing(_native.sqlite_connect(path, isolation_level=None, timeout=0)) as holder:
+
+        def complete_rescope(conn: sqlite3.Connection, existed: bool) -> None:
+            assert existed
+            holder.execute(holder_begin)
+            holder.execute("SELECT value FROM fts_sidecar_meta").fetchall()
+            contended_attempts = 0
+
+            def release_on_retry(sql: str) -> None:
+                nonlocal contended_attempts
+                if sql == contended_sql:
+                    contended_attempts += 1
+                    if contended_attempts == 2:
+                        holder.rollback()
+
+            conn.set_trace_callback(release_on_retry)
+            fts_sidecar.complete_rescope(conn, ("content",))
+            assert not holder.in_transaction
+
+        fts_sidecar.initialize_sidecar(path, complete_rescope, lock_wait_s=1.0)
+
+    with closing(_native.sqlite_connect(path)) as reader:
+        assert fts_sidecar.get_fts_fields_signature(reader) == "content|v3"
+        assert fts_sidecar.get_rescope_in_progress(reader) == frozenset()
+
+
 def test_req_fts_sidecar_018_locked_keyword_read_reports_search_unready(lane: Lane) -> None:
     server = lane.server
     sidecar = sidecar_path(server._config.data_dir)

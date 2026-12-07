@@ -10,7 +10,8 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from itertools import batched
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Literal
 
 from recall import _native
 from recall.core.fts_text import escape_fts5_query
@@ -25,7 +26,7 @@ FTS_SIDECAR_BATCH_SIZE = 10_000
 # Total time one writer-turn publication may wait for sidecar locks
 # (REQ-FTS-SIDECAR-018). Uncontended statements never draw on it.
 KEYWORD_PUBLISH_DEADLINE_S = 1.0
-# How long each lock-taking statement of a daemon's keyword index sync waits.
+# Retry allowance for each retryable lock encounter during daemon keyword sync.
 # A longer hold defers the sync to keyword repair instead of failing the
 # daemon, and keeps one retry inside a writer turn's bound (REQ-FTS-SIDECAR-018).
 KEYWORD_SYNC_LOCK_WAIT_S = 1.0
@@ -114,6 +115,77 @@ def sidecar_path(data_dir: Path) -> Path:
     return data_dir / "recall.fts.sqlite"
 
 
+class _StartupConnection(sqlite3.Connection):
+    """Acquire each startup lock with zero-wait SQLite calls."""
+
+    lock_wait_s: float
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        execute = super().execute
+        if self.in_transaction:
+            return execute(sql, parameters)
+
+        def retryable(err: sqlite3.OperationalError) -> bool:
+            return not self.in_transaction and is_lock_contention(err)
+
+        try:
+            return execute(sql, parameters)
+        except sqlite3.OperationalError as err:
+            # Before returning a cursor we can repeat a read or a BEGIN that
+            # left no transaction. Implicit writes and cursor steps stay single-shot.
+            words = sql.split(maxsplit=1)
+            if not words or words[0].upper() not in {"SELECT", "BEGIN"} or not retryable(err):
+                raise
+            return _retry_contended(
+                lambda: execute(sql, parameters),
+                err,
+                expires_at=time.monotonic() + self.lock_wait_s,
+                retryable=retryable,
+            )
+
+    def commit(self) -> None:
+        def retryable(err: sqlite3.OperationalError) -> bool:
+            code = getattr(err, "sqlite_errorcode", 0) & 0xFF
+            return self.in_transaction and code == sqlite3.SQLITE_BUSY
+
+        commit = super().commit
+        try:
+            commit()
+        except sqlite3.OperationalError as err:
+            if not retryable(err):
+                raise
+            _retry_contended(
+                commit,
+                err,
+                expires_at=time.monotonic() + self.lock_wait_s,
+                retryable=retryable,
+            )
+
+    def __enter__(self) -> _StartupConnection:
+        if not self.in_transaction:
+            # Acquire before Python can start a deferred transaction for a
+            # metadata write. The transaction body can then run just once.
+            self.execute("BEGIN IMMEDIATE")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> Literal[False]:
+        if exc_type is None:
+            try:
+                self.commit()
+            except BaseException:
+                self.rollback()
+                raise
+        else:
+            self.rollback()
+        return False
+
+
 def initialize_sidecar[T](
     path: Path,
     initialize: Callable[[sqlite3.Connection, bool], T],
@@ -126,12 +198,18 @@ def initialize_sidecar[T](
     corruption from connect, schema access or later VM work, using both primary
     and extended result codes; all first-use work belongs inside this boundary.
     The callback receives whether the index existed before this open. Each
-    lock-taking statement waits at most `lock_wait_s`; a longer hold raises
-    the lock contention (`is_lock_contention`).
+    retryable lock allows `lock_wait_s` for admitting retries. A hold that
+    outlasts the allowance propagates the original SQLite contention.
     """
+
+    def connect(path: Path) -> sqlite3.Connection:
+        conn = _native.sqlite_connect(path, timeout=0, factory=_StartupConnection)
+        conn.lock_wait_s = lock_wait_s
+        return conn
+
     existed = path.exists()
     try:
-        with closing(open_sidecar(path, check_fts_reads=True, lock_wait_s=lock_wait_s)) as conn:
+        with closing(_open_sidecar(path, connect, check_fts_reads=True)) as conn:
             return initialize(conn, existed)
     except sqlite3.Error as err:
         code = getattr(err, "sqlite_errorcode", 0) & 0xFF
@@ -149,7 +227,7 @@ def initialize_sidecar[T](
             source = path.with_name(path.name + suffix)
             if source.exists():
                 source.rename(retained / source.name)
-    with closing(open_sidecar(path, lock_wait_s=lock_wait_s)) as conn:
+    with closing(_open_sidecar(path, connect)) as conn:
         return initialize(conn, False)
 
 
@@ -163,11 +241,24 @@ def _probe_sidecar_reads(conn: sqlite3.Connection) -> None:
 def open_sidecar(
     path: Path, *, check_fts_reads: bool = False, lock_wait_s: float = 5.0
 ) -> sqlite3.Connection:
+    return _open_sidecar(
+        path,
+        lambda path: _native.sqlite_connect(path, timeout=lock_wait_s),
+        check_fts_reads=check_fts_reads,
+    )
+
+
+def _open_sidecar(
+    path: Path,
+    connect: Callable[[Path], sqlite3.Connection],
+    *,
+    check_fts_reads: bool = False,
+) -> sqlite3.Connection:
     probe_sqlite_fts5_support()
     path.parent.mkdir(parents=True, exist_ok=True)
 
     check_read_cancelled()
-    conn = _native.sqlite_connect(path, timeout=lock_wait_s)
+    conn = connect(path)
     conn.set_progress_handler(read_cancelled, 1_000)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -251,7 +342,7 @@ def open_sidecar(
                         SELECT RAISE(ABORT, 'keyword index requires fingerprint-aware writer');
                     END
                 """)
-    except (sqlite3.Error, FtsSidecarUnavailableError):
+    except BaseException:
         conn.close()
         raise
     return conn
@@ -1001,9 +1092,8 @@ def publish_sidecar(
 ) -> Generator[_Publication, None, None]:
     """Own a bounded publication transaction, including the caller's progress marker.
 
-    Without a deadline the connection's own busy timeout applies (bootstrap,
-    rescope, startup drain). With one, lock waits are charged to it and body
-    statements run without waiting.
+    With a publication deadline, lock waits are charged to its shared allowance.
+    Otherwise, the connection owns waiting, including startup's per-lock allowance.
     """
     assert not conn.in_transaction, "publication cannot nest or commit another owner's work"
     # Callers retire durable DuckDB intents once this returns, so the commit
