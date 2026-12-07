@@ -612,15 +612,51 @@ def test_a_service_start_reports_the_repair_instead_of_waiting_for_a_pid_file(sc
     assert "automatic index repair in progress" in result.message
 
 
-def test_offline_rebuild_names_the_repair_beside_its_own_text(scratch) -> None:
+def test_offline_rebuild_names_the_race_with_an_active_repair(scratch) -> None:
     from recall.cli.db import DAEMON_HOLDS_DB_MESSAGE, _daemon_holds_message
 
     config, _ = scratch
     assert _daemon_holds_message(config) == DAEMON_HOLDS_DB_MESSAGE
     with _owner(config):
-        message = _daemon_holds_message(config)
-    assert message.startswith(DAEMON_HOLDS_DB_MESSAGE + "; ")
-    assert "automatic index repair in progress" in message
+        result = CliRunner().invoke(app, ["db", "rebuild-indexes", "--json"])
+
+    assert result.exit_code == 2
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "RUNTIME"
+    assert error["message"].startswith("automatic index repair in progress")
+    assert "An offline rebuild would race the repair." in error["message"]
+    assert "recall daemon stop" not in error["message"]
+
+
+def test_check_indexes_names_the_repair_on_a_read_lock_conflict(scratch, monkeypatch) -> None:
+    def locked(_config: AppConfig) -> None:
+        raise duckdb.IOException("Could not set lock on file")
+
+    monkeypatch.setattr("recall.cli.rpc._in_process_server", None)
+    monkeypatch.setattr("recall.cli.db.connect_readonly", locked)
+    config, _ = scratch
+    with _owner(config):
+        result = CliRunner().invoke(app, ["db", "check-indexes", "--json"])
+
+    assert result.exit_code == 2
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "RUNTIME"
+    assert error["message"].startswith("automatic index repair in progress")
+    assert "recall daemon status" in error["message"]
+    assert "recall daemon stop" not in error["message"]
+
+
+def test_confirmed_compaction_names_the_repair_on_ownership_conflict(scratch, effects) -> None:
+    config, _ = scratch
+    with _owner(config):
+        result = CliRunner().invoke(app, ["compact", "--yes", "--json"])
+
+    assert result.exit_code == 2
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "RUNTIME"
+    assert error["message"].startswith("automatic index repair in progress")
+    assert "recall daemon status" in error["message"]
+    assert "recall daemon stop" not in error["message"]
 
 
 def test_a_cli_data_call_refuses_with_the_repair_instead_of_forking(
@@ -725,6 +761,35 @@ def test_stop_and_restart_report_the_repair_and_signal_nothing(
     assert payload["pid"] is None
     assert _REPAIR in payload["message"]
     assert "nothing was stopped" in payload["message"]
+    assert effects == []
+    assert forks == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [["stop"], ["stop", "--soft"], ["restart"]],
+    ids=["stop", "stop-soft", "restart"],
+)
+def test_stop_and_restart_explain_how_to_handle_a_stalled_repair(
+    scratch, forks, effects, arguments
+) -> None:
+    config, _ = scratch
+    with _owner(config, age=60):
+        text = CliRunner().invoke(app, ["daemon", *arguments, "--format", "text"])
+        structured = CliRunner().invoke(app, ["daemon", *arguments, "--json"])
+
+    assert text.exit_code == structured.exit_code == 1
+    payload = json.loads(structured.stdout)
+    assert payload["stopped"] is False
+    assert payload.get("started", False) is False
+    assert payload["pid"] is None
+    for message in (text.stdout, payload["message"]):
+        assert "automatic index repair may be stalled" in message
+        assert "record looks stale" in message
+        assert "recall daemon status --json" in message
+        assert "recovery.recorded_by_pid" in message
+        assert "Recall repair process for this data directory" in message
+        assert "signal it" in message
     assert effects == []
     assert forks == []
 

@@ -312,8 +312,8 @@ def recovery_for_free_gate(
     return _view(record, state="interrupted", message=message, now=now, durable_phase=durable_phase)
 
 
-def repair_in_progress_notice(config: AppConfig) -> str | None:
-    """The refusal text for a command that needs data or a second daemon, or None.
+def active_repair_status(config: AppConfig) -> RecoveryStatus | None:
+    """Return the published progress of a repair that still owns the database.
 
     Applies only while a live owner holds the gate and a record is readable. A
     refusal marker wins: the commands then already say why the daemon is down.
@@ -325,5 +325,13 @@ def repair_in_progress_notice(config: AppConfig) -> str | None:
     if view is None or read_refusal_marker(config.data_dir) is not None:
         return None
     if not ownership_busy(config.db_path):
+        return None
+    return view
+
+
+def repair_in_progress_notice(config: AppConfig) -> str | None:
+    """The refusal text for a command that needs data or a second daemon, or None."""
+    view = active_repair_status(config)
+    if view is None:
         return None
     return f"{view['message']}; see `recall daemon status`"

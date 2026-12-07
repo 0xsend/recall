@@ -31,6 +31,7 @@ from recall.core.schema_version import SchemaTooNewError
 from recall.core.types import SchedulerKind
 from recall.db import RecallLockError, advisory_lock, is_lock_conflict
 from recall.db.connection import check_database_schema
+from recall.db.ownership import DatabaseOwnershipBusyError
 from recall.services.compaction import (
     BloatStats,
     CompactionError,
@@ -46,6 +47,7 @@ from recall.services.daemon import (
     resolve_service_scope,
 )
 from recall.services.manual_repair import ManualRepair, manual_repair_context
+from recall.services.repair_progress import repair_in_progress_notice
 from recall.services.self_repair import DaemonStartupRefused
 from recall.services.service_records import ServiceCapability, ServiceLookupError
 
@@ -230,9 +232,12 @@ def command(
                                     config, scheduler, compaction_error
                                 )
                         except RuntimeError as err:
+                            notice = None
+                            if isinstance(err, DatabaseOwnershipBusyError):
+                                notice = repair_in_progress_notice(config)
                             primary_error = CliError(
                                 code=ErrorCode.RUNTIME,
-                                message=str(err),
+                                message=notice or str(err),
                                 exit_code=1 if isinstance(err, SchemaTooNewError) else 2,
                             )
                             if daemon_was_running and not no_restart:
@@ -257,7 +262,11 @@ def command(
                             )
                             return
         except RecallLockError as err:
-            raise CliError(code=ErrorCode.LOCKED, message=str(err), exit_code=1) from None
+            raise CliError(
+                code=ErrorCode.LOCKED,
+                message=repair_in_progress_notice(config) or str(err),
+                exit_code=1,
+            ) from None
         except RuntimeError as err:
             raise CliError(
                 code=ErrorCode.RUNTIME,
@@ -287,7 +296,10 @@ def _estimate_bloat_ratio_for_cli(config: AppConfig) -> BloatStats:
     try:
         return estimate_bloat_ratio(config.db_path, config)
     except Exception as err:
-        raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=2) from err
+        notice = None
+        if isinstance(err, duckdb.IOException) and is_lock_conflict(err):
+            notice = repair_in_progress_notice(config)
+        raise CliError(code=ErrorCode.RUNTIME, message=notice or str(err), exit_code=2) from err
 
 
 def _resolve_threshold(value: object) -> float:
