@@ -1918,6 +1918,50 @@ def test_status_reads_fresh_counts_during_long_enrichment_writer(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("new_name", ["Live.jsonl", "live.JSONL"])
+def test_watch_settles_a_case_renamed_write_under_its_admitted_path(
+    server: RpcServer, new_name: str
+) -> None:
+    from recall.services.watcher import build_live_watch_runtime
+
+    path = Path.home() / ".claude/projects/proj/live.jsonl"
+    renamed = path.with_name(new_name)
+    if not renamed.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    runtime = build_live_watch_runtime(config=server._config)
+    server._watch_runtime = runtime
+
+    async def scenario() -> None:
+        await complete_one_inventory_walk(server)
+        with path.open("a") as handle:
+            handle.write(path.read_text().splitlines()[-1] + "\n")
+        runtime.queue.mark(str(path))
+        runtime.discovered.mark(str(path))
+        path.rename(renamed)
+        in_pattern = new_name.endswith(".jsonl")
+        if in_pattern:
+            runtime.queue.mark(str(renamed))
+            runtime.discovered.mark(str(renamed))
+
+        assert not await server._observe_watch_paths(runtime, (str(path),))
+        expected = {str(renamed)} if in_pattern else set()
+        assert runtime.queue.paths() == runtime.discovered.paths() == expected
+        if in_pattern:
+            status = (await server._handle_daemon_status({}, None))["reconciliation"]
+            assert status["noticed_pending"] == 1
+            assert not status["raw_indexing_ready"]
+            assert await server._observe_watch_paths(runtime, (str(renamed),))
+            await server.index_session_now(renamed)
+        server._inventory_complete = False
+        await complete_one_inventory_walk(server)
+        status = (await server._handle_daemon_status({}, None))["reconciliation"]
+        assert status["noticed_pending"] == 0
+        assert status["raw_indexing_ready"]
+        assert status["error"] is None
+
+    asyncio.run(scenario())
+
+
 def test_watch_capture_retries_keep_readiness_false_until_observed(
     server: RpcServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

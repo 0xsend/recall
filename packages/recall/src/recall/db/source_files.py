@@ -48,7 +48,7 @@ _SOURCE_FILE_COLUMNS = (
     "first_pending_at, retry_count, next_retry_at, last_serviced_seq, missing, "
     "committed_offset, committed_prefix_sha256, content_epoch, last_error, "
     "CAST(diagnostics AS VARCHAR), dev, inode, ctime_ns, mtime_ns, size, "
-    "sidecar_mtime_ns, sidecar_signature, normalization_checkpoint"
+    "sidecar_mtime_ns, sidecar_signature, normalization_checkpoint, session_id"
 )
 
 # A source owed reconciliation now. Lane reads and claims share this text, so a
@@ -124,6 +124,7 @@ class SourceFile:
     last_error: str | None = None
     diagnostics: str | None = None
     signature: SourceSignature | None = None
+    session_id: str | None = None
 
     @property
     def current(self) -> bool:
@@ -969,6 +970,7 @@ class SourceCatalog:
             last_error=cast(str | None, row[13]),
             diagnostics=cast(str | None, row[14]),
             normalization_checkpoint=cast(str | None, row[22]),
+            session_id=cast(str | None, row[23]),
             signature=signature,
         )
 

@@ -8,6 +8,7 @@ survive a daemon restart.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import logging
 import os
@@ -26,7 +27,7 @@ from recall.core.models import NormalizationCheckpoint, ParseResult, Session
 from recall.core.source_io import open_source
 from recall.core.source_path import SourcePath
 from recall.core.telemetry import Stage, measured
-from recall.core.transcripts import transcript_file, transcript_identity
+from recall.core.transcripts import require_transcript_path, transcript_file, transcript_identity
 from recall.core.types import UNATTRIBUTED_HOST, Source, default_session_host
 from recall.db import claude_usage
 from recall.db.fts_sidecar_stage import OwnedKeywordTurn, Publication
@@ -602,23 +603,48 @@ class _MovedAwaySuperseder:
 
 def capture_path(
     parser: SessionParser,
-    path: Path,
+    path: Path | SourcePath,
     *,
     scope: DiscoveryScope | None = None,
 ) -> tuple[str, str, SourceSignature]:
-    observation = _capture_path_observation(parser, path, scope=scope)
+    expected = path if isinstance(path, SourcePath) else None
+    observation = _capture_path_observation(
+        parser,
+        Path(path.path) if isinstance(path, SourcePath) else path,
+        scope=scope,
+        expected=expected,
+    )
     if not isinstance(observation, CapturedSource):
         raise observation.error
     return observation.root_path, observation.source_path, observation.signature
 
 
 def _capture_path_observation(
-    parser: SessionParser, path: Path, *, scope: DiscoveryScope | None = None
+    parser: SessionParser,
+    path: Path,
+    *,
+    scope: DiscoveryScope | None = None,
+    expected: SourcePath | None = None,
 ) -> SourceObservation:
+    if expected is not None:
+        assert expected.source == parser.source.value
+        require_transcript_path(path)
     discovery = scope or current_scope(parser, path=path)
-    located = discovery.locate(path)
+    try:
+        located = discovery.locate(path)
+    except FileNotFoundError as error:
+        if expected is not None and error.filename is None:
+            require_transcript_path(path)
+        raise
+    if expected is not None and located.path != path:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), expected.path)
     physical = transcript_file(located.path)
-    return capture_source_observation(parser, located.path, located.root, physical, physical.stat())
+    observation = capture_source_observation(
+        parser, located.path, located.root, physical, physical.stat()
+    )
+    if expected is not None:
+        require_transcript_path(path)
+    return observation
 
 
 def observe_path(
@@ -745,6 +771,9 @@ def capture_watch_observations(config: AppConfig, paths: tuple[str, ...]) -> Wat
         except OSError as error:
             failures.append(WatchCaptureFailure(path, f"{type(error).__name__}: {error}"))
             continue
+        if str(canonical) != path:
+            absent.append(path)
+            continue
         matches = [
             parser for parser in parsers if scopes[parser.source].owner(canonical) is not None
         ]
@@ -784,7 +813,12 @@ def _capture_observations(
     scopes = {parser.source: current_scope(parser, path=path) for parser, path in targets}
     for parser, path in targets:
         try:
-            observation = _capture_path_observation(parser, path, scope=scopes[parser.source])
+            observation = _capture_path_observation(
+                parser,
+                path,
+                scope=scopes[parser.source],
+                expected=SourcePath(parser.source.value, str(path)),
+            )
             if isinstance(observation, CapturedSource):
                 files.append(observation)
             else:
@@ -861,6 +895,8 @@ def _verified_resume_checkpoint(
     Returning None is the full reference parse, never an error: no fallback
     here costs rows, only time.
     """
+    if item.session_id is None:
+        return None
     checkpoint = NormalizationCheckpoint.decode(item.normalization_checkpoint)
     if checkpoint is None:
         return None
@@ -970,10 +1006,12 @@ def prepare_raw_sources_on(
         before = None
         observed = None
         try:
-            path = Path(item.source_path)
-            before = capture_path(parser, path)
-            result = _parse_verified_source(parser, path, item, before[2].size, full=full)
-            observed = capture_path(parser, path)
+            expected = SourcePath(item.source, item.source_path)
+            before = capture_path(parser, expected)
+            result = _parse_verified_source(
+                parser, Path(expected.path), item, before[2].size, full=full
+            )
+            observed = capture_path(parser, expected)
             if before[2].sidecar_signature != observed[2].sidecar_signature:
                 raise RuntimeError("source sidecars changed during preparation")
             ready.append(PreparedRawSource(item, parser, result, observed=observed))
@@ -1268,6 +1306,7 @@ def _commit_raw_content(
             current = catalog.get(item.source, item.source_path)
             if current is None or (
                 current.committed_generation != item.committed_generation
+                or current.session_id != item.session_id
                 or current.content_epoch != item.content_epoch
                 or current.committed_offset != item.committed_offset
                 or current.committed_prefix_sha256 != item.committed_prefix_sha256
@@ -1277,7 +1316,9 @@ def _commit_raw_content(
                 if current.desired_generation != item.desired_generation:
                     continue
                 try:
-                    after = capture_path(capture.parser, Path(item.source_path))
+                    after = capture_path(capture.parser, SourcePath(item.source, item.source_path))
+                except FileNotFoundError:
+                    continue
                 except OSError:
                     catalog.fail(item.source, item.source_path, capture.unsupported_limit, {})
                     continue

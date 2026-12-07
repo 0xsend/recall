@@ -24,7 +24,7 @@ import duckdb
 from recall.core.models import Message, StopMarker, ToolCall
 from recall.core.source_path import SourcePath
 from recall.core.time import to_naive_utc, to_utc
-from recall.core.transcripts import transcript_file
+from recall.core.transcripts import require_transcript_path, transcript_file
 from recall.core.types import Role
 from recall.db.queries import id_set_predicate, path_set_relation
 from recall.services.live_events import SessionIndexed, live_path_key
@@ -564,7 +564,9 @@ def _observe_transcript(path: str) -> _TranscriptObservation:
     """
     signature = None
     try:
-        physical = transcript_file(Path(path))
+        logical = Path(path)
+        require_transcript_path(logical)
+        physical = transcript_file(logical)
         signature = physical.stat()
         if not S_ISREG(signature.st_mode):
             return _TranscriptObservation(signature, False)
@@ -720,6 +722,8 @@ def refresh_allows_stored_read(path: str, error: object) -> bool:
     allowed = (FileNotFoundError, NotADirectoryError, NonRegularSourceError)
     if not isinstance(error, allowed) or error.filename is None:
         return False
+    if error.filename == path:
+        return True
     source = Path(transcript_path_key(path))
     failed = Path(transcript_path_key(error.filename))
     return failed == source or failed in source.parents

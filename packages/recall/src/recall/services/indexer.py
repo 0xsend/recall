@@ -42,7 +42,7 @@ from recall.core.source_path import SourcePath
 from recall.core.telemetry import Stage, measured
 from recall.core.time import to_naive_utc, utcnow_naive
 from recall.core.tool_format import derive_tool_call_fts_text
-from recall.core.transcripts import transcript_file, transcript_identity
+from recall.core.transcripts import require_transcript_path, transcript_file, transcript_identity
 from recall.core.types import ABSOLUTE_TOKEN_SOURCES, Role, RunKind, Source
 from recall.db import (
     claude_usage,
@@ -918,7 +918,7 @@ def _index_sessions(
                         else None
                     )
                     _require_committable_capture(
-                        discovered.path,
+                        Path(discovered.resolved_path),
                         result,
                         has_indexed_history=(snapshot is not None and snapshot.rows is not None)
                         or _load_session_state(conn, discovered.key) is not None,
@@ -1394,7 +1394,7 @@ def _submit_parse_futures(
         orphan_base = state.orphan_tool_count if state and offset > 0 else 0
         return partial(
             discovered.parser.parse,
-            discovered.path,
+            Path(discovered.resolved_path),
             offset=offset,
             message_idx_base=msg_base,
             orphan_tool_call_idx_base=orphan_base,
@@ -1909,11 +1909,13 @@ def _resolve_parse_offset(state: SessionState | None, discovered: DiscoveredSess
 
 def _capture_still_matches(path: Path, result: ParseResult) -> bool:
     """Verify the source prefix about to be committed is the parser's capture."""
-    if result.captured_prefix_sha256 is None:
-        # Adapters are migrated incrementally; without a capture digest they
-        # take the full normalization path but cannot claim a validated prefix.
-        return result.is_full_parse
+    if result.session.source_path != str(path):
+        return False
     try:
+        require_transcript_path(path)
+        if result.captured_prefix_sha256 is None:
+            # Adapters without a digest cannot claim a validated prefix.
+            return result.is_full_parse
         digest = hashlib.sha256()
         remaining = result.captured_size
         with open_source(transcript_file(path)) as source:
@@ -1923,6 +1925,7 @@ def _capture_still_matches(path: Path, result: ParseResult) -> bool:
                     return False
                 digest.update(chunk)
                 remaining -= len(chunk)
+        require_transcript_path(path)
     except OSError:
         return False
     return digest.hexdigest() == result.captured_prefix_sha256

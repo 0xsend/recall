@@ -29,6 +29,7 @@ from recall.core.models import (
     admit_claude_counter,
     check_claude_aggregate,
 )
+from recall.core.transcripts import transcript_identity
 from recall.core.types import Role, Source
 from recall.parsers.capture import JsonlCapture
 from recall.parsers.checkpoint import (
@@ -359,7 +360,7 @@ class ClaudeCodeParser:
         fork_capable = _subagent_agent_id(path) is not None
         usage = _ResponseUsage()
         metadata = read_resume_metadata(state, offset=offset)
-        absolute_path = str(path.expanduser().resolve())
+        absolute_path = str(transcript_identity(path))
         session_id_value = make_session_id(self.source.value, absolute_path)
         stat = path.stat()
         file_mtime = stat.st_mtime

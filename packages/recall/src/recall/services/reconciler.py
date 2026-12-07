@@ -14,7 +14,7 @@ from typing import Literal, Protocol
 
 from recall.core.source_io import NonRegularSourceError, require_regular_source
 from recall.core.source_path import SourcePath
-from recall.core.transcripts import transcript_file
+from recall.core.transcripts import physical_leaf_spelling, transcript_file, transcript_identity
 from recall.db.source_files import (
     PresentSource,
     SourceCatalog,
@@ -326,6 +326,9 @@ def mark_vanished_sources(
             except NonRegularSourceError as error:
                 catalog.fail(result.source, path, str(error), present=True)
                 continue
+            except OSError:
+                # An unreadable path is not proven detached or absent.
+                continue
             if vanished:
                 vanished_by_root.setdefault(previous_root, {})[path] = key
             elif scope is not None and owner is None:
@@ -351,20 +354,17 @@ def _looks_unmounted(result: InventoryResult, present_count: int) -> bool:
 
 
 def _vanished(path: str, *, check_resolution: bool = False) -> bool:
+    logical = Path(path)
     try:
-        status = os.lstat(transcript_file(Path(path)))
+        physical = transcript_file(logical)
+        status = physical.lstat()
+        linked = S_ISLNK(status.st_mode)
+        require_regular_source(physical, physical.stat() if linked else status)
+        if linked or check_resolution:
+            return transcript_identity(logical) != logical
+        return physical_leaf_spelling(physical) != physical
     except FileNotFoundError:
         return True
-    except OSError:
-        # An unreadable path is not proven absent.
-        return False
-    physical = transcript_file(Path(path))
-    try:
-        target_status = physical.stat() if S_ISLNK(status.st_mode) else status
-    except OSError:
-        return False
-    require_regular_source(physical, target_status)
-    return (S_ISLNK(status.st_mode) or check_resolution) and os.path.realpath(path) != path
 
 
 def iter_inventory_batches(
