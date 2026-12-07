@@ -975,6 +975,40 @@ def _foreign_scenario(host: Host, row: str) -> Path:
 
 
 @pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
+def test_restart_refuses_a_data_dir_override_with_pinned_storage(scheduler_host: Host) -> None:
+    host = scheduler_host
+    original = host.selected
+    host.selected = host.root / "other"
+    _set_state(
+        host,
+        data=str(host.selected),
+        loaded=False,
+        service_type="simple",
+        unit_environment=[
+            f"RECALL_DB_PATH={original / 'recall.duckdb'}",
+            f"RECALL_LOCK_PATH={original / 'recall.lock'}",
+        ],
+    )
+
+    result = host.invoke("restart", redirected=True)
+
+    assert host.mutations() == []
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    message = _message(result)
+    assert f"RECALL_DB_PATH={original / 'recall.duckdb'}" in message
+    assert f"RECALL_LOCK_PATH={original / 'recall.lock'}" in message
+    assert str(host.selected / "recall.duckdb") in message
+    assert str(host.selected / "recall.lock") in message
+
+    host.selected = original
+    stopped = host.invoke("stop", redirected=True)
+    assert stopped.returncode == 1
+    assert "--soft" not in _message(stopped)
+    assert "--background" not in _message(stopped)
+    assert host.mutations() == []
+
+
+@pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
 @pytest.mark.parametrize("row", ["overrides-environment", "later-file-wins"])
 @pytest.mark.parametrize("action", ["stop", "start", "restart", "install", "uninstall"])
 def test_req_daemon_084_environment_file_on_another_data_dir_refuses(
@@ -1068,8 +1102,8 @@ def test_req_daemon_084_unprovable_environment_file_refuses(
     assert result.returncode == 1, (result.stdout, result.stderr)
     message = _message(result)
     assert message.startswith(
-        f"refusing to {action} the installed systemd service: cannot identify its data dir "
-        "from the scheduler record: "
+        f"refusing to {action} the installed systemd service: "
+        "cannot identify its data dir and storage paths from the scheduler record: "
     )
     assert cause in message
     assert message.endswith("No service action was taken.")
@@ -1142,10 +1176,9 @@ def test_req_daemon_084_install_rolls_back_when_the_reloaded_unit_differs(
         _set_state(host, unset=key)
         actual, source = "unset", "removed by an UnsetEnvironment= line in recall-daemon.service"
     files = [] if path is None else [_entry(path, ignore_errors=False)]
-    _set_state(host, environment_files=files)
+    # The existing service is the selected one. Only the reloaded unit differs.
+    _set_state(host, environment_files=files, overrides_after_reload=True)
     if key == "RECALL_DATA_DIR":
-        # The running service is the selected one; only the reloaded unit differs.
-        _set_state(host, overrides_after_reload=True)
         if override == "unset-after-file":
             # Without RECALL_DATA_DIR the service falls back to HOME's default data dir.
             host.selected = host.root / "selected"
@@ -1304,6 +1337,46 @@ def _drift_scenario(host: Host, row: str, running_service) -> tuple[Path, Path]:
             raise AssertionError(row)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs is Linux-only")
+@pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
+def test_running_relative_lock_path_drift_reports_the_running_identity(
+    scheduler_host: Host, running_service
+) -> None:
+    host = scheduler_host
+    started, edited = host.root / "started-in", host.root / "edited-to"
+    started.mkdir()
+    edited.mkdir()
+    _set_state(
+        host,
+        data=str(host.selected),
+        unit_environment=["RECALL_LOCK_PATH=recall.lock"],
+        working_directory=str(edited),
+    )
+    running_service(
+        {
+            "HOME": str(host.account),
+            "RECALL_DATA_DIR": str(host.selected),
+            "RECALL_LOCK_PATH": "recall.lock",
+        },
+        started,
+    )
+
+    stopped = host.invoke("stop", redirected=True)
+    assert stopped.returncode == 1
+    drift = (
+        f"running RECALL_LOCK_PATH {started / 'recall.lock'} "
+        f"but its next start would use {edited / 'recall.lock'}"
+    )
+    assert drift in _message(stopped)
+    status = host.invoke("status", redirected=True)
+    assert status.returncode == 0
+    payload = json.loads(status.stdout)
+    assert payload["service_lock_path"] == str(started / "recall.lock")
+    assert drift in payload["service_identity_error"]
+    assert not payload["installed"]
+    assert host.mutations() == []
+
+
 DRIFT_ROWS = [
     "file-changed-to-selected",
     "file-changed-to-another",
@@ -1327,8 +1400,17 @@ def test_req_daemon_084_running_data_dir_drift_refuses(
     assert f"refusing to {action} the installed systemd service" in message
     assert (
         f"recall-daemon.service is running data dir {running} but its next start would use "
-        f"{next_start} (changed since it started)"
+        f"{next_start}"
     ) in message
+    assert (
+        f"running RECALL_DB_PATH {running / 'recall.duckdb'} "
+        f"but its next start would use {next_start / 'recall.duckdb'}"
+    ) in message
+    assert (
+        f"running RECALL_LOCK_PATH {running / 'recall.lock'} "
+        f"but its next start would use {next_start / 'recall.lock'}"
+    ) in message
+    assert "(changed since it started)" in message
     assert host.mutations() == []
     _assert_secret_absent(host, result)
 

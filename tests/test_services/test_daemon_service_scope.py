@@ -218,6 +218,35 @@ def test_status_from_another_data_dir_does_not_claim_the_service(any_host) -> No
     assert scheduler.mutating_calls() == []
 
 
+@pytest.mark.parametrize(
+    ("setting", "field"),
+    [("RECALL_DB_PATH", "db_path"), ("RECALL_LOCK_PATH", "lock_path")],
+)
+def test_service_actions_require_the_database_and_lock_paths(any_host, setting, field) -> None:
+    scheduler, service, scratch = any_host
+    selected = replace(service, **{field: scratch.data_dir / "different"})
+    result = stop_daemon_durable(selected, timeout=0.2)
+    status = daemon_status(selected)
+
+    assert not result.stopped
+    assert "recall daemon stop --soft" not in (result.message or "")
+    assert f"{setting}={getattr(service, field)}" in (result.message or "")
+    assert str(getattr(selected, field)) in (result.message or "")
+    assert (
+        f"RECALL_DATA_DIR={service.data_dir} RECALL_DB_PATH={service.db_path} "
+        f"RECALL_LOCK_PATH={service.lock_path}"
+    ) in (result.message or "")
+    assert not status.installed
+    assert status.scheduler is None
+    assert status.service_data_dir == str(service.data_dir)
+    assert status.service_db_path == str(service.db_path)
+    assert status.service_lock_path == str(service.lock_path)
+    assert setting in (status.service_identity_mismatch or "")
+    with pytest.raises(RuntimeError, match=setting):
+        compact_module._stop_daemon(selected)
+    assert scheduler.mutating_calls() == []
+
+
 def test_compact_from_another_data_dir_leaves_the_service_alone(any_host) -> None:
     scheduler, _service, scratch = any_host
 
@@ -292,7 +321,8 @@ def test_a_tilde_in_the_installed_data_dir_is_taken_literally(host) -> None:
     refused = stop_daemon_durable(service, timeout=0.2)
 
     assert str(service.data_dir) in (refused.message or "")
-    assert "RECALL_DATA_DIR=~/service-data" in (refused.message or "")
+    assert "RECALL_DATA_DIR=" in (refused.message or "")
+    assert "/~/service-data" in (refused.message or "")
     assert scheduler.mutating_calls() == []
 
 
@@ -386,6 +416,27 @@ def test_a_cron_service_is_read_from_the_entry_cron_runs(
     assert view.installed is True
     assert shlex.split(view.installed_command or "") == [word.format(data=data) for word in command]
     assert view.installed_binary_path == "/bin/recall"
+
+
+def test_relative_cron_paths_use_the_crontab_home_before_inline_assignments(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(daemon_module.sys, "platform", "linux")
+    home = tmp_path / "cron-home"
+    home.mkdir()
+    daemon_home = tmp_path / "daemon-home"
+    crontab = f"HOME={home}\n" + _crontab_with_block(
+        f"* * * * * HOME={daemon_home} RECALL_DATA_DIR=data "
+        "RECALL_DB_PATH=db/recall.duckdb RECALL_LOCK_PATH=locks/recall.lock /bin/recall --once"
+    )
+    scheduler = Scheduler(crontab=crontab)
+    monkeypatch.setattr(subprocess, "run", scheduler.run)
+
+    view = daemon_module.probe_service(_config(tmp_path, tmp_path / "scratch"), SchedulerKind.CRON)
+
+    assert view.service_data_dir == str(home / "data")
+    assert view.service_db_path == str(home / "db/recall.duckdb")
+    assert view.service_lock_path == str(home / "locks/recall.lock")
 
 
 @pytest.mark.parametrize(

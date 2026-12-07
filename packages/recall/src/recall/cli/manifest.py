@@ -858,6 +858,9 @@ COMMANDS: dict[str, dict[str, Any]] = {
                     "scheduler_last_exit_status",
                     "scheduler_health_state",
                     "service_data_dir",
+                    "service_db_path",
+                    "service_lock_path",
+                    "service_identity_mismatch",
                     "service_measured_at",
                     "service_identity_error",
                     "reconciliation",
@@ -902,6 +905,9 @@ COMMANDS: dict[str, dict[str, Any]] = {
                     "scheduler_last_exit_status",
                     "scheduler_health_state",
                     "service_data_dir",
+                    "service_db_path",
+                    "service_lock_path",
+                    "service_identity_mismatch",
                     "service_measured_at",
                     "service_identity_error",
                 ],
@@ -912,7 +918,7 @@ COMMANDS: dict[str, dict[str, Any]] = {
     },
     "daemon start": {
         "command": "daemon start",
-        "description": "Start the installed daemon service; refuses when it runs another data dir.",
+        "description": "Start the installed daemon service for the selected storage paths.",
         "args": [],
         "options": [
             {
@@ -945,7 +951,7 @@ COMMANDS: dict[str, dict[str, Any]] = {
     "daemon stop": {
         "command": "daemon stop",
         "description": (
-            "Stop the installed daemon service; refuses when it runs another data dir (see --soft)."
+            "Stop the installed daemon service for the selected storage paths (see --soft)."
         ),
         "args": [],
         "options": [
@@ -973,9 +979,7 @@ COMMANDS: dict[str, dict[str, Any]] = {
     },
     "daemon restart": {
         "command": "daemon restart",
-        "description": (
-            "Restart the installed daemon service; refuses when it runs another data dir."
-        ),
+        "description": ("Restart the installed daemon service for the selected storage paths."),
         "args": [],
         "options": [
             {"name": "timeout", "type": "number", "default": 10.0},

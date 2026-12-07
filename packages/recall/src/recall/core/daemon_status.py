@@ -199,11 +199,12 @@ class DaemonSchedulerStatus:
     launchd_legacy_leftover: bool = False
     scheduler_last_exit_status: int | None = None
     scheduler_health_state: str | None = None
-    # The data dir the installed service runs against; null when none is
-    # installed. When it is another data dir, `installed` is false and the
-    # service fields stay empty: that service is not this daemon's
-    # (REQ-DAEMON-080).
+    # The installed service's resolved storage paths (REQ-DAEMON-080).
     service_data_dir: str | None = None
+    service_db_path: str | None = None
+    service_lock_path: str | None = None
+    # How the installed service differs from the selected storage, if identified.
+    service_identity_mismatch: str | None = None
     # When the service fields were measured. A daemon serves a measurement
     # refreshed off the request path, at most SERVICE_PROBE_MAX_AGE_SECONDS
     # old in steady state (REQ-DAEMON-081).

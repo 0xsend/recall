@@ -25,6 +25,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from recall.core.config import (
     AppConfig,
+    StoragePaths,
     create_private_dir,
     resolve_recall_binary,
 )
@@ -180,53 +181,94 @@ class DaemonRestartResult:
 
 @dataclass(frozen=True)
 class ServiceScope:
-    """Scheduler identity and selected data dir, measured once for an operation."""
+    """Scheduler identity and selected storage, measured once for an operation."""
 
-    data_dir: Path
+    storage: StoragePaths
     record: SchedulerRecord
     identity_record: SchedulerRecord | None = None
 
     @property
+    def observed(self) -> SchedulerRecord:
+        return self.identity_record or self.record
+
+    @property
     def service(self) -> Service | None:
-        return (self.identity_record or self.record).service
+        return self.observed.service
 
     @property
     def other_service(self) -> Service | None:
         return next(
-            (
-                service
-                for service in (self.identity_record or self.record).services
-                if service.effective_data_dir != self.data_dir.resolve()
-            ),
+            (service for service in self.observed.services if service.storage != self.storage),
             None,
         )
 
-    def authorize(
-        self, config: AppConfig, action: str, *, durable: bool = False
-    ) -> ServiceCapability:
+    @property
+    def has_shared_storage(self) -> bool:
+        return any(service.storage.shares_path(self.storage) for service in self.observed.services)
+
+    def require_stable_identity(self) -> None:
+        for service in self.observed.services:
+            if (drift := service.storage_drift) is not None:
+                raise ServiceLookupError(service.scheduler, drift)
+
+    def authorize(self, action: str, *, durable: bool = False) -> ServiceCapability:
+        self.require_stable_identity()
+        if (other := self.other_service) is not None:
+            raise RuntimeError(
+                _other_service_refusal(
+                    self.storage, other, action, separate_storage=not self.has_shared_storage
+                )
+            )
+        return ServiceCapability(self.record if durable else self.observed, self.storage)
+
+    def authorize_compaction(self) -> ServiceCapability | None:
+        self.require_stable_identity()
+        if self.service is None:
+            return None
         other = self.other_service
-        if other is not None:
-            raise RuntimeError(_other_service_refusal(config, other, action))
-        return ServiceCapability(self.record if durable else self.identity_record or self.record)
+        if other is None:
+            return self.authorize("stop")
+        if self.has_shared_storage:
+            raise RuntimeError(
+                _other_service_refusal(self.storage, other, "stop", separate_storage=False)
+            )
+        return None
 
 
-def resolve_service_scope(
-    config: AppConfig,
-    scheduler: SchedulerKind | None = None,
-) -> ServiceScope:
+def _discover_service(
+    config: AppConfig, scheduler: SchedulerKind | None, *, for_read: bool = False
+) -> tuple[SchedulerRecord, SchedulerRecord | None]:
     selected = scheduler or config.daemon.scheduler
     if selected == SchedulerKind.AUTO:
         selected = SchedulerKind.LAUNCHD if sys.platform == "darwin" else SchedulerKind.SYSTEMD
-    record = service_records.discover(selected, run=service_records.query)
+    record = service_records.discover(selected, run=service_records.query, for_read=for_read)
     if (
         scheduler is None
         and config.daemon.scheduler == SchedulerKind.AUTO
         and not record.services
         and sys.platform.startswith("linux")
     ):
-        identity = service_records.discover(SchedulerKind.CRON, run=service_records.query)
-        return ServiceScope(config.data_dir, record, identity)
-    return ServiceScope(config.data_dir, record)
+        return record, service_records.discover(
+            SchedulerKind.CRON, run=service_records.query, for_read=for_read
+        )
+    return record, None
+
+
+def resolve_service_scope(
+    config: AppConfig, scheduler: SchedulerKind | None = None
+) -> ServiceScope:
+    record, identity = _discover_service(config, scheduler)
+    return ServiceScope(config.storage_paths.resolved(), record, identity)
+
+
+def service_for_read(config: AppConfig) -> tuple[Service | None, bool]:
+    """Find the selected socket's installed service and its pending reload flag."""
+    record, identity = _discover_service(config, None, for_read=True)
+    observed = identity or record
+    data_dir = config.data_dir.resolve()
+    if any(service.data_dir != data_dir for service in observed.services):
+        return None, record.needs_reload
+    return observed.service, record.needs_reload
 
 
 def lifecycle_scope(config: AppConfig) -> ServiceScope | ServiceLookupError:
@@ -241,7 +283,7 @@ def lifecycle_scope(config: AppConfig) -> ServiceScope | ServiceLookupError:
             and shutil.which("crontab") is not None
         ):
             identity = service_records.discover(SchedulerKind.CRON, run=service_records.query)
-            return ServiceScope(config.data_dir, scope.record, identity)
+            return replace(scope, identity_record=identity)
         return scope
     except ServiceLookupError as err:
         return err
@@ -255,17 +297,18 @@ def _scope_scheduler(scope: ServiceScope | ServiceLookupError) -> SchedulerKind:
 
 
 def _authorize_lifecycle(
-    config: AppConfig,
-    action: str,
-    scope: ServiceScope | ServiceLookupError,
+    action: str, scope: ServiceScope | ServiceLookupError, *, durable: bool = True
 ) -> ServiceCapability:
-    if isinstance(scope, ServiceLookupError):
+    try:
+        if isinstance(scope, ServiceLookupError):
+            raise scope
+        return scope.authorize(action, durable=durable)
+    except ServiceLookupError as err:
         raise RuntimeError(
-            f"refusing to {action} the installed {scope.scheduler.value} service: "
-            f"cannot identify its data dir from the scheduler record: {scope}. "
+            f"refusing to {action} the installed {err.scheduler.value} service: "
+            f"cannot identify its data dir and storage paths from the scheduler record: {err}. "
             "No service action was taken."
-        ) from scope
-    return scope.authorize(config, action, durable=True)
+        ) from err
 
 
 _DATA_DIR_SCOPED_ALTERNATIVE = {
@@ -276,21 +319,37 @@ _DATA_DIR_SCOPED_ALTERNATIVE = {
         "then `recall daemon start --background`"
     ),
     "uninstall": "Nothing is installed for this data dir",
-    "install": "To replace this service, select its data dir first",
+    "install": "To replace this service, select its storage paths first",
 }
 
 
-def _other_service_refusal(config: AppConfig, service: Service, action: str) -> str:
-    source = (
-        f" (set by EnvironmentFile {service.data_dir_source})"
-        if service.data_dir_source is not None
-        else ""
+def describe_storage_mismatch(
+    storage: StoragePaths, selected: StoragePaths, *, data_dir_source: Path | None = None
+) -> str:
+    details = []
+    for key, actual, wanted in storage.differences(selected):
+        if key == "RECALL_DATA_DIR":
+            source = f" (set by EnvironmentFile {data_dir_source})" if data_dir_source else ""
+            details.append(f"runs data dir {actual}{source}, not the selected data dir {wanted}")
+        else:
+            details.append(f"uses {key}={actual}, not the selected {wanted}")
+    return ". ".join(details)
+
+
+def _other_service_refusal(
+    selected: StoragePaths, service: Service, action: str, *, separate_storage: bool
+) -> str:
+    mismatch = describe_storage_mismatch(
+        service.storage, selected, data_dir_source=service.data_dir_source
     )
+    selection = " ".join(
+        f"{key}={shlex.quote(str(path))}" for key, path in service.storage.environment.items()
+    )
+    alternative = f"{_DATA_DIR_SCOPED_ALTERNATIVE[action]}. " if separate_storage else ""
     return (
-        f"refusing to {action} the installed {service.scheduler.value} service: it runs "
-        f"data dir {service.data_dir}{source}, not the selected data dir {config.data_dir}. "
-        f"{_DATA_DIR_SCOPED_ALTERNATIVE[action]}; to manage the service, select its data dir "
-        f"(RECALL_DATA_DIR={service.data_dir})."
+        f"refusing to {action} the installed {service.scheduler.value} service: {mismatch}. "
+        f"{alternative}To manage the service, prefix the command with `{selection}` "
+        "or correct the scheduler configuration."
     )
 
 
@@ -370,7 +429,7 @@ def stop_daemon_durable(
     if refusal is not None:
         return DaemonStopResult(scheduler.value, False, None, _elapsed(started_at), refusal)
     try:
-        capability = _authorize_lifecycle(config, "stop", scope)
+        capability = _authorize_lifecycle("stop", scope)
     except RuntimeError as err:
         return DaemonStopResult(
             scheduler.value,
@@ -470,7 +529,7 @@ def start_daemon_durable(
     scope = lifecycle_scope(config)
     kind = _scope_scheduler(scope)
     try:
-        capability = _authorize_lifecycle(config, "start", scope)
+        capability = _authorize_lifecycle("start", scope)
     except RuntimeError as err:
         return DaemonStartResult(kind.value, False, None, _elapsed(started_at), str(err))
 
@@ -524,7 +583,7 @@ def _start_service(
             try:
                 if scheduler == SchedulerKind.LAUNCHD:
                     assert service.path is not None
-                    capability.snapshot_artifacts(config.data_dir)
+                    capability.snapshot_artifacts()
                     _run_lifecycle_command(
                         ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(service.path)],
                         "start launchd daemon",
@@ -577,9 +636,9 @@ def restart_daemon_durable(
             scheduler.value, False, False, None, _elapsed(started_at), refusal
         )
     try:
-        capability = _authorize_lifecycle(config, "restart", scope)
+        capability = _authorize_lifecycle("restart", scope)
         if capability.record.scheduler == SchedulerKind.LAUNCHD:
-            capability.snapshot_artifacts(config.data_dir)
+            capability.snapshot_artifacts()
     except RuntimeError as err:
         return DaemonRestartResult(
             scheduler.value,
@@ -945,9 +1004,9 @@ def install_scheduler(
     try:
         scope = resolve_service_scope(config, effective_scheduler)
     except ServiceLookupError as err:
-        _authorize_lifecycle(config, "install", err)
+        _authorize_lifecycle("install", err)
         raise AssertionError("unreachable") from err
-    capability = scope.authorize(config, "install")
+    capability = _authorize_lifecycle("install", scope, durable=False)
 
     scheduler_config = replace(
         config,
@@ -980,7 +1039,9 @@ def install_scheduler(
         installed_scheduler_record=effective_scheduler,
         scheduler=effective_scheduler,
         installed=True,
-        service_data_dir=str(scheduler_config.data_dir),
+        service_data_dir=str(capability.storage.data_dir),
+        service_db_path=str(capability.storage.db_path),
+        service_lock_path=str(capability.storage.lock_path),
         measured_at=time.time(),
         artifact_paths=tuple(str(path) for path in paths),
         installed_command=command,
@@ -995,9 +1056,9 @@ def uninstall_scheduler(config: AppConfig | None = None) -> DaemonSchedulerStatu
     try:
         scope = resolve_service_scope(config)
     except ServiceLookupError as err:
-        _authorize_lifecycle(config, "uninstall", err)
+        _authorize_lifecycle("uninstall", err)
         raise AssertionError("unreachable") from err
-    capability = scope.authorize(config, "uninstall")
+    capability = _authorize_lifecycle("uninstall", scope, durable=False)
     record = capability.record
     if record.services:
         if record.scheduler == SchedulerKind.LAUNCHD:
@@ -1165,6 +1226,9 @@ class ServiceView:
     scheduler_health_state: str | None = None
     # Why the manager's record could not identify the service, when it could not.
     service_identity_error: str | None = None
+    service_db_path: str | None = None
+    service_lock_path: str | None = None
+    service_identity_mismatch: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1179,7 +1243,7 @@ class _SchedulerReconciliation:
 
 
 def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) -> ServiceView:
-    """Measure manager-owned identity; report another data dir without claiming its service."""
+    """Measure the installed service and match it against the selected storage."""
     try:
         scope = resolve_service_scope(config, installed_scheduler)
     except ServiceLookupError as err:
@@ -1192,14 +1256,41 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
             scheduler_health_state="unknown",
             service_identity_error=str(err),
         )
-    service = scope.service
-    reported_service = scope.other_service or service
-    data_dir = str(reported_service.data_dir) if reported_service is not None else None
-    if scope.other_service is not None:
-        return ServiceView(installed_scheduler, None, False, data_dir, time.time())
+    measured_at = time.time()
+    record = scope.observed
+    service = scope.other_service or scope.service
     if service is None:
-        return ServiceView(installed_scheduler, scope.record.scheduler, False, None, time.time())
-    record = scope.identity_record or scope.record
+        return ServiceView(installed_scheduler, record.scheduler, False, None, measured_at)
+    drift = next((reason for job in record.services if (reason := job.storage_drift)), None)
+    identity = service.running_storage or service.storage
+    data_dir = str(identity.data_dir)
+    db_path = str(identity.db_path)
+    lock_path = str(identity.lock_path)
+    if drift is not None:
+        return ServiceView(
+            installed_scheduler,
+            None,
+            False,
+            data_dir,
+            measured_at,
+            scheduler_health_state="unknown",
+            service_identity_error=drift,
+            service_db_path=db_path,
+            service_lock_path=lock_path,
+        )
+    if scope.other_service is not None:
+        return ServiceView(
+            installed_scheduler,
+            None,
+            False,
+            data_dir,
+            measured_at,
+            service_db_path=db_path,
+            service_lock_path=lock_path,
+            service_identity_mismatch=describe_storage_mismatch(
+                identity, scope.storage, data_dir_source=service.data_dir_source
+            ),
+        )
     if (
         record.scheduler == SchedulerKind.SYSTEMD
         and service.mode == DaemonMode.POLL
@@ -1210,12 +1301,14 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
             record.scheduler,
             False,
             data_dir,
-            time.time(),
+            measured_at,
+            service_db_path=db_path,
+            service_lock_path=lock_path,
             artifact_paths=tuple(str(path) for path in record.paths if path.exists()),
         )
     binary = _program_path(service.command, record.scheduler)
     try:
-        last_exit, health = _detect_scheduler_health(ServiceCapability(record), config)
+        last_exit, health = _detect_scheduler_health(record)
     except ValueError:
         last_exit, health = None, None
     return ServiceView(
@@ -1223,7 +1316,9 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
         scheduler=record.scheduler,
         installed=True,
         service_data_dir=data_dir,
-        measured_at=time.time(),
+        service_db_path=db_path,
+        service_lock_path=lock_path,
+        measured_at=measured_at,
         artifact_paths=tuple(
             str(path)
             for path in (
@@ -1380,7 +1475,7 @@ def _daemon_status(
         auto_mode = DaemonMode.POLL
 
     # Prefer the installed command from the unit file over config-derived
-    command = installed_command or _command_string(_scheduler_command(config))
+    command = installed_command or configured_daemon_command(config)
 
     watched_dirs: tuple[str, ...] = ()
     live_session_count = 0
@@ -1473,6 +1568,9 @@ def _daemon_status(
         scheduler_last_exit_status=service.scheduler_last_exit_status,
         scheduler_health_state=service.scheduler_health_state,
         service_data_dir=service.service_data_dir,
+        service_db_path=service.service_db_path,
+        service_lock_path=service.service_lock_path,
+        service_identity_mismatch=service.service_identity_mismatch,
         service_measured_at=service.measured_at,
         service_identity_error=service.service_identity_error,
         live_session_count=live_session_count,
@@ -1546,6 +1644,10 @@ def _resolve_scheduler_kind(requested: SchedulerKind, config: AppConfig) -> Sche
             return SchedulerKind.CRON
         raise ValueError(f"scheduler {requested.value} is not supported on Linux")
     raise ValueError(f"unsupported platform for daemon scheduler management: {platform}")
+
+
+def configured_daemon_command(config: AppConfig) -> str:
+    return _command_string(_scheduler_command(config))
 
 
 def _scheduler_command(config: AppConfig) -> list[str]:
@@ -1660,7 +1762,7 @@ def _install_launchd(
     `launchctl disable`d: that override persists and would block the rollback.
     """
     plist_path, legacy_plist_path = capability.record.paths
-    snapshots = capability.snapshot_artifacts(config.data_dir)
+    snapshots = capability.snapshot_artifacts()
     new_loaded = _launchd_label_is_loaded(LAUNCHD_LABEL)
     legacy_loaded = _launchd_label_is_loaded(LEGACY_LAUNCHD_LABEL)
     legacy_installed = legacy_loaded or legacy_plist_path.exists()
@@ -1880,7 +1982,7 @@ def _install_systemd(
         )
     artifact_paths = capability.record.paths
     service_path, timer_path = artifact_paths[0], artifact_paths[1]
-    snapshots = capability.snapshot_artifacts(config.data_dir)
+    snapshots = capability.snapshot_artifacts()
     watch = _is_watch_mode(config)
     timer_active = capability.record.timer and _systemd_unit_active("recall-daemon.timer")
     try:
@@ -2088,11 +2190,13 @@ def _verify_reloaded_systemd_unit(config: AppConfig) -> None:
             "the manager does not report the service",
             fix="Check what keeps recall-daemon.service from loading",
         )
+    if (drift := service.storage_drift) is not None:
+        raise _install_conflict(drift)
     sources = dict(service.identity_sources)
-    if service.effective_data_dir != config.data_dir.resolve():
+    if service.data_dir != config.data_dir.resolve():
         source = _describe_identity_source(sources.get(IdentityKey.RECALL_DATA_DIR))
         raise _install_conflict(
-            f"the reloaded service's data dir is {service.effective_data_dir}, "
+            f"the reloaded service's data dir is {service.data_dir}, "
             f"not {config.data_dir}; its RECALL_DATA_DIR is {source}"
         )
     effective = dict(service.identity_environment)
@@ -2198,9 +2302,7 @@ def _cron_schedule(interval_seconds: int) -> str:
 def _scheduler_environment(config: AppConfig) -> dict[str, str]:
     return {
         "RECALL_CONFIG_PATH": str(config.config_path),
-        "RECALL_DATA_DIR": str(config.data_dir),
-        "RECALL_DB_PATH": str(config.db_path),
-        "RECALL_LOCK_PATH": str(config.lock_path),
+        **{key: str(path) for key, path in config.storage_paths.environment.items()},
     }
 
 
@@ -2654,15 +2756,13 @@ def _remove_cron_block(existing: str) -> str:
     return f"{cleaned}\n" if cleaned else ""
 
 
-def _detect_scheduler_health(
-    capability: ServiceCapability, config: AppConfig
-) -> tuple[int | None, str | None]:
-    if capability.record.scheduler == SchedulerKind.LAUNCHD:
-        service = capability.record.service
+def _detect_scheduler_health(record: SchedulerRecord) -> tuple[int | None, str | None]:
+    if record.scheduler == SchedulerKind.LAUNCHD:
+        service = record.service
         assert service is not None
         return _detect_launchd_health(service.name)
-    if capability.record.scheduler == SchedulerKind.SYSTEMD:
-        return _detect_systemd_health(capability)
+    if record.scheduler == SchedulerKind.SYSTEMD:
+        return _detect_systemd_health(record)
     return None, None
 
 
@@ -2720,7 +2820,7 @@ def _parse_launchctl_print_output(stdout: str) -> tuple[int | None, str | None] 
     return None
 
 
-def _detect_systemd_health(capability: ServiceCapability) -> tuple[int | None, str | None]:
+def _detect_systemd_health(record: SchedulerRecord) -> tuple[int | None, str | None]:
     service = _run_lifecycle_query(
         [
             "systemctl",
@@ -2738,7 +2838,7 @@ def _detect_systemd_health(capability: ServiceCapability) -> tuple[int | None, s
     exec_status = _parse_int(properties.get("ExecMainStatus"))
     health_state = _systemd_health_state(raw_result, exec_status)
 
-    if capability.record.timer:
+    if record.timer:
         timer = _run_lifecycle_query(
             [
                 "systemctl",
@@ -2847,6 +2947,9 @@ def _management_service_status(
         scheduler_last_exit_status=service.scheduler_last_exit_status,
         scheduler_health_state=service.scheduler_health_state,
         service_data_dir=service.service_data_dir,
+        service_db_path=service.service_db_path,
+        service_lock_path=service.service_lock_path,
+        service_identity_mismatch=service.service_identity_mismatch,
         service_measured_at=service.measured_at,
         service_identity_error=service.service_identity_error,
     )
@@ -2866,7 +2969,7 @@ def _update_installed_scheduler(
     config: AppConfig, service: ServiceView, *, require_rpc: bool = False
 ) -> DaemonSchedulerStatus:
     scheduler = service.installed_scheduler_record
-    management = _ManagementService(service, _command_string(_scheduler_command(config)))
+    management = _ManagementService(service, configured_daemon_command(config))
     # Scheduler activation may already have handed DuckDB to the new daemon.
     # Never auto-fork here: an offline management command must stay offline.
     deadline = time.monotonic() + _SCHEDULER_DATABASE_WAIT_SECONDS_MAX
