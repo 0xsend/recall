@@ -546,15 +546,24 @@ def _relative(text: object, what: str) -> PurePosixPath:
     return path
 
 
+def payload_layout_error(path: PurePosixPath, *, is_directory: bool) -> str | None:
+    """Validate a normalized path relative to the backup root."""
+    parts = path.parts
+    if parts[0] == "repair-oracles":
+        depths = (1, 2) if is_directory else (3,)
+        return None if len(parts) in depths else "expected repair-oracles/<reference>/<file>"
+    if is_directory or len(parts) != 1:
+        return "backup payload must be flat files"
+    return "name is reserved in a run directory" if parts[0] in RESERVED_PAYLOAD_NAMES else None
+
+
 def _layout_error(path: PurePosixPath, is_directory: bool) -> str | None:
     """Why a template path is outside the layout `prepare` writes, or None."""
     parts = path.parts
     if parts[0] == PAYLOAD_DIR:
-        if is_directory:
-            return None if len(parts) == 1 else "payload holds no directories"
-        if len(parts) != 2:
-            return "payload files are flat"
-        return "name is reserved in a run directory" if parts[1] in RESERVED_PAYLOAD_NAMES else None
+        if len(parts) == 1:
+            return None if is_directory else "payload is a directory"
+        return payload_layout_error(path.relative_to(PAYLOAD_DIR), is_directory=is_directory)
     if parts[0] == POOL_DIR:
         if len(parts) == 1:
             return None if is_directory else "pool is a directory"
