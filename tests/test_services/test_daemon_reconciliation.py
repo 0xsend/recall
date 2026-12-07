@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,7 +71,7 @@ class DaemonLane:
         return next((row["id"] for row in rows if row["source_session_id"] == name), None)
 
     @contextmanager
-    def running(self, *, mode: str = "poll") -> Iterator[subprocess.Popen]:
+    def running(self, *, mode: str = "poll") -> Generator[subprocess.Popen, None, None]:
         env = {
             key: value
             for key, value in os.environ.items()

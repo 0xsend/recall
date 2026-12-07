@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -392,7 +392,7 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Lane]:
 
 
 @contextmanager
-def _exclusive_lock(path: Path) -> Iterator[None]:
+def _exclusive_lock(path: Path) -> Generator[None, None, None]:
     holder = _native.sqlite_connect(path, isolation_level=None, timeout=0)
     try:
         holder.execute("BEGIN EXCLUSIVE")
@@ -542,7 +542,9 @@ def test_req_fts_sidecar_018_publication_wait_is_one_deadline(
     calls = 0
 
     @contextmanager
-    def publish_with_second_reader(conn: sqlite3.Connection, **kwargs: Any) -> Iterator[object]:
+    def publish_with_second_reader(
+        conn: sqlite3.Connection, **kwargs: Any
+    ) -> Generator[object, None, None]:
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -742,7 +744,7 @@ def test_req_fts_sidecar_018_partial_publication_retires_committed_batches(
     calls = 0
 
     @contextmanager
-    def fail_second_batch(conn: sqlite3.Connection, **kwargs: Any) -> Iterator[object]:
+    def fail_second_batch(conn: sqlite3.Connection, **kwargs: Any) -> Generator[object, None, None]:
         nonlocal calls
         calls += 1
         if calls == 2:

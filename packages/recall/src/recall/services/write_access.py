@@ -1,6 +1,6 @@
 """Admitted standalone writes own or explicitly borrow their complete lifetime."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 
 import duckdb
@@ -16,7 +16,7 @@ from recall.services.self_repair import preflight_recovery_files, write_refusal_
 @contextmanager
 def standalone_write_lease(
     config: AppConfig, connection: duckdb.DuckDBPyConnection | None = None
-) -> Iterator[DbLease]:
+) -> Generator[DbLease, None, None]:
     with ExitStack() as stack:
         if connection is None:
             lifetime, admission = stack.enter_context(offline_file_lifetime(config))

@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -219,7 +219,7 @@ def supervised(
     record: dict[str, object],
     observations: list[dict[str, object]],
     reaches: dict[str, object],
-) -> Iterator[Case]:
+) -> Generator[Case, None, None]:
     ended: BaseException | None = None
     with Supervisor(tree, run, build, cancellation, progress) as supervisor:
         try:

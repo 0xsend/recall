@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 
 [dependency-groups]
 # The lint/format/typecheck tools are pinned exactly and resolved from the
-# committed uv.lock (CI runs `uv sync --locked`). Both are pre-1.0 and ship
+# committed uv.lock (CI runs `uv sync --locked`). Tool updates can ship
 # behaviour changes in patch releases -- an unpinned ruff 0.16.0 turned CI red
 # repo-wide by stabilizing Markdown formatting. Bump these deliberately, in a
 # commit that also carries whatever reformat or new diagnostic the bump brings.
@@ -14,7 +14,7 @@ dev = [
   "pytest>=9.1.1",
   "pytest-xdist>=3.8.0",
   "ruff==0.16.8",
-  "ty==0.0.83",
+  "ty==1.2.0",
   "lefthook>=2.1.15",
 ]
 

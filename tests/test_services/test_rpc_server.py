@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import datetime
@@ -153,7 +153,7 @@ async def _running_server(
     *,
     watch: bool,
     shutdown_timeout: float,
-) -> AsyncIterator[None]:
+) -> AsyncGenerator[None, None]:
     """Charge startup to its 30-second readiness budget, before feature checks."""
     ready = asyncio.Event()
     start_embed_phase = server._start_embed_phase

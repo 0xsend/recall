@@ -9,7 +9,7 @@ read-only local probe when no daemon is serving.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -239,7 +239,7 @@ def _daemon_holds_message(config: AppConfig) -> str:
 
 
 @contextmanager
-def _translate_writer_lock_errors(held_message: Callable[[], str]) -> Iterator[None]:
+def _translate_writer_lock_errors(held_message: Callable[[], str]) -> Generator[None, None, None]:
     """Translate lock failures after the guarded operation has unwound."""
     try:
         yield

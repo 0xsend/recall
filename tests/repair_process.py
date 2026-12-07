@@ -7,7 +7,7 @@ import errno
 import os
 import signal
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -80,7 +80,7 @@ def hold_until_released() -> None:
 
 
 @contextmanager
-def _first_open_fails_replaying_the_wal() -> Iterator[None]:
+def _first_open_fails_replaying_the_wal() -> Generator[None, None, None]:
     """The manual repair's first open fails like a damaged WAL, not like a lock conflict."""
     from recall.services import manual_repair
 
@@ -99,7 +99,7 @@ def _first_open_fails_replaying_the_wal() -> Iterator[None]:
 
 
 @contextmanager
-def _admission_refuses_open(number: int, reason: str) -> Iterator[None]:
+def _admission_refuses_open(number: int, reason: str) -> Generator[None, None, None]:
     """Admission holds the manual repair's open `number` (1 is the copy, 2 the writer)."""
     from recall.services.manual_repair import ManualRepair
 
@@ -117,7 +117,7 @@ def _admission_refuses_open(number: int, reason: str) -> Iterator[None]:
 
 
 @contextmanager
-def _hold_while_copying_the_database() -> Iterator[None]:
+def _hold_while_copying_the_database() -> Generator[None, None, None]:
     """Stop the manual repair inside the copy that precedes its diagnostic open."""
     from recall.services import manual_repair
 

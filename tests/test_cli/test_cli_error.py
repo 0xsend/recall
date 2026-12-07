@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
@@ -11,7 +11,7 @@ from recall.db import advisory_lock
 
 
 @contextmanager
-def _scope() -> Iterator[None]:
+def _scope() -> Generator[None, None, None]:
     yield
 
 

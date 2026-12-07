@@ -9,7 +9,7 @@ import select
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,7 +22,7 @@ from recall.services.runtime_state import load_runtime_status
 
 
 @contextmanager
-def child(code: str, config: AppConfig) -> Iterator[subprocess.Popen[str]]:
+def child(code: str, config: AppConfig) -> Generator[subprocess.Popen[str], None, None]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("RECALL_")}
     env.update(RECALL_DATA_DIR=str(config.data_dir), RECALL_CONFIG_PATH=str(config.config_path))
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]

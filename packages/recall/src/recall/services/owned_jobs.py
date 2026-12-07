@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -270,7 +270,7 @@ class DaemonJobs:
         return connection_epoch(connection)
 
     @contextmanager
-    def lease(self, connection: duckdb.DuckDBPyConnection) -> Iterator[DbLease]:
+    def lease(self, connection: duckdb.DuckDBPyConnection) -> Generator[DbLease, None, None]:
         with self._arbiter:
             if self._closed:
                 raise WorkNotAdmitted("DB lifetime is closed")
@@ -286,13 +286,13 @@ class DaemonJobs:
             return CompletionPermit(self._identity, self._generation)
 
     @contextmanager
-    def admitting(self) -> Iterator[None]:
+    def admitting(self) -> Generator[None, None, None]:
         with self._arbiter:
             self._require_admission()
             yield
 
     @contextmanager
-    def completing(self, permit: CompletionPermit) -> Iterator[CompletionRelease]:
+    def completing(self, permit: CompletionPermit) -> Generator[CompletionRelease, None, None]:
         with self._arbiter:
             permit.assert_unused()
             self._require_admission()

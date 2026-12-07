@@ -1,6 +1,6 @@
 """Observation authority passed to work that cannot hold a database lease."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Protocol
 
@@ -12,7 +12,7 @@ class FailureObserver(Protocol):
 
 
 @contextmanager
-def observe_failure(observer: FailureObserver, operation: str) -> Iterator[None]:
+def observe_failure(observer: FailureObserver, operation: str) -> Generator[None, None, None]:
     """Observe the native exception before an inner handler translates it."""
     try:
         yield
@@ -41,7 +41,7 @@ def _observed_cleanup(
 @contextmanager
 def observe_before_cleanup(
     observer: FailureObserver, operation: str, close: Callable[[], None]
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Keep an originating failure ahead of independent native cleanup failures."""
     try:
         yield
@@ -55,7 +55,7 @@ def observe_before_cleanup(
 @contextmanager
 def rollback_on_failure(
     observer: FailureObserver, operation: str, rollback: Callable[[], object]
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Observe a transaction failure before rollback; retain both if rollback fails."""
     try:
         yield

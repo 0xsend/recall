@@ -13,7 +13,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -122,7 +122,7 @@ def _queue_target(policy: Policy, roots: WriteRoots, raw: str) -> Directory | Ne
 
 
 @contextmanager
-def _interruptible(cancellation: Cancellation) -> Iterator[None]:
+def _interruptible(cancellation: Cancellation) -> Generator[None, None, None]:
     """Raise only inside the guarded scope; restore handlers and masks on every exit."""
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, Cancellation.SIGNALS)
 
@@ -146,7 +146,9 @@ def _interruptible(cancellation: Cancellation) -> Iterator[None]:
 
 
 @contextmanager
-def _locked(directory: Directory, label: str, cancellation: Cancellation) -> Iterator[IO[str]]:
+def _locked(
+    directory: Directory, label: str, cancellation: Cancellation
+) -> Generator[IO[str], None, None]:
     """Acquire the maintained lock in its held directory, with cancellable admission."""
 
     with ExitStack() as held:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Never
@@ -51,7 +51,9 @@ def file_jobs(config: AppConfig) -> tuple[DaemonJobs, RecoveryAdmission]:
 
 
 @contextmanager
-def offline_file_inspection(config: AppConfig) -> Iterator[tuple[DaemonJobs, RecoveryAdmission]]:
+def offline_file_inspection(
+    config: AppConfig,
+) -> Generator[tuple[DaemonJobs, RecoveryAdmission], None, None]:
     """Install one configured observer after owning the offline file realm, to look only."""
     from recall.db.connection import advisory_lock
     from recall.db.ownership import offline_ownership
@@ -61,7 +63,9 @@ def offline_file_inspection(config: AppConfig) -> Iterator[tuple[DaemonJobs, Rec
 
 
 @contextmanager
-def offline_file_lifetime(config: AppConfig) -> Iterator[tuple[DaemonJobs, RecoveryAdmission]]:
+def offline_file_lifetime(
+    config: AppConfig,
+) -> Generator[tuple[DaemonJobs, RecoveryAdmission], None, None]:
     """Install one configured observer after owning the offline file realm, to change it."""
     from recall.db.connection import advisory_lock
     from recall.db.ownership import offline_writer_ownership

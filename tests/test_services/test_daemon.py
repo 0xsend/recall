@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -84,7 +84,9 @@ def _app_config(tmp_path: Path, *, interval: int = 300) -> AppConfig:
 
 
 @contextmanager
-def _database_held_by_live_daemon(config: AppConfig, *, pid_file: bool = True) -> Iterator[int]:
+def _database_held_by_live_daemon(
+    config: AppConfig, *, pid_file: bool = True
+) -> Generator[int, None, None]:
     """Hold the DuckDB file read-write from another process, as the daemon does.
 
     DuckDB's file lock is exclusive per process, so even a read-only open

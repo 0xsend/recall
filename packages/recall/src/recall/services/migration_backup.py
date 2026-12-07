@@ -10,7 +10,7 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +51,7 @@ class LocalBackup:
     _directory: int | None
 
     @contextmanager
-    def inputs(self) -> Iterator[BackupInputs]:
+    def inputs(self) -> Generator[BackupInputs, None, None]:
         if self._directory is None:
             raise RuntimeError(_INCOMPLETE)
         with ExitStack() as stack:
@@ -85,7 +85,7 @@ class LocalBackup:
 
 
 @contextmanager
-def _regular_input(directory: int, name: str) -> Iterator[BinaryIO]:
+def _regular_input(directory: int, name: str) -> Generator[BinaryIO, None, None]:
     try:
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except (FileNotFoundError, NotADirectoryError) as err:
@@ -166,7 +166,7 @@ def access_backup(
 @contextmanager
 def _access_backup(
     selected: Path, recorded: str | None
-) -> Iterator[NoBackup | UnqualifiedBackup | LocalBackup]:
+) -> Generator[NoBackup | UnqualifiedBackup | LocalBackup, None, None]:
     """Bind only the selected root, then inspect admitted descendants without links.
 
     Every operation rebinds its root and requalifies metadata. The root itself
@@ -211,7 +211,7 @@ def backup_presence(config: AppConfig, recorded: str | None) -> bool | None:
 
 
 @contextmanager
-def original_backup(config: AppConfig, recorded: str | None) -> Iterator[BackupInputs]:
+def original_backup(config: AppConfig, recorded: str | None) -> Generator[BackupInputs, None, None]:
     """Require a complete local backup before resume, inspection or restore."""
     with access_backup(config, recorded) as access:
         if isinstance(access, UnqualifiedBackup):

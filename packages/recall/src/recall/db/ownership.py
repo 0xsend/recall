@@ -6,7 +6,7 @@ import asyncio
 import fcntl
 import logging
 import os
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,7 +49,7 @@ def ownership_path(db_path: Path) -> Path:
 
 
 @contextmanager
-def _gate(db_path: Path) -> Iterator[tuple[Path, int]]:
+def _gate(db_path: Path) -> Generator[tuple[Path, int], None, None]:
     path = db_path
     try:
         path = ownership_path(db_path)
@@ -79,7 +79,7 @@ def _try_acquire(path: Path, descriptor: int) -> bool:
 
 
 @asynccontextmanager
-async def daemon_ownership(db_path: Path) -> AsyncIterator[None]:
+async def daemon_ownership(db_path: Path) -> AsyncGenerator[None, None]:
     """Wait asynchronously for a bounded interval, then own until all users drain."""
     with _gate(db_path) as (path, descriptor):
         loop = asyncio.get_running_loop()
@@ -121,7 +121,7 @@ def ownership_busy(db_path: Path) -> bool:
 
 
 @contextmanager
-def offline_ownership(db_path: Path) -> Iterator[None]:
+def offline_ownership(db_path: Path) -> Generator[None, None, None]:
     """Own an offline maintenance operation without waiting on an active daemon."""
     with _gate(db_path) as (path, descriptor):
         if not _try_acquire(path, descriptor):
@@ -132,7 +132,7 @@ def offline_ownership(db_path: Path) -> Iterator[None]:
 
 
 @contextmanager
-def offline_writer_ownership(config: AppConfig) -> Iterator[None]:
+def offline_writer_ownership(config: AppConfig) -> Generator[None, None, None]:
     """Own the database offline to change it, for as long as the work takes.
 
     The record of an automatic repair that died is hidden from status while this owner
@@ -198,7 +198,7 @@ def read_existing_snapshot[T](
 @contextmanager
 def standalone_read_lease(
     config: AppConfig, connection: duckdb.DuckDBPyConnection | None = None
-) -> Iterator[DbLease]:
+) -> Generator[DbLease, None, None]:
     """Own an offline helper's open/close, or borrow its caller's connection."""
     from recall.db.connection import connect_readonly
 

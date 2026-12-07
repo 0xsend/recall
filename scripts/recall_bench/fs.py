@@ -18,7 +18,7 @@ import signal
 import stat
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -136,7 +136,7 @@ class Cancellation:
 
     @classmethod
     @contextmanager
-    def deferred(cls) -> Iterator[None]:
+    def deferred(cls) -> Generator[None, None, None]:
         """Hold TERM and INT until the block ends, so cleanup runs to completion."""
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, cls.SIGNALS)
         try:
@@ -500,7 +500,7 @@ class Directory:
         return directory
 
     @contextmanager
-    def as_working_directory(self) -> Iterator[None]:
+    def as_working_directory(self) -> Generator[None, None, None]:
         """Make this directory the process's working directory for the block.
 
         A child spawned inside the block starts in this directory by

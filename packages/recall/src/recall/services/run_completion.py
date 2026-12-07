@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -316,7 +316,7 @@ class RunScope:
             return True
 
     @contextmanager
-    def completing(self) -> Iterator[_ScopeEvidence]:
+    def completing(self) -> Generator[_ScopeEvidence, None, None]:
         with self._arbiter:
             assert not self._admitted, "run scope has finished"
             self._admitted = True

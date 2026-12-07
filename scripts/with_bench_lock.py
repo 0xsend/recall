@@ -11,7 +11,7 @@ import select
 import signal
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -60,7 +60,7 @@ class CommandWait:
 
 
 @contextmanager
-def command_wait(cancellation: Cancellation) -> Iterator[CommandWait]:
+def command_wait(cancellation: Cancellation) -> Generator[CommandWait, None, None]:
     reader, writer = os.pipe()
     handlers = {}
     try:
@@ -90,7 +90,7 @@ def emit(event: str, **fields: object) -> None:
 
 
 @contextmanager
-def wait_deadline(seconds: float) -> Iterator[None]:
+def wait_deadline(seconds: float) -> Generator[None, None, None]:
     def expired(_signum: int, _frame: object) -> None:
         raise TimeoutError("bench lock wait timed out")
 
@@ -104,7 +104,7 @@ def wait_deadline(seconds: float) -> Iterator[None]:
 
 
 @contextmanager
-def ticket(directory: Path, label: str) -> Iterator[IO[str]]:
+def ticket(directory: Path, label: str) -> Generator[IO[str], None, None]:
     """Register under a mutex, then wait on every earlier live ticket.
 
     Waiting on all predecessors preserves FIFO even if a middle waiter dies.

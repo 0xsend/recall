@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import struct
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -624,7 +624,7 @@ def _all_tables(manifest: OracleManifest) -> tuple[OracleTable, ...]:
 
 
 @contextmanager
-def _capture_directory(path: Path) -> Iterator[None]:
+def _capture_directory(path: Path) -> Generator[None, None, None]:
     path.mkdir()
     try:
         yield
