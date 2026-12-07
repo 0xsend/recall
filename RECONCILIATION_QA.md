@@ -319,9 +319,9 @@ before/after conversion, same-scope/original-backup resume, separate-copy rollba
 concurrent ownership and cancellation. No diagnostic create/drop-table conversion,
 downgrade, hidden logical schema change or historical reparse on ordinary upgrade.
 
-`recall daemon migrate-storage --dry-run` reports current/desired format, index
-eligibility and job/backup state. Apply validates a supplied plan digest and returns
-an accepted operation; inspection, not acceptance, proves completion. The shared
+`recall daemon migrate-storage --dry-run --json` reports current/desired format,
+index eligibility and job/backup state. Apply validates a supplied plan digest and
+returns an accepted operation; inspection, not acceptance, proves completion. The shared
 owner drains users, closes/converts/checkpoints/reopens and verifies persisted
 format. Storage-only work may retain operator pause; raw index maintenance respects
 it. Recovery backups survive startup retention regardless of age. Validate namespace

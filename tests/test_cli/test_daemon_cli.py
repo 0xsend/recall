@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import sys
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 from recall.cli.app import app
@@ -110,6 +113,83 @@ def test_pause_and_resume_project_the_confirmed_durable_state(
     assert calls == [(method, {})]
     assert json.loads(result.stdout) == {"paused": paused}
     assert output_fields_for(f"daemon {command}") == {"paused"}
+
+
+class TtyRunner(CliRunner):
+    @contextmanager
+    def isolation(self, *args, **kwargs):
+        with (
+            super().isolation(*args, **kwargs) as streams,
+            patch.object(sys.stdout, "isatty", return_value=True),
+        ):
+            yield streams
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize(
+    ("args", "reply", "expected"),
+    [
+        (["pause"], {"paused": True}, "Reconciliation paused."),
+        (["resume"], {"paused": False}, "Reconciliation resumed."),
+        (
+            ["migrate-storage", "--dry-run"],
+            {
+                "schema_version": 1,
+                "operation_id": "maintenance-1",
+                "status": "planned",
+                "accepted": False,
+            },
+            "Storage operation maintenance-1 planned.",
+        ),
+    ],
+)
+def test_daemon_maintenance_reports_confirmed_text(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal: bool,
+    args: list[str],
+    reply: dict[str, object],
+    expected: str,
+) -> None:
+    monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", lambda *a, **kw: reply)
+    runner = TtyRunner() if terminal else CliRunner()
+    format_args = [] if terminal else ["--format", "text"]
+
+    result = runner.invoke(app, ["daemon", *args, *format_args])
+
+    assert result.exit_code == 0, result.exception
+    assert result.stdout == f"{expected}\n"
+
+
+@pytest.mark.parametrize("command", ["pause", "resume", "migrate-storage"])
+@pytest.mark.parametrize("source", ["flag", "params", "terminal"])
+def test_daemon_maintenance_rejects_invalid_fields_before_rpc(
+    monkeypatch: pytest.MonkeyPatch, command: str, source: str
+) -> None:
+    def unexpected_rpc(*args, **kwargs):
+        pytest.fail("invalid output fields reached the daemon")
+
+    monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", unexpected_rpc)
+    if source == "terminal":
+        result = TtyRunner().invoke(app, ["daemon", command, "--fields", "unknown"])
+        assert result.exit_code == 2, result.exception
+        assert "--fields requires structured output" in result.stderr
+        return
+
+    options = (
+        ["--json", "--fields", "unknown"]
+        if source == "flag"
+        else ["--params", '{"json":true,"fields":"unknown"}']
+    )
+    result = CliRunner().invoke(app, ["daemon", command, *options])
+
+    assert result.exit_code == 2, result.exception
+    assert json.loads(result.stdout) == {
+        "error": {
+            "code": "VALIDATION",
+            "message": "unknown output fields: unknown",
+            "details": {"fields": ["unknown"]},
+        }
+    }
 
 
 # --- verbosity help on the RPC-routed paths -----------------------

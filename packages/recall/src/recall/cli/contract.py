@@ -488,7 +488,9 @@ def validate_structured_fields(
     *,
     output_format: OutputFormat,
     fields: tuple[str, ...] | None,
+    allowed_fields: set[str] | None = None,
 ) -> None:
+    """Validate a projection of payload fields before producing the payload."""
     if fields is None:
         return
     if output_format == OutputFormat.TEXT:
@@ -500,6 +502,8 @@ def validate_structured_fields(
             ),
             exit_code=2,
         )
+    if allowed_fields is not None:
+        _validate_field_names(fields, allowed_fields)
 
 
 def serialize_data(value: Any) -> Any:
@@ -532,14 +536,7 @@ def project_fields(
 ) -> Any:
     """Keep the requested fields; `parent.key` keeps one key of an object field."""
     if allowed_fields is not None:
-        unknown = sorted(set(fields) - allowed_fields)
-        if unknown:
-            raise CliError(
-                code=ErrorCode.VALIDATION,
-                message=f"unknown output fields: {_unknown_fields_text(unknown, allowed_fields)}",
-                details={"fields": unknown},
-                exit_code=2,
-            )
+        _validate_field_names(fields, allowed_fields)
     if isinstance(value, list):
         return [
             project_fields(item, fields=fields, allowed_fields=allowed_fields) for item in value
@@ -558,6 +555,17 @@ def project_fields(
         if key in value[parent]:
             projected.setdefault(parent, {})[key] = value[parent][key]
     return projected
+
+
+def _validate_field_names(fields: tuple[str, ...], allowed_fields: set[str]) -> None:
+    unknown = sorted(set(fields) - allowed_fields)
+    if unknown:
+        raise CliError(
+            code=ErrorCode.VALIDATION,
+            message=f"unknown output fields: {_unknown_fields_text(unknown, allowed_fields)}",
+            details={"fields": unknown},
+            exit_code=2,
+        )
 
 
 def _unknown_fields_text(unknown: list[str], allowed_fields: set[str]) -> str:

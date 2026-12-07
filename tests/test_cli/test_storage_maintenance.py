@@ -34,15 +34,41 @@ def test_storage_cli_waits_for_observed_completion(monkeypatch: pytest.MonkeyPat
     assert json.loads(result.stdout)["status"] == "succeeded"
 
 
-def test_storage_cli_deadline_is_not_completion(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("format_name", ["json", "text"])
+def test_storage_cli_deadline_is_not_completion(
+    monkeypatch: pytest.MonkeyPatch, format_name: str
+) -> None:
     monkeypatch.setattr(
         "recall.cli.daemon.rpc_call_or_error", lambda *a, **kw: _response("running")
     )
     result = CliRunner().invoke(
-        app, ["daemon", "migrate-storage", "--wait", "--timeout", "0.01", "--json"]
+        app, ["daemon", "migrate-storage", "--wait", "--timeout", "0.01", "--format", format_name]
     )
     assert result.exit_code == 1
-    assert json.loads(result.stdout)["status"] == "timed_out"
+    if format_name == "text":
+        assert result.stdout == "Storage operation owned-operation timed_out.\n"
+        assert "wait deadline expired" in result.stderr
+    else:
+        assert json.loads(result.stdout)["status"] == "timed_out"
+        assert not result.stderr
+
+
+@pytest.mark.parametrize("format_name", ["json", "text"])
+def test_storage_cli_reports_failed_operation(
+    monkeypatch: pytest.MonkeyPatch, format_name: str
+) -> None:
+    reply = {**_response("failed"), "error": "storage backup unavailable"}
+    monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", lambda *a, **kw: reply)
+
+    result = CliRunner().invoke(app, ["daemon", "migrate-storage", "--format", format_name])
+
+    assert result.exit_code == 1
+    if format_name == "text":
+        assert result.stdout == "Storage operation owned-operation failed.\n"
+        assert "storage backup unavailable" in result.stderr
+    else:
+        assert json.loads(result.stdout) == reply
+        assert not result.stderr
 
 
 def test_storage_cli_rejects_missing_operation_state(monkeypatch: pytest.MonkeyPatch) -> None:
