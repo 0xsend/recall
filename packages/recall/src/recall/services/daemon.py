@@ -569,6 +569,7 @@ def start_daemon_durable(
         if (
             pid is not None
             and pid == observation.service.pid
+            and observation.drift is None
             and observation.service.storage == config.storage_paths.resolved()
         ):
             return DaemonStartResult(
@@ -1314,6 +1315,7 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
     if isinstance(scope, RunningSystemdObservation):
         record = scope
         service = scope.service
+        drift = scope.drift
         selected = config.storage_paths.resolved()
         other_service = service if service.storage != selected else None
     else:
@@ -1321,9 +1323,9 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
         selected = scope.storage
         other_service = scope.other_service
         service = other_service or scope.service
+        drift = next((reason for job in record.services if (reason := job.storage_drift)), None)
     if service is None:
         return ServiceView(installed_scheduler, record.scheduler, False, None, measured_at)
-    drift = next((reason for job in record.services if (reason := job.storage_drift)), None)
     identity = service.running_storage or service.storage
     data_dir = str(identity.data_dir)
     db_path = str(identity.db_path)

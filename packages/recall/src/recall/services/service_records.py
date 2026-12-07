@@ -16,7 +16,7 @@ from enum import StrEnum
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from recall.core.config import StoragePaths, default_data_dir_for
+from recall.core.config import StoragePaths, _resolve_storage_path, default_data_dir_for
 from recall.core.types import DaemonMode, SchedulerKind
 from recall.services.service_environment import (
     IdentityKey,
@@ -124,6 +124,7 @@ class RunningSystemdObservation:
     paths: tuple[Path, ...]
     timer: bool
     refusal: NextStartIdentityError
+    drift: str | None
 
     @property
     def scheduler(self) -> SchedulerKind:
@@ -263,16 +264,19 @@ def account_home() -> Path:
     return path
 
 
+def _scheduler_data_dir(environment: dict[str, str]) -> Path:
+    if "RECALL_DATA_DIR" in environment:
+        return Path(environment["RECALL_DATA_DIR"])
+    home = environment.get("HOME")
+    if not home or not Path(home).is_absolute():
+        raise ValueError("effective scheduler HOME is unavailable")
+    return default_data_dir_for(Path(home))
+
+
 def _storage_paths(
     environment: dict[str, str], cwd: Path | None, *, for_read: bool = False
 ) -> StoragePaths:
-    if "RECALL_DATA_DIR" in environment:
-        data_dir = Path(environment["RECALL_DATA_DIR"])
-    else:
-        home = environment.get("HOME")
-        if not home or not Path(home).is_absolute():
-            raise ValueError("effective scheduler HOME is unavailable")
-        data_dir = default_data_dir_for(Path(home))
+    data_dir = _scheduler_data_dir(environment)
     # Tilde is an ordinary character in scheduler environment values.
     # Read admission only measures the socket's data directory.
     if not for_read:
@@ -556,15 +560,13 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord | RunningSystemdO
     working = account_home() if cwd in {"", "~"} else _absolute(cwd, "working directory")
     if service["WorkingDirectory"].startswith("!") and not working.is_dir():
         working = None
-    refusal = _systemd_next_start_refusal(
+    unproved = _systemd_unproved_paths(
         environment,
         unknown,
         login_working_directory=bool(service["User"] and cwd == "~"),
         for_read=for_read,
     )
-    storage = (
-        None if refusal is not None else _storage_paths(environment, working, for_read=for_read)
-    )
+    storage = None if unproved else _storage_paths(environment, working, for_read=for_read)
     mode = DaemonMode.POLL if service["Type"] == "oneshot" else DaemonMode.WATCH
     command_match = re.search(r"argv\[\]=(.*?)(?: ;|$)", service["ExecStart"])
     if command_match is None or service["ExecStart"].count("argv[]=") != 1:
@@ -604,9 +606,10 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord | RunningSystemdO
         again, again_files = show("recall-daemon.service", fields)
         if again != service or again_files != environment_files:
             raise ValueError("recall-daemon.service changed during identification; retry")
-    if refusal is not None:
+    if unproved:
         if running is None:
-            raise refusal
+            raise _systemd_next_start_refusal(unproved)
+        drift = None if for_read else _systemd_proved_drift(running, environment, working, unproved)
         service_view = Service(
             kind,
             running,
@@ -618,7 +621,9 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord | RunningSystemdO
             pid,
             activity=activity,
         )
-        return RunningSystemdObservation(service_view, paths, has_timer, refusal)
+        return RunningSystemdObservation(
+            service_view, paths, has_timer, _systemd_next_start_refusal(unproved, drift), drift
+        )
     assert storage is not None
     record = Service(
         kind,
@@ -660,13 +665,13 @@ def _systemd_unknown_environment(service: dict[str, str]) -> dict[str, list[str]
     return unknown
 
 
-def _systemd_next_start_refusal(
+def _systemd_unproved_paths(
     environment: dict[str, str],
     unknown: dict[str, list[str]],
     *,
     login_working_directory: bool,
     for_read: bool,
-) -> NextStartIdentityError | None:
+) -> dict[IdentityKey, list[str]]:
     required = [IdentityKey.RECALL_DATA_DIR]
     if not for_read:
         required.extend(
@@ -676,30 +681,60 @@ def _systemd_next_start_refusal(
                 IdentityKey.RECALL_CONFIG_PATH,
             )
         )
-    effects = [f"{', '.join(unknown[key])} can set {key}" for key in required if key in unknown]
+    effects = {
+        key: [f"{', '.join(unknown[key])} can set {key}"] for key in required if key in unknown
+    }
     if "RECALL_DATA_DIR" not in environment and "HOME" in unknown:
-        effects.append(
+        effects.setdefault(IdentityKey.RECALL_DATA_DIR, []).append(
             f"{', '.join(unknown['HOME'])} can set HOME, which determines RECALL_DATA_DIR"
         )
     if login_working_directory:
-        relative = [
-            key
-            for key in required
-            if key in environment and not Path(environment[key]).is_absolute()
-        ]
-        if relative:
-            effects.append(
-                f"User= can change the base of relative {', '.join(relative)} "
-                "through WorkingDirectory=~"
-            )
-    if not effects:
-        return None
-    return NextStartIdentityError(
-        SchedulerKind.SYSTEMD,
+        for key in required:
+            if key in environment and not Path(environment[key]).is_absolute():
+                effects.setdefault(key, []).append(
+                    f"User= can change the base of relative {key} through WorkingDirectory=~"
+                )
+    return effects
+
+
+def _systemd_next_start_refusal(
+    unproved: dict[IdentityKey, list[str]], drift: str | None = None
+) -> NextStartIdentityError:
+    effects = ". ".join(reason for reasons in unproved.values() for reason in reasons)
+    reason = (
         "cannot verify the next-start storage of recall-daemon.service because "
-        f"{'. '.join(effects)}. Remove the setting or give the affected keys absolute paths "
-        "in the unit or a drop-in, then run systemctl --user daemon-reload",
+        f"{effects}. Remove the setting or give the affected keys absolute paths "
+        "in the unit or a drop-in, then run systemctl --user daemon-reload"
     )
+    return NextStartIdentityError(SchedulerKind.SYSTEMD, f"{drift}. {reason}" if drift else reason)
+
+
+def _systemd_proved_drift(
+    running: StoragePaths,
+    environment: dict[str, str],
+    cwd: Path | None,
+    unproved: dict[IdentityKey, list[str]],
+) -> str | None:
+    if IdentityKey.RECALL_DATA_DIR in unproved:
+        # Only an explicit DB or lock path is independent of the data dir.
+        paths = {
+            key.value: Path(environment[key])
+            for key in (IdentityKey.RECALL_DB_PATH, IdentityKey.RECALL_LOCK_PATH)
+            if key in environment and key not in unproved
+        }
+    else:
+        paths = StoragePaths.from_environment(
+            _scheduler_data_dir(environment), environment
+        ).environment
+    current = running.environment
+    differences = []
+    for key, path in paths.items():
+        if key not in unproved:
+            actual = current[key]
+            expected = _resolve_storage_path(path, cwd)
+            if actual != expected:
+                differences.append((key, actual, expected))
+    return _describe_running_drift(differences)
 
 
 def _file_source(source: IdentitySource | None) -> Path | None:
@@ -757,17 +792,23 @@ def _running_drift(
         differences = tuple(
             difference for difference in differences if difference[0] == "RECALL_DATA_DIR"
         )
-    if not differences:
+    detail = _describe_running_drift(differences)
+    if detail is None:
         return None
+    return (
+        f"{detail}; restart it with systemctl --user restart recall-daemon.service, "
+        "or restore the previous setting"
+    )
+
+
+def _describe_running_drift(differences: Iterable[tuple[str, Path, Path]]) -> str | None:
     paths = []
     for key, actual, expected in differences:
         label = "data dir" if key == "RECALL_DATA_DIR" else key
         paths.append(f"running {label} {actual} but its next start would use {expected}")
-    detail = ". ".join(paths)
-    return (
-        f"recall-daemon.service is {detail} (changed since it started); restart it with "
-        "systemctl --user restart recall-daemon.service, or restore the previous setting"
-    )
+    if not paths:
+        return None
+    return f"recall-daemon.service is {'. '.join(paths)} (changed since it started)"
 
 
 @dataclass(frozen=True)

@@ -1440,10 +1440,50 @@ def test_req_daemon_091_verified_running_identity_only_allows_observation_and_no
         assert "PassEnvironment=" in _message(result)
     assert host.mutations() == []
 
+    pidfile.write_text(str(os.getpid()))
+    result = host.invoke("start", redirected=True)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "PassEnvironment=" in _message(result)
+
     pidfile.unlink()
     result = host.invoke("start", redirected=True)
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert "PassEnvironment=" in _message(result)
+    assert host.mutations() == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs is Linux-only")
+@pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
+@pytest.mark.parametrize(
+    ("passed", "changed"),
+    [
+        ("RECALL_DB_PATH", "RECALL_DATA_DIR"),
+        ("HOME", "RECALL_DB_PATH"),
+        ("RECALL_DATA_DIR", "RECALL_LOCK_PATH"),
+    ],
+)
+def test_req_daemon_091_keeps_proved_drift_when_another_path_is_unproved(
+    scheduler_host: Host, running_service, passed: str, changed: str
+) -> None:
+    host = scheduler_host
+    _matching_scenario(host, "no-identity-keys")
+    next_path = host.root / "next-storage"
+    _set_state(host, pass_environment=passed, unit_environment=[f"{changed}={next_path}"])
+    pid = running_service({"HOME": str(host.account), "RECALL_DATA_DIR": str(host.selected)})
+    host.selected.mkdir(parents=True)
+    (host.selected / "recall.pid").write_text(str(pid))
+
+    status = host.invoke("status", redirected=True)
+    assert status.returncode == 0, (status.stdout, status.stderr)
+    payload = json.loads(status.stdout)
+    assert payload["installed"] is False
+    assert payload["service_data_dir"] == str(host.selected)
+    error = payload["service_identity_error"]
+    assert f"its next start would use {next_path}" in error
+
+    start = host.invoke("start", redirected=True)
+    assert start.returncode == 1, start.stdout
+    assert f"its next start would use {next_path}" in _message(start)
     assert host.mutations() == []
 
 
