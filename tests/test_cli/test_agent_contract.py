@@ -280,7 +280,7 @@ def test_daemon_start_structured_output(tmp_path, monkeypatch) -> None:
 
     from recall.cli.daemon import _BackgroundResult
 
-    def fake_start_background(_config, _verbose):
+    def fake_start_background(_config, _verbose, *, outcome):
         # Simulate what the real _start_background does
         log_dir = data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -309,7 +309,7 @@ def test_daemon_lifecycle_cta_envelope(tmp_path, monkeypatch) -> None:
 
     from recall.cli.daemon import _BackgroundResult
 
-    def fake_start_background(_config, _verbose):
+    def fake_start_background(_config, _verbose, *, outcome):
         log_dir = data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -341,7 +341,7 @@ def test_daemon_lifecycle_start_then_stop_cta(
 
     from recall.cli.daemon import _BackgroundResult
 
-    def fake_start_background(_config, _verbose):
+    def fake_start_background(_config, _verbose, *, outcome):
         log_dir = data_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)

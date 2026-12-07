@@ -177,7 +177,8 @@ def test_watch_path_move_keeps_keyword_coverage_without_rebuilding(
         lane.watched.parent.rename(moved_dir)
         moved = moved_dir / lane.watched.name
         baseline = builds
-        runtime, drain = await server._start_watch_mode()
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
         raw = asyncio.create_task(server._run_reconciliation_poll_loop())
         try:
             with server._session_indexed.subscribe(str(moved)) as subscription:
@@ -1416,17 +1417,28 @@ def test_manual_full_retains_stored_llm_context_and_reports_reuse(
 
     from recall.services.context_backends import get_context_backend
 
-    def unexpected(config):
-        if config.mode.startswith("llm-"):
-            pytest.fail("equivalent stored context must not load a model")
-        return get_context_backend(config)
+    checked_modes: list[str] = []
 
-    monkeypatch.setattr("recall.services.context_backends.get_context_backend", unexpected)
+    class AvailableBackend:
+        def is_available(self) -> bool:
+            checked_modes.append("llm-local")
+            return True
+
+        def generate_prefix(self, _session, _message):
+            pytest.fail("equivalent stored context must not be generated again")
+
+    def backend_for(config):
+        if config.mode != "llm-local":
+            return get_context_backend(config)
+        return AvailableBackend()
+
+    monkeypatch.setattr("recall.services.context_backends.get_context_backend", backend_for)
     result = asyncio.run(
         server._handle_index({"full": True, "context": mode, "embed": False}, None)
     )
     assert result.indexed == 2
     assert result.context_reused == expected
+    assert checked_modes == (["llm-local"] if mode == "llm-local" else [])
     assert (
         server._database.call(
             "fixture",

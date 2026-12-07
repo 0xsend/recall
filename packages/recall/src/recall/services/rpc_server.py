@@ -21,7 +21,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
@@ -38,6 +38,7 @@ from recall.core.daemon_status import (
     StorageMaintenanceStatus,
     WriteAdmissionStatus,
 )
+from recall.core.entrypoint import take_startup_outcome
 from recall.core.host_text import HostMessage
 from recall.core.read_cancellation import ReadCancelled
 from recall.core.repair_state import PublicationRole
@@ -658,6 +659,10 @@ class CycleInterrupted(Exception):
     """A shutdown signal stopped an owned one-cycle run before it finished."""
 
 
+class StartupInterrupted(Exception):
+    """A shutdown request interrupted context prerequisite checking."""
+
+
 class CyclePhase(StrEnum):
     """How far an owned one-cycle run got."""
 
@@ -686,8 +691,12 @@ def _request_error(err: Exception) -> tuple[RpcError, bool]:
     Refusals (`RpcError`, invalid input, a held lock) are answers. Anything else
     may be a fatal database failure, which the caller hands to the fatal funnel.
     """
+    from recall.services.context_backends import ContextBackendUnavailableError
+
     if isinstance(err, RpcError):
         return err, False
+    if isinstance(err, ContextBackendUnavailableError):
+        return RpcError(code=INTERNAL_ERROR, message=str(err)), False
     if isinstance(err, ValueError):
         from recall.core.host_text import HostMessageError
 
@@ -1995,8 +2004,9 @@ class RpcServer:
         table = roster.table
         completion_scope = RunScope()
         completion_scope.declare_messages(roster)
-        async with self._index_turn(), self._temporary_roster(table):
-            self._require_reconciliation(config)
+        async with self._index_turn(), AsyncExitStack() as roster_scope:
+            await self._require_index_context(config)
+            await roster_scope.enter_async_context(self._temporary_roster(table))
             attempt = await self._runtime_write(
                 lambda: self._database.run(
                     "recompute:attempt", lambda lease: begin_run_on(lease, RunKind.INDEX)
@@ -2176,6 +2186,29 @@ class RpcServer:
         """Serialise operator index requests and make the drain yield to them."""
         return self._index_turns.turn(self._index_request_lock)
 
+    async def _require_index_context(self, config: AppConfig) -> None:
+        """Check the requested mode under the index turn, before request state is written."""
+        from recall.services.context_backends import LLM_CONTEXT_MODES, ensure_context_backend
+        from recall.services.context_backends.startup import require_mlx_package
+
+        self._require_reconciliation(config)
+        context = config.embedding.context
+        if context.mode not in LLM_CONTEXT_MODES:
+            return
+        if context.mode != "llm-local":
+            ensure_context_backend(context)
+            return
+        require_mlx_package()
+        async with self._enrichment_lock:
+            self._require_reconciliation(config)
+            await self._await_shared_conn_work(
+                self._jobs.start(
+                    JobLane.ENRICHMENT, "check_index_context", bind(ensure_context_backend, context)
+                ),
+                "index context availability",
+            )
+            self._require_reconciliation(config)
+
     def _require_run_completion(self) -> None:
         if self._shutdown_event.is_set():
             raise RpcError(code=APP_LOCKED, message=SHUTTING_DOWN_MESSAGE)
@@ -2266,7 +2299,7 @@ class RpcServer:
         from recall.services.run_completion import begin_run_on, index_record
 
         async with self._index_turn():
-            self._require_reconciliation(config)
+            await self._require_index_context(config)
             backup = None
             if scope.recreate:
                 async with self._raw_turn_lock, self._enrichment_lock:
@@ -5414,11 +5447,29 @@ class RpcServer:
         idle_timeout: float | None = None,
         watch: bool = False,
     ) -> None:
-        async def serve() -> None:
-            await self._prepare_owned(idle_timeout=idle_timeout, watch=watch)
-            await self._serve_owned(watch=watch)
+        from recall.services.context_backends import ContextBackendUnavailableError
 
-        await self._owned(serve)
+        outcome = take_startup_outcome()
+
+        async def serve() -> None:
+            await self._require_startup_context()
+            if outcome is not None:
+                outcome.close()
+            watch_runtime = await self._construct_watch_runtime() if watch else None
+            await self._prepare_owned(idle_timeout=idle_timeout, watch=watch)
+            await self._serve_owned(watch_runtime=watch_runtime)
+
+        try:
+            await self._owned(serve)
+        except ContextBackendUnavailableError as err:
+            if outcome is not None and not outcome.stream.closed:
+                outcome.refuse(str(err))
+            raise
+        except StartupInterrupted:
+            return
+        finally:
+            if outcome is not None:
+                outcome.close()
 
     async def run_cycle(self, params: dict[str, Any]) -> Any:
         """Own the database for one operator cycle, then release it (`daemon --once`).
@@ -5442,13 +5493,14 @@ class RpcServer:
         async def cycle() -> Any:
             nonlocal phase
             phase = CyclePhase.STARTUP
+            await self._require_startup_context()
             await self._prepare_owned(idle_timeout=None, watch=False)
             phase = CyclePhase.CYCLE
             return await self._daemon_run_until_shutdown(params)
 
         try:
             return await self._owned(cycle)
-        except (CycleFailed, CycleInterrupted, DaemonStartupRefused):
+        except (CycleFailed, CycleInterrupted, DaemonStartupRefused, StartupInterrupted):
             raise
         except Exception as err:
             if phase is CyclePhase.OWNERSHIP and isinstance(err, DatabaseOwnershipError):
@@ -5514,6 +5566,31 @@ class RpcServer:
                 cleanup.result()
                 if cancelled:
                     raise asyncio.CancelledError
+
+    async def _require_startup_context(self) -> None:
+        from recall.services.context_backends import LLM_CONTEXT_MODES
+        from recall.services.context_backends.startup import require_context_prerequisites
+
+        context = self._config.embedding.context
+        if context.mode not in LLM_CONTEXT_MODES:
+            return
+        loop = asyncio.get_running_loop()
+        handles_signals = threading.current_thread() is threading.main_thread()
+        if handles_signals:
+            loop.add_signal_handler(signal.SIGTERM, self._shutdown_event.set)
+        probe = asyncio.create_task(require_context_prerequisites(context))
+        shutdown = asyncio.create_task(self._shutdown_event.wait())
+        try:
+            await asyncio.wait({probe, shutdown}, return_when=asyncio.FIRST_COMPLETED)
+            if self._shutdown_event.is_set():
+                raise StartupInterrupted
+            await probe
+        finally:
+            probe.cancel()
+            shutdown.cancel()
+            await asyncio.gather(probe, shutdown, return_exceptions=True)
+            if handles_signals:
+                loop.remove_signal_handler(signal.SIGTERM)
 
     async def _prepare_owned(self, *, idle_timeout: float | None, watch: bool) -> None:
         """Listen and run the startup steps every owner of the database runs first."""
@@ -5629,10 +5706,9 @@ class RpcServer:
             loop.add_signal_handler(signal.SIGTERM, self._signal_shutdown)
             loop.add_signal_handler(signal.SIGINT, self._signal_shutdown)
 
-    async def _serve_owned(self, *, watch: bool) -> None:
+    async def _serve_owned(self, *, watch_runtime: LiveWatchRuntime | None) -> None:
         """Run the resident loops until shutdown."""
         tasks: list[asyncio.Task[Any]] = []
-        watch_runtime = None
         try:
             tasks.extend(
                 [
@@ -5643,8 +5719,8 @@ class RpcServer:
             )
             if self._config.compaction.auto_trigger:
                 tasks.append(self._jobs.spawn("async:serve_owned", lambda: self._compact_monitor()))
-            if watch:
-                watch_runtime, watch_task = await self._start_watch_mode()
+            if watch_runtime is not None:
+                watch_task = self._start_watch_mode(watch_runtime)
                 tasks.append(watch_task)
             tasks.append(
                 self._jobs.spawn("async:serve_owned", lambda: self._run_reconciliation_poll_loop())
@@ -6339,20 +6415,24 @@ class RpcServer:
                     )
         return observed_any
 
-    async def _start_watch_mode(self) -> tuple[LiveWatchRuntime, asyncio.Task[None]]:
+    async def _construct_watch_runtime(self) -> LiveWatchRuntime:
+        from recall.services.watcher import build_live_watch_runtime
+
+        cfg = self._config
+        return await self._jobs.start(
+            JobLane.WRITER,
+            "build_live_watch_runtime",
+            lambda: build_live_watch_runtime(config=cfg, source=cfg.daemon.source),
+        )
+
+    def _start_watch_mode(self, runtime: LiveWatchRuntime) -> asyncio.Task[None]:
         from recall.services.watch_metrics import WatchIndexMetrics
         from recall.services.watcher import (
-            build_live_watch_runtime,
             run_live_discovery_tick,
             start_live_watch_runtime,
         )
 
-        cfg = self._load_runtime_config()
-        runtime = await self._jobs.start(
-            JobLane.WRITER,
-            "rpc:lambda: build_live_watch_runtime(config=cfg, source=cfg.daemon.source)",
-            lambda: build_live_watch_runtime(config=cfg, source=cfg.daemon.source),
-        )
+        cfg = runtime.config
         runtime.cancelled = self._shutdown_event.is_set
         self._watch_runtime = runtime
         self._watch_metrics = WatchIndexMetrics()
@@ -6425,7 +6505,7 @@ class RpcServer:
         )
         self._watch_drain_task = drain_task
         self._watch_discovery_task = discovery_task
-        return runtime, drain_task
+        return drain_task
 
     async def _stop_watch_mode(self, runtime: LiveWatchRuntime) -> None:
         from recall.services.watcher import stop_live_watch_runtime

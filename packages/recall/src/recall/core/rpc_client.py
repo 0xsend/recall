@@ -8,6 +8,7 @@ import logging
 import socket
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -15,7 +16,12 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from recall.core.config import AppConfig
-from recall.core.entrypoint import spawn_detached_recall
+from recall.core.entrypoint import (
+    DetachedProcess,
+    StartupOutcome,
+    capture_startup_outcome,
+    spawn_detached_recall,
+)
 from recall.core.host_text import HostMessage
 from recall.core.rpc_params import ResponsiveReadParams
 from recall.core.rpc_types import (
@@ -326,13 +332,19 @@ class RpcClient:
 
     def _auto_fork_daemon(self, *, read_budget: ReadBudget | None = None) -> None:
         logger.info("auto-forking daemon")
-        try:
-            started = spawn_detached_recall(
-                self._config.data_dir, ["daemon", "start", "--background"]
-            )
-        except Exception as err:
-            raise RpcConnectionError(message=f"failed to auto-fork daemon: {err}") from err
+        with ExitStack() as stack:
+            try:
+                outcome = stack.enter_context(capture_startup_outcome(self._config.data_dir))
+                started = spawn_detached_recall(
+                    self._config.data_dir, ["daemon", "start", "--background"], outcome=outcome
+                )
+            except Exception as err:
+                raise RpcConnectionError(message=f"failed to auto-fork daemon: {err}") from err
+            self._wait_for_daemon_socket(started, outcome, read_budget)
 
+    def _wait_for_daemon_socket(
+        self, started: DetachedProcess, outcome: StartupOutcome, read_budget: ReadBudget | None
+    ) -> None:
         # Poll for socket with backoff
         waited = 0.0
         interval = AUTO_FORK_POLL_INTERVAL
@@ -342,6 +354,11 @@ class RpcClient:
             if self._socket_path.exists():
                 logger.info("daemon socket appeared after %.1fs", waited)
                 return
+            if refusal := outcome.refusal():
+                raise RpcConnectionError(
+                    message=f"daemon did not start: {refusal}\n"
+                    f"Command: `{started.command}`. See {started.stderr_log}"
+                )
             # A start that already failed will never open the socket.
             exit_status = started.process.poll()
             if exit_status is not None and exit_status != 0:
