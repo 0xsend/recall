@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import shutil
 from collections.abc import Callable
 from dataclasses import replace
@@ -1306,6 +1307,66 @@ def test_hard_links_keep_separate_sessions_during_a_case_only_rename(
     assert _session_ids(conn) == sorted([first, second, third])
     assert conn.execute("SELECT source_path FROM sessions WHERE id = ?", [second]).fetchone() == (
         str(neighbor),
+    )
+
+
+@pytest.mark.parametrize(
+    ("replacement_kind", "different_spelling"),
+    [("fifo", True), ("empty-directory", True), ("populated-directory", True), ("fifo", False)],
+)
+def test_special_entry_membership_uses_the_recorded_spelling(
+    tmp_path: Path,
+    conn: duckdb.DuckDBPyConnection,
+    replacement_kind: str,
+    different_spelling: bool,
+) -> None:
+    root = tmp_path.resolve()
+    original = _custom_transcript(root, "project/Transcript.jsonl", LINES)
+    variant = original.with_name("transcript.jsonl")
+    if different_spelling and not variant.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+
+    control = _custom_transcript(root, "control/Other.jsonl", _other_lines(1))
+    control_id = _index(conn, control, root=root)
+    retained_id = _index(conn, original, root=root)
+    survivor = original.with_name("Copy.jsonl")
+    shutil.copyfile(original, survivor)
+    copy_id = _index(conn, survivor, root=root)
+    assert copy_id != retained_id
+    messages = conn.execute(
+        "SELECT id FROM messages WHERE session_id = ? ORDER BY idx", [retained_id]
+    ).fetchall()
+    assert messages
+
+    original.unlink()
+    replacement = variant if different_spelling else original
+    if replacement_kind == "fifo":
+        os.mkfifo(replacement)
+    else:
+        replacement.mkdir()
+        if replacement_kind == "populated-directory":
+            (replacement / "nested").mkdir()
+
+    _walk(conn, root)
+    old = SourceCatalog(conn, clock=lambda: 0.0).get("claude_code", str(original))
+    assert old is not None
+    if different_spelling:
+        assert old.missing
+        assert _session_ids(conn) == sorted([control_id, retained_id])
+        expected_path = survivor
+    else:
+        assert not old.missing
+        assert old.last_error is not None and "not a regular file" in old.last_error
+        assert _session_ids(conn) == sorted([control_id, retained_id, copy_id])
+        expected_path = original
+    assert conn.execute(
+        "SELECT source_path FROM sessions WHERE id = ?", [retained_id]
+    ).fetchone() == (str(expected_path),)
+    assert (
+        conn.execute(
+            "SELECT id FROM messages WHERE session_id = ? ORDER BY idx", [retained_id]
+        ).fetchall()
+        == messages
     )
 
 

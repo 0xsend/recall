@@ -357,12 +357,12 @@ def _vanished(path: str, *, check_resolution: bool = False) -> bool:
     logical = Path(path)
     try:
         physical = transcript_file(logical)
+        if physical_leaf_spelling(physical) != physical:
+            return True
         status = physical.lstat()
         linked = S_ISLNK(status.st_mode)
         require_regular_source(physical, physical.stat() if linked else status)
-        if linked or check_resolution:
-            return transcript_identity(logical) != logical
-        return physical_leaf_spelling(physical) != physical
+        return (linked or check_resolution) and transcript_identity(logical) != logical
     except FileNotFoundError:
         return True
 
