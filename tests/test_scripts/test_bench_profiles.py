@@ -389,6 +389,57 @@ def test_a_writer_turn_over_five_seconds_fails_the_run(slow_run: Finished) -> No
     assert_every_group_gone(slow_run.output)
 
 
+@pytest.mark.parametrize(
+    ("initial_failure", "observed_failure", "new_failure"),
+    [
+        ("2026-11-24T02:38:58Z", None, False),
+        ("2026-11-24T02:38:58Z", "2026-11-24T02:38:58Z", False),
+        ("2026-11-24T02:38:58Z", "2026-11-24T02:38:57Z", False),
+        ("2026-11-24T02:38:58Z", "2026-11-24T02:38:58.001Z", True),
+        (None, "2026-11-24T02:38:58Z", True),
+    ],
+)
+def test_settle_distinguishes_new_failures_from_historical_status(
+    initial_failure: str | None, observed_failure: str | None, new_failure: bool
+) -> None:
+    profile = Mock(spec=Profile, supervisor=Mock(), deadline=Mock())
+    ready: dict[str, object] = {
+        "runtime_status": {"last_failure_at": initial_failure},
+        "reconciliation": {
+            "catalog_scan_complete": False,
+            "coverage": [
+                {"source": "claude_code", "root_path": "/scratch", "scan_complete": False}
+            ],
+        },
+    }
+    settled = {
+        "runtime_status": {"last_failure_at": observed_failure},
+        "catchup_in_progress": False,
+        "reconciliation": {
+            "catalog_scan_complete": True,
+            "pending": 0,
+            "noticed_pending": 0,
+            "enrichment_ready": True,
+            "coverage": [
+                {
+                    "source": "claude_code",
+                    "root_path": "/scratch",
+                    "scan_complete": True,
+                    "scan_finished_at": 1.0,
+                }
+            ],
+        },
+    }
+    profile.cli_json.return_value = settled
+    if new_failure:
+        with pytest.raises(JobFailed) as caught:
+            Profile.settle(profile, ready, lambda: False)
+        assert caught.value.kind == "generation_error"
+    else:
+        result, _ = Profile.settle(profile, ready, lambda: False)
+        assert result == settled
+
+
 def judge_floors(freshness: Freshness, writer_seconds: float = 0.0) -> tuple[int, Result]:
     """Judge recorded observations; elapsed host time is not a test input."""
     result = Result(job="daemon-run")

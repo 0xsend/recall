@@ -39,6 +39,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from . import idle, launch, pressure
@@ -1182,13 +1183,17 @@ class Profile:
         """Wait for the catalog-completion predicate, nothing pending and no new failure."""
         started = time.monotonic()
         catalog = CatalogWatch(clock=time.monotonic)
-        failure_at = _runtime(status).get("last_failure_at")
+        failure_at = _failure_timestamp(_runtime(status))
         while True:
             self.waiting(exited, started, "settle")
             reconciliation = _reconciliation(status)
-            if _runtime(status).get("last_failure_at") != failure_at:
+            runtime = _runtime(status)
+            observed_failure = _failure_timestamp(runtime)
+            if observed_failure is not None and (
+                failure_at is None or observed_failure > failure_at
+            ):
                 raise JobFailed(
-                    "generation_error", "the daemon recorded a failure", runtime=_runtime(status)
+                    "generation_error", "the daemon recorded a failure", runtime=runtime
                 )
             errors = {
                 name: reconciliation.get(name)
@@ -1294,6 +1299,20 @@ def _failure(completed: Completed) -> dict[str, object]:
 def _runtime(status: Mapping[str, object]) -> dict[str, object]:
     runtime = status.get("runtime_status")
     return runtime if isinstance(runtime, dict) else {}
+
+
+def _failure_timestamp(runtime: Mapping[str, object]) -> datetime | None:
+    value = runtime.get("last_failure_at")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            timestamp = datetime.fromisoformat(value)
+        except ValueError as error:
+            raise JobFailed("cli", "daemon status contains an invalid last_failure_at") from error
+        if timestamp.tzinfo is not None:
+            return timestamp
+    raise JobFailed("cli", "daemon status contains an invalid last_failure_at")
 
 
 def _reconciliation(status: Mapping[str, object]) -> dict[str, object]:
