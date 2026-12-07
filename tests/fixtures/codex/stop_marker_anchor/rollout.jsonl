@@ -1,0 +1,4 @@
+{"type":"event_msg","timestamp":"2026-12-06T12:00:00Z","payload":{"type":"task_complete"}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:01Z","payload":{"type":"task_complete"}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:02Z","payload":{"type":"agent_message","message":"Codex anchor"}}
+{"type":"event_msg","timestamp":"2026-12-06T12:00:03Z","payload":{"type":"task_complete"}}

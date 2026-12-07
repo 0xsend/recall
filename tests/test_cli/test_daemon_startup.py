@@ -59,6 +59,29 @@ def test_progress_bars_disabled_on_start(monkeypatch: pytest.MonkeyPatch) -> Non
     assert os.environ["TQDM_DISABLE"] == "1"
 
 
+def test_background_start_reports_the_requested_readiness_timeout(
+    socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked_parent = socket_dir / "not-a-directory"
+    blocked_parent.touch()
+    monkeypatch.setenv("RECALL_DB_PATH", str(blocked_parent / "recall.duckdb"))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(socket_dir))
+    recall = str(Path(sys.executable).with_name("recall"))
+
+    result = subprocess.run(
+        [recall, "daemon", "start", "--background", "--timeout", "0.5", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert result.returncode == 1, result.stderr
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "RUNTIME"
+    assert "did not create PID file within 0.5s" in error["message"]
+
+
 @pytest.mark.parametrize(
     ("config_mode", "flag", "expected_mode", "expected_runtime"),
     [

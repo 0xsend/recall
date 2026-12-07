@@ -134,8 +134,11 @@ equal ordinary messages remain separate. Compaction replacement history retains
 new readable summary content without replaying already represented occurrences.
 Encrypted reasoning/compaction envelopes supply no invented readable content.
 Unknown semantic records produce diagnostics and prevent a clean checkpoint in
-every adapter. The Codex normalization contract is full-parse only until a
-resumable checkpoint preserves its cross-record correlation state.
+every adapter. A plain Codex rollout can resume an append from a compatible
+normalization checkpoint once the indexer verifies the committed prefix. The
+checkpoint carries turn and cross-record correlation state. Compressed rollouts
+are parsed in full (REQ-PARSE-035). A suffix that requires earlier records
+triggers a full parse (REQ-PARSE-020, REQ-PARSE-037).
 
 Evidence: `tests/test_parsers/test_codex_reconciliation.py` and
 `tests/test_parsers/test_capture.py` exercise these observable requirements.

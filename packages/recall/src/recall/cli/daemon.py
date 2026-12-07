@@ -740,8 +740,8 @@ def _resolve_timeout(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("timeout must be a number")
     timeout = float(value)
-    if timeout <= 0:
-        raise ValueError("timeout must be positive")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
     return timeout
 
 
@@ -810,7 +810,7 @@ def start_command(
             bg = _start_background(config, verbose)
             # Wait for the daemon subprocess to write its PID file so an
             # immediate "stop" after "start" does not race with NOT_FOUND.
-            _wait_for_pid_file(config, timeout=30.0)
+            _wait_for_pid_file(config, timeout=timeout)
             result: dict[str, object] = {
                 "scheduler": "pid",
                 "started": True,
@@ -1174,12 +1174,14 @@ def _wait_for_pid_file(config: AppConfig, *, timeout: float = 5.0) -> None:
     # non-zero while the winner is still starting, so its exit alone cannot fail the
     # start. Debt: removed when the daemon reports its own startup outcome (a readiness
     # pipe the starter reads), which tells losing a race from failing.
-    waited = 0.0
-    while waited < timeout:
-        if pid_path.exists():
-            return
-        time.sleep(0.1)
-        waited += 0.1
+    deadline = time.monotonic() + timeout
+    while not pid_path.exists():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+    else:
+        return
     raise CliError(
         code=ErrorCode.RUNTIME,
         message=(
@@ -1693,8 +1695,8 @@ def migrate_storage_command(
         dry_run = resolve_bool_param(ctx, payload, "dry_run", dry_run)
         wait = resolve_bool_param(ctx, payload, "wait", wait)
         plan_id = resolve_param(ctx, payload, "plan_id", plan_id)
-        timeout = float(resolve_param(ctx, payload, "timeout", timeout))
-        if not math.isfinite(timeout) or not 0 < timeout <= 3600:
+        timeout = _resolve_timeout(resolve_param(ctx, payload, "timeout", timeout))
+        if timeout > 3600:
             raise ValueError("timeout must be finite and in (0, 3600] seconds")
         if dry_run and wait:
             raise ValueError("--wait requires apply; omit --dry-run")

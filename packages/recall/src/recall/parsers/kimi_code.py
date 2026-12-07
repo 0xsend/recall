@@ -40,6 +40,7 @@ from recall.parsers.common import (
     accumulate_metric,
     build_tool_call,
     home_root_overridden,
+    record_stop_at_previous_message,
     resolve_home,
     summarize_tool_result,
 )
@@ -487,14 +488,11 @@ class KimiCodeParser:
                         flush_step()
                         finish_reason = event.get("finishReason")
                         if isinstance(finish_reason, str) and finish_reason:
-                            # A step.end closes the step whose messages were
-                            # just flushed, so it anchors to the last message.
-                            stop_markers.append(
-                                StopMarker(
-                                    idx=message_idx_base + len(messages) - 1,
-                                    reason=finish_reason,
-                                    ends_turn=finish_reason == _TURN_ENDING_FINISH_REASON,
-                                )
+                            record_stop_at_previous_message(
+                                stop_markers,
+                                next_message_idx=message_idx_base + len(messages),
+                                reason=finish_reason,
+                                ends_turn=finish_reason == _TURN_ENDING_FINISH_REASON,
                             )
                     elif event_type == "content.part":
                         part = event.get("part")
@@ -670,17 +668,12 @@ class KimiCodeParser:
                     flush_step()
                     mirrors.end_turn()
                     outcome = entry.get("outcome")
-                    if (
-                        isinstance(outcome, str)
-                        and outcome
-                        and message_idx_base + len(messages) > 0
-                    ):
-                        stop_markers.append(
-                            StopMarker(
-                                idx=message_idx_base + len(messages) - 1,
-                                reason=outcome,
-                                ends_turn=True,
-                            )
+                    if isinstance(outcome, str) and outcome:
+                        record_stop_at_previous_message(
+                            stop_markers,
+                            next_message_idx=message_idx_base + len(messages),
+                            reason=outcome,
+                            ends_turn=True,
                         )
 
                 elif entry_type not in _CONTROL_RECORD_TYPES:
