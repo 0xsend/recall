@@ -178,11 +178,14 @@ def source_page(
 
     page = SourceCatalog(conn, clock=time.time).status_page(limit=limit, cursor=cursor)
     eligible_roots = _eligible_roots(config)
+    rows = []
+    for row in page.rows:
+        fields = asdict(row)
+        del fields["session_id"]  # The binding is internal to catalog preparation.
+        fields["eligible"] = (row.source, row.root_path) in eligible_roots
+        rows.append(fields)
     return {
-        "source_page": [
-            {**asdict(row), "eligible": (row.source, row.root_path) in eligible_roots}
-            for row in page.rows
-        ],
+        "source_page": rows,
         "next_cursor": page.next_cursor.token if page.next_cursor is not None else None,
     }
 
