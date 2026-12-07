@@ -88,7 +88,9 @@ host may have no rows in the returned page. Failed selected endpoints, including
 the caller, produce `fleet: skip` warnings on stderr; list/search/live/usage
 succeed if any selected endpoint succeeds (even with an empty reply), while show
 keeps unique-hit/ambiguity/not-found rules. The census requires every endpoint.
-Partial-result diagnostics also appear on stderr.
+Keep stderr for partial-result diagnostics with fleet `show`, `stats usage`,
+and the default `list` and `search` arrays. Fleet `live` and list/search with
+`--with-coverage` also report endpoint failures in `coverage`.
 Fleet text `list`, `search`, and `live` rows and the `show` session header
 append `host=NAME` using the same `host` value as JSON, matching `stats usage`.
 Names containing only ASCII letters, digits, `.`, `_`, and `-` remain plain;

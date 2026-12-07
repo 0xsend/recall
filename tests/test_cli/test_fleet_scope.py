@@ -1161,13 +1161,16 @@ def test_fleet_query_coverage(fleet_fixture, monkeypatch, command, field):
     _, inventory, _ = fleet_fixture
     inventory.write_text(
         "".join(
-            f'[[host]]\nname="{name}"\nssh="{name}"\n' for name in ("one", "two", "empty", "down")
+            f'[[host]]\nname="{name}"\nssh="{name}"\n'
+            for name in ("one", "two", "empty", "blank", "down")
         )
     )
 
     def remote(host, remote_argv, **kwargs):
         if host.name == "down":
             return FleetRemoteResult(False, "", "unreachable", 255, "unreachable")
+        if host.name == "blank":
+            return FleetRemoteResult(True, "  \n", "", 0)
         rows = [
             {**payload(command, f"{host.name}-{i}")[0], "host": "stored-origin"}
             for i in range(0 if host.name == "empty" else 2)
@@ -1197,12 +1200,13 @@ def test_fleet_query_coverage(fleet_fixture, monkeypatch, command, field):
                 {"name": "one", "received": 2},
                 {"name": "two", "received": 2},
                 {"name": "empty", "received": 0},
+                {"name": "blank", "received": 0},
                 {"name": "down", "coverage": None, "error": "unreachable"},
             ],
             "received": 4,
             "returned": 2,
             "truncated": True,
-            "hosts_ok": 3,
+            "hosts_ok": 4,
             "hosts_failed": 1,
         },
     }
@@ -1217,7 +1221,7 @@ def test_fleet_query_coverage(fleet_fixture, monkeypatch, command, field):
 
 @pytest.mark.parametrize("command", ["list", "search"])
 def test_fleet_query_coverage_params_formats_and_validation(fleet_fixture, monkeypatch, command):
-    _, inventory, contacts = fleet_fixture
+    directory, inventory, contacts = fleet_fixture
     remote_fixture(monkeypatch, command, contacts)
     runner = CliRunner()
     args = argv(command, inventory, "--fleet-inventory-only")
@@ -1240,6 +1244,23 @@ def test_fleet_query_coverage_params_formats_and_validation(fleet_fixture, monke
     assert envelope == toon_decode(toon.stdout) == json.loads(jsonl.stdout)
     assert "omitted" not in text.stderr
 
+    bare_cta = runner.invoke(app, [*args, "--json", "--cta"])
+    covered_cta = runner.invoke(app, [*args, "--json", "--cta", "--with-coverage"])
+    field = "id" if command == "list" else "session_id"
+    row_cta = runner.invoke(app, [*args, "--json", "--cta", "--with-coverage", "--fields", field])
+    data_cta = runner.invoke(app, [*args, "--json", "--cta", "--with-coverage", "--fields", "data"])
+    assert (
+        bare_cta.exit_code == covered_cta.exit_code == row_cta.exit_code == data_cta.exit_code == 0
+    )
+    bare_with_cta = json.loads(bare_cta.stdout)
+    assert bare_with_cta["data"] == envelope["sessions"]
+    assert json.loads(covered_cta.stdout) == {"data": envelope, "cta": bare_with_cta["cta"]}
+    assert json.loads(row_cta.stdout) == {
+        "data": {**envelope, "sessions": [{field: "edge-item"}]},
+        "cta": bare_with_cta["cta"],
+    }
+    assert json.loads(data_cta.stdout) == {"data": envelope}
+
     capped = runner.invoke(app, [*args, "--json", "--with-coverage", "--limit", "1"])
     assert capped.exit_code == 0
     coverage = json.loads(capped.stdout)["coverage"]
@@ -1254,7 +1275,8 @@ def test_fleet_query_coverage_params_formats_and_validation(fleet_fixture, monke
         bad = runner.invoke(app, [*args, *options])
         assert bad.exit_code == 2 and message in bad.output
     local = [command, "fixture"] if command == "search" else [command]
-    not_fleet = runner.invoke(app, [*local, "--json", "--with-coverage"])
+    with peer(directory, command, contacts):
+        not_fleet = runner.invoke(app, [*local, "--json", "--with-coverage"])
     assert not_fleet.exit_code == 2 and "--with-coverage requires --fleet" in not_fleet.stdout
     assert not contacts
 

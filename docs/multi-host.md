@@ -51,7 +51,9 @@ host may have no rows in the returned page. Failed selected endpoints, including
 the caller, produce `fleet: skip` warnings on stderr; list/search/live/usage
 succeed if any selected endpoint succeeds (even with an empty reply), while show
 keeps unique-hit/ambiguity/not-found rules. The census requires every endpoint.
-Partial-result diagnostics also appear in stderr.
+Keep stderr for partial-result diagnostics with fleet `show`, `stats usage`,
+and the default `list` and `search` arrays. Fleet `live` and list/search with
+`--with-coverage` also report endpoint failures in `coverage`.
 `--host` on fleet list/live/show selects an endpoint before reads, using its
 inventory name, canonical caller name or declared self alias; it does not filter
 stored origins. Search and usage have no endpoint selector. Genuine stored
