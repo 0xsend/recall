@@ -112,7 +112,12 @@ def command(
         threshold = _resolve_threshold(resolve_param(ctx, payload, "threshold", threshold))
         cta = resolve_bool_param(ctx, payload, "cta", cta)
         fields_value = parse_fields(resolve_param(ctx, payload, "fields", fields))
-        validate_structured_fields(output_format=output_format, fields=fields_value)
+        validate_structured_fields(
+            output_format=output_format,
+            fields=fields_value,
+            allowed_fields=output_fields_for("compact"),
+            include_cta=cta,
+        )
 
         def emit(data: dict[str, object]) -> None:
             _emit_compact_result(data, output_format=output_format, fields=fields_value, cta=cta)

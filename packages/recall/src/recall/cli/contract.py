@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import FrozenInstanceError, asdict, dataclass, is_dataclass
 from datetime import datetime
 from enum import Enum, StrEnum
 from typing import Any
@@ -32,13 +32,28 @@ class ErrorCode(StrEnum):
     RUNTIME = "RUNTIME"
 
 
-@dataclass(frozen=True)
+@dataclass(unsafe_hash=True)
 class CliError(Exception):
+    """A CLI failure with read-only value fields and writable exception metadata.
+
+    Fieldless subclasses inherit the dataclass methods, including the hash.
+    """
+
     code: ErrorCode
     message: str
     details: dict[str, Any] | None = None
     exit_code: int = 1
     host_message: HostMessage | None = None
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in self.__dataclass_fields__ and name in self.__dict__:
+            raise FrozenInstanceError(f"cannot assign to field {name!r}")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in self.__dataclass_fields__:
+            raise FrozenInstanceError(f"cannot delete field {name!r}")
+        super().__delattr__(name)
 
 
 # typer >= 0.22 vendors click as typer._click, so ctx.get_parameter_source
@@ -489,8 +504,9 @@ def validate_structured_fields(
     output_format: OutputFormat,
     fields: tuple[str, ...] | None,
     allowed_fields: set[str] | None = None,
+    include_cta: bool = False,
 ) -> None:
-    """Validate a projection of payload fields before producing the payload."""
+    """Validate field selection before producing structured output."""
     if fields is None:
         return
     if output_format == OutputFormat.TEXT:
@@ -502,8 +518,7 @@ def validate_structured_fields(
             ),
             exit_code=2,
         )
-    if allowed_fields is not None:
-        _validate_field_names(fields, allowed_fields)
+    _validate_projection_fields(fields, allowed_fields, include_cta=include_cta)
 
 
 def serialize_data(value: Any) -> Any:
@@ -535,12 +550,28 @@ def project_fields(
     allowed_fields: set[str] | None,
 ) -> Any:
     """Keep the requested fields; `parent.key` keeps one key of an object field."""
+    _validate_projection_fields(fields, allowed_fields)
+    return _project_fields(value, fields)
+
+
+def _validate_projection_fields(
+    fields: tuple[str, ...],
+    allowed_fields: set[str] | None,
+    *,
+    include_cta: bool = False,
+) -> bool:
+    """Validate field names and return whether they select the CTA envelope."""
+    project_envelope = include_cta and not _CTA_ENVELOPE_FIELDS.isdisjoint(fields)
+    if project_envelope:
+        allowed_fields = _CTA_ENVELOPE_FIELDS
     if allowed_fields is not None:
         _validate_field_names(fields, allowed_fields)
+    return project_envelope
+
+
+def _project_fields(value: Any, fields: tuple[str, ...]) -> Any:
     if isinstance(value, list):
-        return [
-            project_fields(item, fields=fields, allowed_fields=allowed_fields) for item in value
-        ]
+        return [_project_fields(item, fields) for item in value]
     if not isinstance(value, dict):
         raise CliError(
             code=ErrorCode.VALIDATION,
@@ -610,38 +641,19 @@ def emit_data_with_cta(
     - Otherwise, project the data payload inside the envelope.
     """
     serialized = serialize_data(data)
-
+    project_envelope = fields is not None and _validate_projection_fields(
+        fields, allowed_fields, include_cta=include_cta
+    )
+    if fields is not None and not project_envelope:
+        serialized = _project_fields(serialized, fields)
     if include_cta:
-        # Build envelope first, then decide where to apply --fields
-        envelope: dict[str, Any] = {
+        serialized = {
             "data": serialized,
             "cta": [serialize_data(cta) for cta in ctas],
         }
-        if fields is not None:
-            requested = set(fields)
-            if requested & _CTA_ENVELOPE_FIELDS:
-                # Projecting envelope-level fields (data, cta)
-                envelope = project_fields(
-                    envelope,
-                    fields=fields,
-                    allowed_fields=_CTA_ENVELOPE_FIELDS,
-                )
-            else:
-                # Projecting data-level fields inside the envelope
-                envelope["data"] = project_fields(
-                    serialized,
-                    fields=fields,
-                    allowed_fields=allowed_fields,
-                )
-        _emit_serialized(envelope, output_format=output_format)
-    else:
-        if fields is not None:
-            serialized = project_fields(
-                serialized,
-                fields=fields,
-                allowed_fields=allowed_fields,
-            )
-        _emit_serialized(serialized, output_format=output_format)
+        if fields is not None and project_envelope:
+            serialized = _project_fields(serialized, fields)
+    _emit_serialized(serialized, output_format=output_format)
 
 
 def render_cta_hints(ctas: list[Cta]) -> None:

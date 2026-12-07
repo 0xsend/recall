@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 from recall.cli.contract import CliError, ErrorCode
@@ -39,12 +38,10 @@ _ERROR_CODE_MAP: dict[int, tuple[ErrorCode, int]] = {
 }
 
 
-@dataclass(frozen=True)
 class DaemonUnreachableError(CliError):
     """No daemon answered the call."""
 
 
-@dataclass(frozen=True)
 class DaemonAnswerLostError(DaemonUnreachableError):
     """A daemon accepted the connection, but its answer never arrived.
 
@@ -52,7 +49,6 @@ class DaemonAnswerLostError(DaemonUnreachableError):
     """
 
 
-@dataclass(frozen=True)
 class DaemonBusyError(CliError):
     """Admission was refused; absence-only fallback is not permitted."""
 

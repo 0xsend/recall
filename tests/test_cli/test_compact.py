@@ -128,6 +128,52 @@ def test_compact_dry_run_reports_before_stats_without_touching_files(tmp_path, m
 
 
 @_requires_duckdb_lock
+@pytest.mark.parametrize(
+    ("options", "unknown"),
+    [
+        (["--threshold", "0", "--yes", "--fields", "does_not_exist"], "does_not_exist"),
+        (["--dry-run", "--cta", "--fields", "data,before_bytes"], "before_bytes"),
+    ],
+)
+def test_compact_rejects_unknown_fields_before_work(tmp_path, monkeypatch, options, unknown):
+    config = _init_empty_db(tmp_path, monkeypatch)
+    before = config.db_path.stat()
+
+    result = CliRunner().invoke(app, ["compact", "--json", *options])
+
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.stdout) == {
+        "error": {
+            "code": "VALIDATION",
+            "message": f"unknown output fields: {unknown}",
+            "details": {"fields": [unknown]},
+        }
+    }
+    assert result.stderr == ""
+    assert config.db_path.stat().st_ino == before.st_ino
+    assert config.db_path.stat().st_mtime_ns == before.st_mtime_ns
+
+
+@_requires_duckdb_lock
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ("skipped_reason", {"data": {"skipped_reason": "dry_run"}, "cta": []}),
+        ("cta", {"cta": []}),
+    ],
+)
+def test_compact_projects_cta_fields(tmp_path, monkeypatch, fields, expected):
+    _init_empty_db(tmp_path, monkeypatch)
+
+    result = CliRunner().invoke(
+        app, ["compact", "--dry-run", "--json", "--cta", "--fields", fields]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == expected
+
+
+@_requires_duckdb_lock
 def test_compact_dry_run_daemon_lock_conflict_is_read_only(tmp_path, monkeypatch) -> None:
     config = _init_empty_db(tmp_path, monkeypatch)
     _mark_daemon_running(config)
@@ -371,6 +417,28 @@ def test_compact_restarts_running_daemon(tmp_path, monkeypatch) -> None:
     payload = json.loads(result.stdout)
     assert payload["daemon_was_running"] is True
     assert payload["daemon_restarted"] is True
+
+
+@_requires_duckdb_lock
+def test_compact_reports_restart_failure_after_rebuild(tmp_path, monkeypatch) -> None:
+    config = _init_empty_db(tmp_path, monkeypatch)
+    before_inode = config.db_path.stat().st_ino
+
+    def fail_restart(_config, _scheduler):
+        raise RuntimeError("could not start daemon")
+
+    monkeypatch.setattr("recall.cli.compact._stop_daemon", lambda _config: (True, None))
+    monkeypatch.setattr("recall.cli.compact._restart_daemon", fail_restart)
+
+    result = CliRunner().invoke(app, ["compact", "--threshold", "0", "--yes", "--json"])
+
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.stdout) == {
+        "error": {"code": "RUNTIME", "message": "could not start daemon"}
+    }
+    assert result.stderr == ""
+    assert config.db_path.stat().st_ino != before_inode
+    assert not (config.data_dir / "recall.compacting").exists()
 
 
 @_requires_duckdb_lock
