@@ -1000,6 +1000,13 @@ def test_restart_refuses_a_data_dir_override_with_pinned_storage(scheduler_host:
     assert str(host.selected / "recall.duckdb") in message
     assert str(host.selected / "recall.lock") in message
 
+    host.selected = original
+    stopped = host.invoke("stop", redirected=True)
+    assert stopped.returncode == 1
+    assert "--soft" not in _message(stopped)
+    assert "--background" not in _message(stopped)
+    assert host.mutations() == []
+
 
 @pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
 @pytest.mark.parametrize("row", ["overrides-environment", "later-file-wins"])

@@ -945,8 +945,11 @@ def stop_command(
 
     ctas_list = []
     if cta or output_format == OutputFormat.TEXT:
-        other = scope.other_service if isinstance(scope, ServiceScope) else None
-        if other is not None and other.data_dir != config.data_dir.resolve():
+        if (
+            isinstance(scope, ServiceScope)
+            and scope.other_service is not None
+            and not scope.has_shared_storage
+        ):
             ctas_list = cta_for_daemon_stop(service_runs_other_data_dir=True)
         elif result.get("stopped"):
             ctas_list = cta_for_daemon_stop()
@@ -1606,7 +1609,7 @@ def _scope_rpc_service_status(status: dict[str, Any], config: AppConfig) -> dict
     ):
         return status
     storage = StoragePaths(Path(data_dir), Path(db_path), Path(lock_path))
-    selected = config.storage_paths.resolved(Path.cwd())
+    selected = config.storage_paths.resolved()
     if storage == selected:
         return status
     return {

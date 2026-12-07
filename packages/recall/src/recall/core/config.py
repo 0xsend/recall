@@ -697,7 +697,7 @@ class StoragePaths:
             Path(environment.get("RECALL_LOCK_PATH", data_dir / "recall.lock")),
         )
 
-    def resolved(self, cwd: Path | None) -> StoragePaths:
+    def resolved(self, cwd: Path | None = Path(".")) -> StoragePaths:
         return StoragePaths(
             _resolve_storage_path(self.data_dir, cwd),
             _resolve_storage_path(self.db_path, cwd),
@@ -711,6 +711,9 @@ class StoragePaths:
             "RECALL_DB_PATH": self.db_path,
             "RECALL_LOCK_PATH": self.lock_path,
         }
+
+    def shares_path(self, other: StoragePaths) -> bool:
+        return bool(set(self.environment.values()).intersection(other.environment.values()))
 
     def differences(self, other: StoragePaths) -> tuple[tuple[str, Path, Path], ...]:
         return tuple(
@@ -727,7 +730,12 @@ def _resolve_storage_path(path: Path, cwd: Path | None) -> Path:
         return path.resolve()
     if cwd is None:
         raise ValueError("no usable working directory for relative storage paths")
-    return (cwd / path).resolve()
+    try:
+        return (cwd / path).resolve()
+    except FileNotFoundError as err:
+        raise ValueError(
+            "cannot resolve relative storage paths from the working directory"
+        ) from err
 
 
 @dataclass(frozen=True)

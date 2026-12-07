@@ -202,6 +202,10 @@ class ServiceScope:
             None,
         )
 
+    @property
+    def has_shared_storage(self) -> bool:
+        return any(service.storage.shares_path(self.storage) for service in self.observed.services)
+
     def require_stable_identity(self) -> None:
         for service in self.observed.services:
             if (drift := service.storage_drift) is not None:
@@ -210,7 +214,11 @@ class ServiceScope:
     def authorize(self, action: str, *, durable: bool = False) -> ServiceCapability:
         self.require_stable_identity()
         if (other := self.other_service) is not None:
-            raise RuntimeError(_other_service_refusal(self.storage, other, action))
+            raise RuntimeError(
+                _other_service_refusal(
+                    self.storage, other, action, separate_storage=not self.has_shared_storage
+                )
+            )
         return ServiceCapability(self.record if durable else self.observed, self.storage)
 
     def authorize_compaction(self) -> ServiceCapability | None:
@@ -220,10 +228,10 @@ class ServiceScope:
         other = self.other_service
         if other is None:
             return self.authorize("stop")
-        selected = self.storage.environment
-        for service in self.observed.services:
-            if any(path == selected[key] for key, path in service.storage.environment.items()):
-                raise RuntimeError(_other_service_refusal(self.storage, other, "stop"))
+        if self.has_shared_storage:
+            raise RuntimeError(
+                _other_service_refusal(self.storage, other, "stop", separate_storage=False)
+            )
         return None
 
 
@@ -250,7 +258,7 @@ def resolve_service_scope(
     config: AppConfig, scheduler: SchedulerKind | None = None
 ) -> ServiceScope:
     record, identity = _discover_service(config, scheduler)
-    return ServiceScope(config.storage_paths.resolved(Path.cwd()), record, identity)
+    return ServiceScope(config.storage_paths.resolved(), record, identity)
 
 
 def service_for_read(config: AppConfig) -> tuple[Service | None, bool]:
@@ -328,16 +336,16 @@ def describe_storage_mismatch(
     return ". ".join(details)
 
 
-def _other_service_refusal(selected: StoragePaths, service: Service, action: str) -> str:
+def _other_service_refusal(
+    selected: StoragePaths, service: Service, action: str, *, separate_storage: bool
+) -> str:
     mismatch = describe_storage_mismatch(
         service.storage, selected, data_dir_source=service.data_dir_source
     )
     selection = " ".join(
         f"{key}={shlex.quote(str(path))}" for key, path in service.storage.environment.items()
     )
-    alternative = (
-        f"{_DATA_DIR_SCOPED_ALTERNATIVE[action]}. " if service.data_dir != selected.data_dir else ""
-    )
+    alternative = f"{_DATA_DIR_SCOPED_ALTERNATIVE[action]}. " if separate_storage else ""
     return (
         f"refusing to {action} the installed {service.scheduler.value} service: {mismatch}. "
         f"{alternative}To manage the service, prefix the command with `{selection}` "
@@ -1031,9 +1039,9 @@ def install_scheduler(
         installed_scheduler_record=effective_scheduler,
         scheduler=effective_scheduler,
         installed=True,
-        service_data_dir=str(scheduler_config.data_dir),
-        service_db_path=str(scheduler_config.db_path),
-        service_lock_path=str(scheduler_config.lock_path),
+        service_data_dir=str(capability.storage.data_dir),
+        service_db_path=str(capability.storage.db_path),
+        service_lock_path=str(capability.storage.lock_path),
         measured_at=time.time(),
         artifact_paths=tuple(str(path) for path in paths),
         installed_command=command,
