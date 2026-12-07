@@ -55,12 +55,16 @@ class _FrameWriter:
 
     def __init__(self) -> None:
         self.frames: list[dict] = []
+        self.search_waiting = asyncio.Event()
 
     def is_closing(self) -> bool:
         return False
 
     def write(self, data: bytes) -> None:
-        self.frames.append(json.loads(data))
+        frame = json.loads(data)
+        self.frames.append(frame)
+        if frame.get("method") == "search_progress" and frame["params"]["state"] == "waiting":
+            self.search_waiting.set()
 
     async def drain(self) -> None:
         return None
@@ -184,15 +188,26 @@ def test_search_waiting_when_the_drain_ends_is_released_at_once(
     server = _loop_server(tmp_path, monkeypatch, [draining, final, _forever])
 
     async def scenario() -> None:
-        task = await server._start_embed_phase()
-        assert task is not None
-        writer = _FrameWriter()
+        task = None
         try:
+            # This fixture bypasses startup. Open the real database on the read
+            # worker before measuring notifications from the held drain.
+            async with asyncio.timeout(30):
+                assert await server._run_readonly(
+                    lambda conn: conn.execute("SELECT 1").fetchone()
+                ) == (1,)
+            task = await server._start_embed_phase()
+            assert task is not None
+            writer = _FrameWriter()
             await asyncio.wait_for(final_entered.wait(), 5)
             search = asyncio.create_task(_vector_search(server, mode, writer))
-            await _wait_until(lambda: any(frame.get("method") for frame in writer.frames))
-            release_final.set()
-            frames = await search
+            try:
+                await asyncio.wait_for(writer.search_waiting.wait(), 5)
+                release_final.set()
+                frames = await search
+            finally:
+                search.cancel()
+                await asyncio.gather(search, return_exceptions=True)
             progress = [frame["params"] for frame in frames if frame.get("method")]
             assert [(p["state"], p.get("reason")) for p in progress] == [
                 ("waiting", None),
@@ -202,8 +217,9 @@ def test_search_waiting_when_the_drain_ends_is_released_at_once(
             assert frames[-1]["result"] == []
         finally:
             server._shutdown_event.set()
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             await server.stop()
 
     asyncio.run(scenario())
