@@ -29,6 +29,7 @@ from lane_harness import HANG_TIMEOUT_SECONDS, Lane, build_lane
 from recall import _native
 from recall.core import telemetry
 from recall.core.config import AppConfig
+from recall.core.rpc_types import APP_LOCKED, RpcError
 from recall.db import connect, fts_sidecar, fts_sidecar_stage
 from recall.db.fts_sidecar import (
     KeywordIndexFailure,
@@ -1143,8 +1144,13 @@ def test_req_fts_sidecar_018_locked_keyword_read_reports_search_unready(lane: La
     ready = _reconciliation(lane)["keyword_search_ready"]
 
     with _exclusive_lock(sidecar):
-        with pytest.raises(RuntimeError, match=r"keyword index read failed: .*database is locked"):
+        with pytest.raises(
+            RpcError, match=r"keyword index read failed: .*database is locked"
+        ) as caught:
             asyncio.run(server._handle_search(search, None))
+        assert caught.value.code == APP_LOCKED
+        assert caught.value.data == {"kind": "keyword_index_locked", "retryable": True}
+        assert str(sidecar.resolve()) in caught.value.message
         held = _reconciliation(lane)
         assert held["keyword_search_ready"] is False
         assert str(held["keyword_repair_error"]).startswith("keyword index read failed: ")

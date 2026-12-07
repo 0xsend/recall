@@ -12,9 +12,11 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -199,6 +201,39 @@ class TestCliToDaemonRoundTrip:
         srch_data = json.loads(srch.stdout)
         assert isinstance(srch_data, list)
         assert any(hit["content"] == "Hello" for hit in srch_data)
+
+    def test_req_cli_005_keyword_index_lock_is_retryable(self, daemon_env: dict) -> None:
+        idx = self._run_recall(daemon_env, ["index", "--full", "--yes", "--no-embed", "--json"])
+        assert idx.returncode == 0, idx.stderr
+        sock = daemon_env["sock_path"]
+        sidecar = daemon_env["data_dir"] / "recall.fts.sqlite"
+
+        with closing(sqlite3.connect(sidecar, timeout=0, isolation_level=None)) as holder:
+            holder.execute("BEGIN EXCLUSIVE")
+            reply = _rpc_call(sock, "recall.search", {"query": "Hello", "mode": "keyword"})
+            error = reply["error"]
+            assert error["code"] == -32000
+            assert error["data"] == {"kind": "keyword_index_locked", "retryable": True}
+            assert str(sidecar.resolve()) in error["message"]
+            assert "Another SQLite connection holds the lock" in error["message"]
+            assert "Retry after the lock is released" in error["message"]
+
+            result = self._run_recall(daemon_env, ["search", "Hello", "--json"])
+            assert result.returncode == 1, (result.stdout, result.stderr)
+            assert json.loads(result.stdout) == {
+                "error": {"code": "LOCKED", "message": error["message"], "details": error["data"]},
+            }
+            status = _rpc_call(sock, "recall.daemon_status", {"limit": 1})
+            readiness = status["result"]["reconciliation"]
+            assert readiness["keyword_search_ready"] is False
+            assert "keyword index read failed" in readiness["keyword_repair_error"]
+            assert readiness["keyword_publish_error"] is None
+            holder.rollback()
+
+        released = _rpc_call(sock, "recall.search", {"query": "Hello", "mode": "keyword"})
+        assert any(hit["content"] == "Hello" for hit in released["result"])
+        status = _rpc_call(sock, "recall.daemon_status", {"limit": 1})
+        assert status["result"]["reconciliation"]["keyword_search_ready"] is True
 
     def test_cli_list_json(self, daemon_env: dict) -> None:
         self._run_recall(daemon_env, ["index", "--full", "--yes", "--no-embed"])

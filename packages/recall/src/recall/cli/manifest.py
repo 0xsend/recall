@@ -411,6 +411,11 @@ COMMANDS: dict[str, dict[str, Any]] = {
             "deadline_ms, elapsed_ms, cleanup_ms and exclusive phase_ms (resolve_mode, "
             "query_embedding, enrichment_wait, scan_admission, read_queue, scan, recovery). "
             "The server deadline remains 30s; client silence errors have no server phase.",
+            "A daemon search whose SQLite keyword read meets another connection's lock returns "
+            "LOCKED/exit 1 with details.kind=keyword_index_locked and details.retryable=true. "
+            "The message names the index and advises retry after release. Poll snapshots and "
+            "older daemons report RUNTIME for the same lock. During staggered upgrades accept "
+            "both codes and use details.kind to identify the retryable keyword lock.",
         ],
         "args": [{"name": "query", "type": "string", "required": False}],
         "options": [
