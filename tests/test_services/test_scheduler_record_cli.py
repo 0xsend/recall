@@ -106,6 +106,10 @@ if name == "systemctl":
             for entry in fragment_files + overrides.get("environment_files", []):
                 print("EnvironmentFiles=" + entry)
             print("UnsetEnvironment=" + overrides.get("unset", ""))
+            print("PassEnvironment=" + overrides.get("pass_environment", ""))
+            print("User=" + overrides.get("user", ""))
+            if overrides.get("set_login_environment") is not None:
+                print("SetLoginEnvironment=" + overrides["set_login_environment"])
             print("Type=" + state.get("service_type", "oneshot"))
             print("PIDFile=" + state.get("pid_file", ""))
             print("NotifyAccess=" + state.get("notify_access", "none"))
@@ -879,6 +883,128 @@ def _message(result: subprocess.CompletedProcess[str]) -> str:
     return payload["error"]["message"] if "error" in payload else payload["message"]
 
 
+@pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
+@pytest.mark.parametrize(
+    ("settings", "property_name"),
+    [
+        ({"pass_environment": "LANG HOME"}, "PassEnvironment="),
+        ({"user": "fixture-account"}, "User="),
+        ({"set_login_environment": "yes"}, "SetLoginEnvironment=yes"),
+    ],
+)
+def test_req_daemon_091_unproved_home_refuses_with_the_property(
+    scheduler_host: Host, settings: dict[str, str], property_name: str
+) -> None:
+    host = scheduler_host
+    _matching_scenario(host, "no-identity-keys")
+    host.selected.mkdir(parents=True)
+    _set_state(host, loaded=False, **settings)
+
+    result = host.invoke("status", redirected=True)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    payload = json.loads(result.stdout)
+    assert payload["installed"] is False
+    assert isinstance(payload["service_identity_error"], str)
+    assert property_name in payload["service_identity_error"]
+    assert "fixture-account" not in payload["service_identity_error"]
+
+    for action, exit_code in [
+        ("start", 1),
+        ("stop", 1),
+        ("restart", 1),
+        ("install", 1),
+        ("uninstall", 1),
+        ("compact", 2),
+    ]:
+        result = host.invoke(action, redirected=True)
+        assert result.returncode == exit_code, (action, result.stdout, result.stderr)
+        assert property_name in _message(result)
+        assert "daemon-reload" in _message(result)
+        assert "manager could not be queried" not in _message(result)
+    assert host.mutations() == []
+
+    _set_state(host, unit_environment=[f"RECALL_DATA_DIR={host.selected}"])
+    result = host.invoke("status", redirected=True)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    payload = json.loads(result.stdout)
+    assert payload["installed"] is True
+    assert payload["service_identity_error"] is None
+
+
+@pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
+@pytest.mark.parametrize(
+    ("passed", "unit_values", "unset", "file_assignment", "working", "expected"),
+    [
+        ("LANG", (), "", "", "", None),
+        ("HOME", ("RECALL_DATA_DIR",), "", "", "", None),
+        ("RECALL_DB_PATH", ("RECALL_DATA_DIR", "RECALL_DB_PATH"), "", "", "", None),
+        ("RECALL_DB_PATH", ("RECALL_DATA_DIR",), "", "RECALL_DB_PATH", "", None),
+        ("RECALL_DB_PATH", ("RECALL_DATA_DIR",), "RECALL_DB_PATH", "", "", None),
+        (
+            "RECALL_DB_PATH",
+            ("RECALL_DATA_DIR",),
+            "RECALL_DB_PATH=/tmp/db",
+            "",
+            "",
+            "RECALL_DB_PATH",
+        ),
+        ("RECALL_CONFIG_PATH", ("RECALL_DATA_DIR",), "", "", "", "RECALL_CONFIG_PATH"),
+        ("HOME", ("RECALL_DATA_DIR",), "RECALL_DATA_DIR", "", "", "HOME"),
+        ("", ("relative-data",), "", "", "~", "User="),
+        ("", ("relative-data",), "", "", "absolute", None),
+    ],
+)
+def test_req_daemon_091_only_unpinned_paths_refuse(
+    scheduler_host: Host,
+    passed: str,
+    unit_values: tuple[str, ...],
+    unset: str,
+    file_assignment: str,
+    working: str,
+    expected: str | None,
+) -> None:
+    host = scheduler_host
+    _matching_scenario(host, "no-identity-keys")
+    if working:
+        host.selected = host.root / "selected"
+    paths = {
+        "RECALL_DATA_DIR": str(host.selected),
+        "RECALL_DB_PATH": str(host.selected / "recall.duckdb"),
+    }
+    assignments = [
+        "RECALL_DATA_DIR=selected" if key == "relative-data" else f"{key}={paths[key]}"
+        for key in unit_values
+    ]
+    _set_state(
+        host,
+        loaded=False,
+        pass_environment=passed,
+        unit_environment=assignments,
+        unset=unset,
+    )
+    if file_assignment:
+        path = _environment_file(host, "paths.env", f"{file_assignment}={paths[file_assignment]}\n")
+        _set_state(host, environment_files=[_entry(path, ignore_errors=False)])
+    if working:
+        _set_state(
+            host,
+            user="fixture-account",
+            working_directory=str(host.root) if working == "absolute" else working,
+        )
+
+    result = host.invoke("status", redirected=True)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    payload = json.loads(result.stdout)
+    if expected is None:
+        assert payload["installed"] is True
+        assert payload["service_data_dir"] == str(host.selected)
+        assert payload["service_identity_error"] is None
+    else:
+        assert payload["installed"] is False
+        assert isinstance(payload["service_identity_error"], str)
+        assert expected in payload["service_identity_error"]
+
+
 def _matching_scenario(host: Host, row: str) -> None:
     """Timer-driven units whose environment files leave the selected data dir provable."""
     host.selected = host.account / ".local/share/recall"
@@ -1283,6 +1409,42 @@ def running_service(scheduler_host: Host):
         assert child.stdin is not None
         child.stdin.close()
         child.wait(timeout=10)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs is Linux-only")
+@pytest.mark.parametrize("scheduler_host", ["systemd"], indirect=True)
+def test_req_daemon_091_verified_running_identity_only_allows_observation_and_noop_start(
+    scheduler_host: Host, running_service
+) -> None:
+    host = scheduler_host
+    _matching_scenario(host, "no-identity-keys")
+    _set_state(host, pass_environment="RECALL_DATA_DIR")
+    pid = running_service({"HOME": str(host.account), "RECALL_DATA_DIR": str(host.selected)})
+    host.selected.mkdir(parents=True)
+    pidfile = host.selected / "recall.pid"
+    pidfile.write_text(str(pid))
+
+    result = host.invoke("status", redirected=True)
+    assert result.returncode == 0
+    payload = json.loads(result.stdout)
+    assert (payload["installed"], payload["service_identity_error"]) == (True, None)
+    assert payload["service_data_dir"] == str(host.selected)
+
+    result = host.invoke("start", redirected=True)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["pid"] == pid
+
+    for action in ("stop", "restart", "install", "uninstall"):
+        result = host.invoke(action, redirected=True)
+        assert result.returncode == 1, (action, result.stdout, result.stderr)
+        assert "PassEnvironment=" in _message(result)
+    assert host.mutations() == []
+
+    pidfile.unlink()
+    result = host.invoke("start", redirected=True)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "PassEnvironment=" in _message(result)
+    assert host.mutations() == []
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs is Linux-only")

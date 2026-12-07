@@ -84,6 +84,31 @@ def test_req_cli_005_locked_poll_snapshot_retains_runtime(
     assert not (poll_index.data_dir / "recall.sock").exists()
 
 
+@pytest.mark.parametrize("command", ["stats", "index"])
+def test_req_daemon_091_unproved_data_dir_refuses_poll_read_or_autofork(
+    poll_index: AppConfig, command: str
+) -> None:
+    result = cli_process(
+        [command, "--json"],
+        properties={"Environment": "", "PassEnvironment": "RECALL_DATA_DIR"},
+        forbid_storage=True,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "RUNTIME"
+    assert "PassEnvironment=" in error["message"]
+    assert "RECALL_DATA_DIR" in error["message"]
+    assert "daemon-reload" in error["message"]
+    assert "when the systemd user manager is reachable" not in error["message"]
+    assert not (poll_index.data_dir / "recall.sock").exists()
+
+
+def test_req_daemon_091_socket_admission_keeps_its_data_dir_scope(poll_index: AppConfig) -> None:
+    result = cli_process(["stats", "--json"], properties={"PassEnvironment": "RECALL_DB_PATH"})
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["sessions"] == 1
+
+
 def cli_process(
     args: list[str],
     *,

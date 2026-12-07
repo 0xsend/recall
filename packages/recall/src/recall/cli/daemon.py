@@ -110,6 +110,7 @@ def select_poll_snapshot(config: AppConfig, request: PollRead) -> None:
     from recall.core.types import DaemonMode, SchedulerKind
     from recall.db.connection import check_database_schema
     from recall.services.daemon import service_for_read
+    from recall.services.service_records import NextStartIdentityError
 
     def unknown(reason: str) -> RpcConnectionError:
         return RpcConnectionError(
@@ -122,6 +123,10 @@ def select_poll_snapshot(config: AppConfig, request: PollRead) -> None:
 
     try:
         service, needs_reload = service_for_read(config)
+    except NextStartIdentityError as err:
+        raise RpcConnectionError(
+            message=f"{err}. Refusing a local snapshot read or auto-fork."
+        ) from err
     except RuntimeError as err:
         raise unknown(str(err)) from err
     if service is None:

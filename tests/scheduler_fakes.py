@@ -150,6 +150,8 @@ class ArtifactScheduler:
                 "FragmentPath": str(path),
                 "Environment": shlex.join([f"{k}={v}" for k, v in environment.items()]),
                 "UnsetEnvironment": "",
+                "PassEnvironment": "",
+                "User": "",
                 "Type": kind,
                 "WorkingDirectory": str(Path.cwd()),
                 "ExecStart": f"{{ argv[]={command} ; }}",

@@ -83,6 +83,8 @@ from recall.services.service_records import (
 )
 from recall.services.service_records import (
     IdentitySource,
+    NextStartIdentityError,
+    RunningSystemdObservation,
     SchedulerRecord,
     Service,
     ServiceCapability,
@@ -238,13 +240,14 @@ class ServiceScope:
 
 def _discover_service(
     config: AppConfig, scheduler: SchedulerKind | None, *, for_read: bool = False
-) -> tuple[SchedulerRecord, SchedulerRecord | None]:
+) -> tuple[SchedulerRecord | RunningSystemdObservation, SchedulerRecord | None]:
     selected = scheduler or config.daemon.scheduler
     if selected == SchedulerKind.AUTO:
         selected = SchedulerKind.LAUNCHD if sys.platform == "darwin" else SchedulerKind.SYSTEMD
-    record = service_records.discover(selected, run=service_records.query, for_read=for_read)
+    record = service_records.observe(selected, run=service_records.query, for_read=for_read)
     if (
-        scheduler is None
+        isinstance(record, SchedulerRecord)
+        and scheduler is None
         and config.daemon.scheduler == SchedulerKind.AUTO
         and not record.services
         and sys.platform.startswith("linux")
@@ -255,16 +258,29 @@ def _discover_service(
     return record, None
 
 
+def _measure_service_scope(
+    config: AppConfig, scheduler: SchedulerKind | None = None
+) -> ServiceScope | RunningSystemdObservation:
+    record, identity = _discover_service(config, scheduler)
+    if isinstance(record, RunningSystemdObservation):
+        return record
+    return ServiceScope(config.storage_paths.resolved(), record, identity)
+
+
 def resolve_service_scope(
     config: AppConfig, scheduler: SchedulerKind | None = None
 ) -> ServiceScope:
-    record, identity = _discover_service(config, scheduler)
-    return ServiceScope(config.storage_paths.resolved(), record, identity)
+    scope = _measure_service_scope(config, scheduler)
+    if isinstance(scope, RunningSystemdObservation):
+        raise scope.refusal
+    return scope
 
 
 def service_for_read(config: AppConfig) -> tuple[Service | None, bool]:
     """Find the selected socket's installed service and its pending reload flag."""
     record, identity = _discover_service(config, None, for_read=True)
+    if isinstance(record, RunningSystemdObservation):
+        raise record.refusal
     observed = identity or record
     data_dir = config.data_dir.resolve()
     if any(service.data_dir != data_dir for service in observed.services):
@@ -274,11 +290,19 @@ def service_for_read(config: AppConfig) -> tuple[Service | None, bool]:
 
 def lifecycle_scope(config: AppConfig) -> ServiceScope | ServiceLookupError:
     """Capture the target and any discoverable cron identity without switching actions."""
+    scope = _lifecycle_observation(config)
+    return scope.refusal if isinstance(scope, RunningSystemdObservation) else scope
+
+
+def _lifecycle_observation(
+    config: AppConfig,
+) -> ServiceScope | ServiceLookupError | RunningSystemdObservation:
     scheduler = _durable_scheduler(config) or config.daemon.scheduler
     try:
-        scope = resolve_service_scope(config, scheduler)
+        scope = _measure_service_scope(config, scheduler)
         if (
-            scheduler == SchedulerKind.SYSTEMD
+            isinstance(scope, ServiceScope)
+            and scheduler == SchedulerKind.SYSTEMD
             and config.daemon.scheduler == SchedulerKind.AUTO
             and not scope.record.services
             and shutil.which("crontab") is not None
@@ -305,9 +329,13 @@ def _authorize_lifecycle(
             raise scope
         return scope.authorize(action, durable=durable)
     except ServiceLookupError as err:
+        reason = (
+            str(err)
+            if isinstance(err, NextStartIdentityError)
+            else f"cannot identify its data dir and storage paths from the scheduler record: {err}"
+        )
         raise RuntimeError(
-            f"refusing to {action} the installed {err.scheduler.value} service: "
-            f"cannot identify its data dir and storage paths from the scheduler record: {err}. "
+            f"refusing to {action} the installed {err.scheduler.value} service: {reason}. "
             "No service action was taken."
         ) from err
 
@@ -536,7 +564,23 @@ def start_daemon_durable(
     started_at = time.monotonic()
     scheduler = _durable_scheduler(config)
     pid = _running_daemon_pid_from_file(config)
-    scope = lifecycle_scope(config)
+    observation = _lifecycle_observation(config)
+    if isinstance(observation, RunningSystemdObservation):
+        if (
+            pid is not None
+            and pid == observation.service.pid
+            and observation.service.storage == config.storage_paths.resolved()
+        ):
+            return DaemonStartResult(
+                observation.scheduler.value,
+                True,
+                pid,
+                _elapsed(started_at),
+                "daemon already running",
+            )
+        scope = observation.refusal
+    else:
+        scope = observation
     kind = _scope_scheduler(scope)
     try:
         capability = _authorize_lifecycle("start", scope)
@@ -1255,7 +1299,7 @@ class _SchedulerReconciliation:
 def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) -> ServiceView:
     """Measure the installed service and match it against the selected storage."""
     try:
-        scope = resolve_service_scope(config, installed_scheduler)
+        scope = _measure_service_scope(config, installed_scheduler)
     except ServiceLookupError as err:
         return ServiceView(
             installed_scheduler,
@@ -1267,8 +1311,16 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
             service_identity_error=str(err),
         )
     measured_at = time.time()
-    record = scope.observed
-    service = scope.other_service or scope.service
+    if isinstance(scope, RunningSystemdObservation):
+        record = scope
+        service = scope.service
+        selected = config.storage_paths.resolved()
+        other_service = service if service.storage != selected else None
+    else:
+        record = scope.observed
+        selected = scope.storage
+        other_service = scope.other_service
+        service = other_service or scope.service
     if service is None:
         return ServiceView(installed_scheduler, record.scheduler, False, None, measured_at)
     drift = next((reason for job in record.services if (reason := job.storage_drift)), None)
@@ -1288,7 +1340,7 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
             service_db_path=db_path,
             service_lock_path=lock_path,
         )
-    if scope.other_service is not None:
+    if other_service is not None:
         return ServiceView(
             installed_scheduler,
             None,
@@ -1298,7 +1350,7 @@ def probe_service(config: AppConfig, installed_scheduler: SchedulerKind | None) 
             service_db_path=db_path,
             service_lock_path=lock_path,
             service_identity_mismatch=describe_storage_mismatch(
-                identity, scope.storage, data_dir_source=service.data_dir_source
+                identity, selected, data_dir_source=service.data_dir_source
             ),
         )
     if (
@@ -2766,7 +2818,9 @@ def _remove_cron_block(existing: str) -> str:
     return f"{cleaned}\n" if cleaned else ""
 
 
-def _detect_scheduler_health(record: SchedulerRecord) -> tuple[int | None, str | None]:
+def _detect_scheduler_health(
+    record: SchedulerRecord | RunningSystemdObservation,
+) -> tuple[int | None, str | None]:
     if record.scheduler == SchedulerKind.LAUNCHD:
         service = record.service
         assert service is not None
@@ -2830,7 +2884,9 @@ def _parse_launchctl_print_output(stdout: str) -> tuple[int | None, str | None] 
     return None
 
 
-def _detect_systemd_health(record: SchedulerRecord) -> tuple[int | None, str | None]:
+def _detect_systemd_health(
+    record: SchedulerRecord | RunningSystemdObservation,
+) -> tuple[int | None, str | None]:
     service = _run_lifecycle_query(
         [
             "systemctl",

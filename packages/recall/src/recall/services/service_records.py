@@ -53,6 +53,10 @@ class ServiceLookupError(RuntimeError):
         super().__init__(reason)
 
 
+class NextStartIdentityError(ServiceLookupError):
+    """Systemd answered, but a unit setting leaves its next start unproved."""
+
+
 @dataclass(frozen=True)
 class SystemdActivity:
     active_state: str
@@ -110,6 +114,24 @@ class SchedulerRecord:
             (service for service in self.services if service.loaded),
             self.services[0] if self.services else None,
         )
+
+
+@dataclass(frozen=True)
+class RunningSystemdObservation:
+    """A verified process without authority over the installed unit."""
+
+    service: Service
+    paths: tuple[Path, ...]
+    timer: bool
+    refusal: NextStartIdentityError
+
+    @property
+    def scheduler(self) -> SchedulerKind:
+        return SchedulerKind.SYSTEMD
+
+    @property
+    def services(self) -> tuple[Service, ...]:
+        return (self.service,)
 
 
 @dataclass(frozen=True)
@@ -370,6 +392,16 @@ def _read(path: Path) -> bytes | None:
 def discover(
     scheduler: SchedulerKind, *, run: Query = query, for_read: bool = False
 ) -> SchedulerRecord:
+    record = observe(scheduler, run=run, for_read=for_read)
+    if isinstance(record, RunningSystemdObservation):
+        raise record.refusal
+    return record
+
+
+def observe(
+    scheduler: SchedulerKind, *, run: Query = query, for_read: bool = False
+) -> SchedulerRecord | RunningSystemdObservation:
+    """Measure installed identity or the independently verified running process."""
     try:
         match scheduler:
             case SchedulerKind.SYSTEMD:
@@ -392,7 +424,7 @@ def discover(
         raise ServiceLookupError(scheduler, str(err)) from err
 
 
-def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
+def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord | RunningSystemdObservation:
     kind = SchedulerKind.SYSTEMD
     fields = [
         "LoadState",
@@ -400,6 +432,9 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
         "Environment",
         "EnvironmentFiles",
         "UnsetEnvironment",
+        "PassEnvironment",
+        "User",
+        "SetLoginEnvironment",
         "Type",
         "WorkingDirectory",
         "ExecStart",
@@ -412,8 +447,9 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
         "NeedDaemonReload",
     ]
     # systemctl prints no line for an empty EnvironmentFiles array; PIDFile is
-    # treated the same way in case a version omits the empty string.
-    optional = {"EnvironmentFiles", "PIDFile"}
+    # treated the same way in case a version omits the empty string. The login
+    # environment property was added in systemd 255.
+    optional = {"EnvironmentFiles", "PIDFile", "SetLoginEnvironment"}
 
     def show(unit: str, properties: list[str]) -> tuple[dict[str, str], list[str]]:
         result = _ask(
@@ -491,18 +527,26 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
         return SchedulerRecord(kind, (), paths)
     if not has_timer and _read(timer_path) is not None:
         raise ValueError("timer artifact is not identified by the manager; reload it first")
-    # systemd's order: manager, Environment=, each file in listed order (a later
-    # file and a later line winning), then UnsetEnvironment.
+    # Generated login and passed values can replace the manager's exports.
+    # Later assignments and unconditional unsets make those keys known again.
+    unknown = _systemd_unknown_environment(service)
+    for key in unknown:
+        environment.pop(key, None)
     sources: dict[str, IdentitySource] = dict.fromkeys(environment, UnitSetting.MANAGER)
     unit_environment = _environment_assignments(service["Environment"])
     environment.update(unit_environment)
     sources.update(dict.fromkeys(unit_environment, UnitSetting.ENVIRONMENT))
+    for key in unit_environment:
+        unknown.pop(key, None)
     for entry in map(parse_environment_file_entry, environment_files):
         for key, value in read_environment_file(entry):
             environment[key.value] = value
             sources[key.value] = entry.path
+            unknown.pop(key.value, None)
     for assignment in _scheduler_words(service["UnsetEnvironment"]):
         key, sep, value = assignment.partition("=")
+        if not sep:
+            unknown.pop(key, None)
         if key in environment and (not sep or environment[key] == value):
             environment.pop(key)
             sources[key] = UnitSetting.UNSET_ENVIRONMENT
@@ -512,7 +556,15 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
     working = account_home() if cwd in {"", "~"} else _absolute(cwd, "working directory")
     if service["WorkingDirectory"].startswith("!") and not working.is_dir():
         working = None
-    storage = _storage_paths(environment, working, for_read=for_read)
+    refusal = _systemd_next_start_refusal(
+        environment,
+        unknown,
+        login_working_directory=bool(service["User"] and cwd == "~"),
+        for_read=for_read,
+    )
+    storage = (
+        None if refusal is not None else _storage_paths(environment, working, for_read=for_read)
+    )
     mode = DaemonMode.POLL if service["Type"] == "oneshot" else DaemonMode.WATCH
     command_match = re.search(r"argv\[\]=(.*?)(?: ;|$)", service["ExecStart"])
     if command_match is None or service["ExecStart"].count("argv[]=") != 1:
@@ -542,12 +594,32 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
                 "recall-daemon.service's main process changed during identification "
                 f"(MainPID {pid} -> {again.get('MainPID') or 'none'}); retry"
             )
-        if for_read and (drift := _running_drift(running, storage, for_read=True)) is not None:
+        if (
+            for_read
+            and storage is not None
+            and (drift := _running_drift(running, storage, for_read=True)) is not None
+        ):
             raise ValueError(drift)
     if mode is DaemonMode.POLL:
         again, again_files = show("recall-daemon.service", fields)
         if again != service or again_files != environment_files:
             raise ValueError("recall-daemon.service changed during identification; retry")
+    if refusal is not None:
+        if running is None:
+            raise refusal
+        service_view = Service(
+            kind,
+            running,
+            "recall-daemon.service",
+            service_path,
+            command,
+            mode,
+            service["ActiveState"] in {"active", "activating"},
+            pid,
+            activity=activity,
+        )
+        return RunningSystemdObservation(service_view, paths, has_timer, refusal)
+    assert storage is not None
     record = Service(
         kind,
         storage,
@@ -572,6 +644,61 @@ def _systemd(run: Query, *, for_read: bool) -> SchedulerRecord:
         timer=has_timer,
         needs_reload=service["NeedDaemonReload"] != "no"
         or (has_timer and timer["NeedDaemonReload"] != "no"),
+    )
+
+
+def _systemd_unknown_environment(service: dict[str, str]) -> dict[str, list[str]]:
+    passed = _scheduler_words(service["PassEnvironment"])
+    unknown = {key.value: ["PassEnvironment="] for key in IdentityKey if key.value in passed}
+    login = service.get("SetLoginEnvironment", "no")
+    if login not in {"yes", "no"}:
+        raise ValueError("malformed systemd SetLoginEnvironment")
+    if service["User"]:
+        unknown.setdefault("HOME", []).append("User=")
+    if login == "yes":
+        unknown.setdefault("HOME", []).append("SetLoginEnvironment=yes")
+    return unknown
+
+
+def _systemd_next_start_refusal(
+    environment: dict[str, str],
+    unknown: dict[str, list[str]],
+    *,
+    login_working_directory: bool,
+    for_read: bool,
+) -> NextStartIdentityError | None:
+    required = [IdentityKey.RECALL_DATA_DIR]
+    if not for_read:
+        required.extend(
+            (
+                IdentityKey.RECALL_DB_PATH,
+                IdentityKey.RECALL_LOCK_PATH,
+                IdentityKey.RECALL_CONFIG_PATH,
+            )
+        )
+    effects = [f"{', '.join(unknown[key])} can set {key}" for key in required if key in unknown]
+    if "RECALL_DATA_DIR" not in environment and "HOME" in unknown:
+        effects.append(
+            f"{', '.join(unknown['HOME'])} can set HOME, which determines RECALL_DATA_DIR"
+        )
+    if login_working_directory:
+        relative = [
+            key
+            for key in required
+            if key in environment and not Path(environment[key]).is_absolute()
+        ]
+        if relative:
+            effects.append(
+                f"User= can change the base of relative {', '.join(relative)} "
+                "through WorkingDirectory=~"
+            )
+    if not effects:
+        return None
+    return NextStartIdentityError(
+        SchedulerKind.SYSTEMD,
+        "cannot verify the next-start storage of recall-daemon.service because "
+        f"{'. '.join(effects)}. Remove the setting or give the affected keys absolute paths "
+        "in the unit or a drop-in, then run systemctl --user daemon-reload",
     )
 
 

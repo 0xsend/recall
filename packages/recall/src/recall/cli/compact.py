@@ -49,7 +49,11 @@ from recall.services.daemon import (
 from recall.services.manual_repair import ManualRepair, manual_repair_context
 from recall.services.repair_progress import repair_lock_message
 from recall.services.self_repair import DaemonStartupRefused
-from recall.services.service_records import ServiceCapability, ServiceLookupError
+from recall.services.service_records import (
+    NextStartIdentityError,
+    ServiceCapability,
+    ServiceLookupError,
+)
 
 PARAM_TYPES = dict(
     dry_run="boolean",
@@ -457,6 +461,8 @@ def _blocking_scheduler_for_compact(
 ) -> tuple[ServiceCapability | None, int | None]:
     try:
         scope = resolve_service_scope(config)
+    except NextStartIdentityError:
+        raise
     except ServiceLookupError as err:
         if err.scheduler != SchedulerKind.SYSTEMD:
             raise
