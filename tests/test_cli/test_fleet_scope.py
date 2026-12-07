@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from recall.cli.app import app
 from recall.cli.utils import format_datetime as _format_local_dt
+from recall.core.models import SUBAGENTS_LISTED_MAX
 from recall.core.rpc_client import RpcConnectionError
 from recall.core.types import Source
 from recall.services.fleet_transport import FleetRemoteResult
@@ -825,7 +826,7 @@ def test_fleet_status_inventory_host_text(fleet_fixture, monkeypatch, origin, en
 
 
 @pytest.mark.parametrize("origin,encoded", HOST_TEXT_CASES[:5])
-@pytest.mark.parametrize("command", ["show", "live", "skills"])
+@pytest.mark.parametrize("command", ["show", "live", "skills", "list", "search"])
 @pytest.mark.parametrize("output_format", ["json", "jsonl", "toon"])
 def test_fleet_local_host_refusal_text(
     fleet_fixture, monkeypatch, command, origin, encoded, output_format
@@ -843,9 +844,10 @@ def test_fleet_local_host_refusal_text(
 
     monkeypatch.setattr("recall.services.fleet_transport.run_remote", remote)
     args = argv(command, inventory)
+    coverage = ["--with-coverage"] if command in {"list", "search"} else []
     with peer(directory, command, contacts, operation_error=refusal):
         text = CliRunner().invoke(app, [*args, "--format", "text"])
-        structured = CliRunner().invoke(app, [*args, "--format", output_format])
+        structured = CliRunner().invoke(app, [*args, "--format", output_format, *coverage])
     assert text.exit_code == structured.exit_code == (1 if command == "skills" else 0)
     warning = f"fleet: skip caller: {prefix}{encoded}{suffix}\n".encode()
     assert text.stderr_bytes.startswith(warning)
@@ -865,7 +867,7 @@ def test_fleet_local_host_refusal_text(
         toon_decode(structured.stdout) if output_format == "toon" else json.loads(structured.stdout)
     )
     assert isinstance(decoded, dict)
-    if command == "live":
+    if command in {"list", "search", "live"}:
         # Coverage retains the existing bounded raw error string, even though
         # the skip warning renders the original typed host fragment safely.
         assert decoded["coverage"]["hosts"][0]["error"] == expected
@@ -1152,3 +1154,160 @@ def test_fleet_show_unknown_host_wording(fleet_fixture, monkeypatch, output):
     assert result.exit_code == 1
     assert "fleet: skip nosuch: not in fleet inventory\n" in result.stderr
     assert "session not found on fleet" in (result.stdout if output == "--json" else result.stderr)
+
+
+@pytest.mark.parametrize(("command", "field"), [("list", "id"), ("search", "session_id")])
+def test_fleet_query_coverage(fleet_fixture, monkeypatch, command, field):
+    _, inventory, _ = fleet_fixture
+    inventory.write_text(
+        "".join(
+            f'[[host]]\nname="{name}"\nssh="{name}"\n' for name in ("one", "two", "empty", "down")
+        )
+    )
+
+    def remote(host, remote_argv, **kwargs):
+        if host.name == "down":
+            return FleetRemoteResult(False, "", "unreachable", 255, "unreachable")
+        rows = [
+            {**payload(command, f"{host.name}-{i}")[0], "host": "stored-origin"}
+            for i in range(0 if host.name == "empty" else 2)
+        ]
+        return FleetRemoteResult(True, json.dumps(rows), "", 0)
+
+    monkeypatch.setattr("recall.services.fleet_transport.run_remote", remote)
+    args = argv(command, inventory, "--fleet-inventory-only", "--limit", "2")
+    runner = CliRunner()
+    bare = runner.invoke(app, [*args, "--json", "--fields", field])
+    covered = runner.invoke(app, [*args, "--json", "--fields", field, "--with-coverage"])
+    text = runner.invoke(app, [*args, "--format", "text"])
+    assert bare.exit_code == covered.exit_code == text.exit_code == 0
+    assert bare.stdout == f'[{{"{field}":"one-0"}},{{"{field}":"one-1"}}]\n'
+    assert bare.stderr == covered.stderr == "fleet: skip down: unreachable\n"
+    assert "host=stored-origin" in text.stdout
+    assert "fleet merge omitted 2 received rows\n" in text.stderr
+    assert "omitted" not in text.stdout
+    assert json.loads(covered.stdout) == {
+        "schema_version": 2,
+        "watching": None,
+        "sessions": [{field: "one-0"}, {field: "one-1"}],
+        "next_cursor": None,
+        "coverage": {
+            "complete": False,
+            "hosts": [
+                {"name": "one", "received": 2},
+                {"name": "two", "received": 2},
+                {"name": "empty", "received": 0},
+                {"name": "down", "coverage": None, "error": "unreachable"},
+            ],
+            "received": 4,
+            "returned": 2,
+            "truncated": True,
+            "hosts_ok": 3,
+            "hosts_failed": 1,
+        },
+    }
+
+    inventory.write_text('[[host]]\nname="down"\nssh="down"\n')
+    all_failed = runner.invoke(app, [*args, "--json", "--with-coverage"])
+    assert all_failed.exit_code == 1
+    assert json.loads(all_failed.stdout) == {
+        "error": {"code": "RUNTIME", "message": f"fleet {command}: all hosts failed"},
+    }
+
+
+@pytest.mark.parametrize("command", ["list", "search"])
+def test_fleet_query_coverage_params_formats_and_validation(fleet_fixture, monkeypatch, command):
+    _, inventory, contacts = fleet_fixture
+    remote_fixture(monkeypatch, command, contacts)
+    runner = CliRunner()
+    args = argv(command, inventory, "--fleet-inventory-only")
+    covered = runner.invoke(app, [*args, "--params", '{"with_coverage":true,"format":"json"}'])
+    toon = runner.invoke(app, [*args, "--with-coverage"])
+    jsonl = runner.invoke(app, [*args, "--with-coverage", "--format", "jsonl"])
+    bare = runner.invoke(app, [*args, "--params", '{"with_coverage":false,"json":true}'])
+    text = runner.invoke(app, [*args, "--format", "text"])
+    assert (
+        covered.exit_code
+        == bare.exit_code
+        == toon.exit_code
+        == jsonl.exit_code
+        == text.exit_code
+        == 0
+    )
+    envelope = json.loads(covered.stdout)
+    assert envelope["coverage"]["complete"] is True
+    assert envelope["sessions"] == json.loads(bare.stdout)
+    assert envelope == toon_decode(toon.stdout) == json.loads(jsonl.stdout)
+    assert "omitted" not in text.stderr
+
+    capped = runner.invoke(app, [*args, "--json", "--with-coverage", "--limit", "1"])
+    assert capped.exit_code == 0
+    coverage = json.loads(capped.stdout)["coverage"]
+    assert coverage["complete"] is False and coverage["truncated"] is False
+
+    contacts.clear()
+    for options, message in (
+        (["--format", "text", "--with-coverage"], "--with-coverage requires structured output"),
+        (["--json", "--params", '{"with_coverage":"true"}'], "with_coverage"),
+        (["--json", "--with-coverage", "--fields", "coverage"], "unknown output fields: coverage"),
+    ):
+        bad = runner.invoke(app, [*args, *options])
+        assert bad.exit_code == 2 and message in bad.output
+    local = [command, "fixture"] if command == "search" else [command]
+    not_fleet = runner.invoke(app, [*local, "--json", "--with-coverage"])
+    assert not_fleet.exit_code == 2 and "--with-coverage requires --fleet" in not_fleet.stdout
+    assert not contacts
+
+    schema = runner.invoke(app, ["schema", command])
+    manifest = runner.invoke(app, ["--llms"])
+    assert schema.exit_code == manifest.exit_code == 0
+    command_schema = json.loads(schema.stdout)
+    assert command_schema == json.loads(manifest.stdout)["commands"][command]
+    option = next(
+        option for option in command_schema["options"] if option["name"] == "with_coverage"
+    )
+    assert option["flags"] == ["--with-coverage"] and option["default"] is False
+    output = command_schema["output"]
+    assert output["type"] == "array"
+    assert output["coverage_envelope"]["projection_target"] == "sessions"
+    assert output["coverage_envelope"]["projection_fields"] == output["fields"]
+
+
+@pytest.mark.parametrize(
+    ("children", "limit", "complete"),
+    [(4, 2, True), (4, 1, False), (SUBAGENTS_LISTED_MAX, 2000, False)],
+)
+def test_fleet_subagent_coverage_uses_tree_and_child_limits(
+    fleet_fixture, monkeypatch, children, limit, complete
+):
+    _, inventory, _ = fleet_fixture
+    root = payload("list", "root")[0]
+    rows = [
+        root,
+        *(
+            {"id": f"child-{index}", "source": "claude_code", "root_session_id": "root"}
+            for index in range(children)
+        ),
+    ]
+    monkeypatch.setattr(
+        "recall.services.fleet_transport.run_remote",
+        lambda *args, **kwargs: FleetRemoteResult(True, json.dumps(rows), "", 0),
+    )
+    result = CliRunner().invoke(
+        app,
+        argv(
+            "list",
+            inventory,
+            "--fleet-inventory-only",
+            "--limit",
+            str(limit),
+            "--subagents",
+            "--json",
+            "--with-coverage",
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    envelope = json.loads(result.stdout)
+    assert len(envelope["sessions"]) == children + 1
+    assert envelope["coverage"]["complete"] is complete
+    assert envelope["coverage"]["truncated"] is False

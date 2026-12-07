@@ -130,7 +130,7 @@ def test_fleet_live_keeps_local_read_budget(monkeypatch, tmp_path):
     executor = FleetExecutor(FleetConfig((), tmp_path / "empty.toml"))
     result = fleet_live(executor)
     assert result.coverage["complete"] is True
-    assert result.coverage["hosts"][0]["watching"] is True
+    assert result.coverage["hosts"][0].get("watching") is True
     assert durations == [2.0]
 
 

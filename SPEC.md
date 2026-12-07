@@ -135,7 +135,7 @@ The `is_complete` flag reflects the latest parse state — TRUE if all parsed li
 - `REQ-CLI-012`: Human-only notices and progress updates belong on stderr. Structured stdout must remain reserved for command data.
 - `REQ-CLI-013`: Non-TTY stdout must default to TOON format for token-efficient agent communication. `--json` forces JSON. `--format` overrides the default. Supported formats: `auto`, `text`, `json`, `jsonl`, `toon`. Introspection commands (`--llms`, `schema`) always emit JSON regardless of format since their output serves schema discovery where JSON is the standard interchange format.
 - `REQ-CLI-014`: When `toon-format` is unavailable at runtime, the CLI must fall back to JSON with a one-time stderr warning per process. This enables graceful degradation in minimal installations.
-- `REQ-CLI-015`: Commands may emit call-to-action suggestions (CTAs). In TEXT mode, CTAs render on stderr as `Next:` hints. In structured modes, CTAs appear only when `--cta` is passed, wrapping the response in `{"data": <original>, "cta": [...]}`. Without `--cta`, the output shape is unchanged — backward compatibility is preserved.
+- `REQ-CLI-015`: Commands may emit call-to-action suggestions (CTAs). In TEXT mode, CTAs render on stderr as `Next:` hints. In structured modes, CTAs appear only when `--cta` is passed, wrapping the response in `{"data": <original>, "cta": [...]}`. The `data` value is the selected command payload, including the opt-in fleet page from REQ-FLEET-MERGE-007.
 - `REQ-CLI-016`: CTA suggestions must be contextual — using real IDs and values from the command's output data to pre-fill suggested commands. Generic placeholders are acceptable only when no concrete values are available.
 - `REQ-CLI-017`: Every `recall search` result must carry a boolean `lexical_match` field indicating whether the result matched the lexical (BM25/FTS) leg of the query. Keyword-mode results are always `true`; pure vector results are always `false`; hybrid results are `true` only when the row also matched the keyword leg. This lets callers distinguish a keyword hit from a semantic-only neighbor in a single field that survives `2>/dev/null`.
 - `REQ-CLI-018`: When `recall search` returns results but none have `lexical_match=true` and the requested mode is not `vector`, the CLI must emit a stderr advisory that the results are semantic-only and may be unrelated. The advisory is human guidance and must not appear on structured stdout (per `REQ-CLI-012`).
@@ -170,7 +170,7 @@ The `is_complete` flag reflects the latest parse state — TRUE if all parsed li
 - Non-TTY `recall list`, `recall search`, `recall show`, `recall stats`, `recall index`, and `recall daemon status` emit TOON by default for token-efficient agent communication, with JSON fallback when `toon-format` is unavailable.
 - `--dry-run` never mutates the database, scheduler artifacts, or config files.
 - `recall --llms` and `recall schema <command...>` return valid JSON without requiring hidden environment flags.
-- `--cta` is the only mechanism that changes the output envelope shape; without it, structured output is always the bare data payload.
+- Structured output follows the command schema. For fleet list and search, the default payload is an array and `--with-coverage` selects the v2 fleet page (REQ-FLEET-MERGE-007). `--cta` wraps the selected payload.
 - `recall snapshots gc` never follows a symlink that resolves outside `<data_dir>/snapshots/`.
 
 #### Non-goals
@@ -3209,7 +3209,7 @@ machine identity from path heuristics alone.
   CFG-004/SSH-004/SKILL-005 membership and unavailable-local lifecycle.
 #### Merge and host stamping — REQ-FLEET-MERGE
 
-- `REQ-FLEET-MERGE-001`: Every object in a fleet-merged structured result MUST
+- `REQ-FLEET-MERGE-001`: Every row in a fleet-merged structured result MUST
   include a non-empty `host` field.
   Fleet text list/search/live primary rows and the show session header append
   `host=NAME` from that same merged field, matching stats usage text. Nonempty
@@ -3259,6 +3259,8 @@ machine identity from path heuristics alone.
 - `REQ-FLEET-MERGE-006`: Session `id` remains the recall session id from the
   queried daemon. Fleet does not rewrite ids. Callers that need a globally unique
   agent handle use `(host, id)` or pass `--host` on show.
+
+- `REQ-FLEET-MERGE-007` **[RISK-HIGH — public CLI]**: Structured fleet list and search return their existing arrays by default. `--with-coverage` (or boolean `with_coverage` via `--params`) requires fleet scope and structured output and selects live's version-2 fleet envelope with `schema_version`, `watching: null`, `sessions` (list rows or search hits), `next_cursor: null` and `coverage`. `--fields` projects rows inside `sessions`. `--cta` wraps the selected payload per REQ-CLI-015. Each selected endpoint appears in `coverage.hosts` in resolved order. A success reports `name` and pre-merge `received`, including zero for an empty reply. A failure reports `name`, `coverage: null` and `error`. Totals are `hosts_ok`, `hosts_failed`, `received` and `returned`. `truncated` signals that the fleet merge omitted received rows. `complete` requires every endpoint to answer, no such omission, and no reply that may have reached its endpoint cap. For list with `--subagents`, caps are the tree limit and the linked-child limit per tree (REQ-CLI-031). Accepted legacy blank replies count as zero rows. Fleet text list and search report the number of received rows omitted by the merge on stderr when nonzero. The all-failed result follows REQ-FLEET-SSH-005. Checks: `test_fleet_query_coverage`, `test_fleet_query_coverage_params_formats_and_validation`, `test_fleet_subagent_coverage_uses_tree_and_child_limits`.
 
 ### Invariants
 

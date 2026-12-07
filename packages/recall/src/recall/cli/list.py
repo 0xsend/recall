@@ -8,7 +8,6 @@ from recall.cli.contract import (
     CliError,
     ErrorCode,
     OutputFormat,
-    emit_data_with_cta,
     emit_error,
     parse_fields,
     parse_params,
@@ -22,11 +21,13 @@ from recall.cli.contract import (
     validate_structured_fields,
 )
 from recall.cli.cta import cta_for_list
-from recall.cli.fleet_help import FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
+from recall.cli.fleet import emit_omitted_rows, emit_query_rows, validate_coverage_output
+from recall.cli.fleet_help import FLEET_COVERAGE_HELP, FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
 from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import rpc_call_or_error
 from recall.cli.status_notices import render_status_notice
 from recall.cli.utils import format_datetime, with_fleet_host
+from recall.core.fleet_page import FleetCoverage
 from recall.core.types import SOURCE_HELP
 
 
@@ -47,6 +48,7 @@ def command(
         ),
     ),
     fleet: bool = typer.Option(False, "--fleet", help=FLEET_QUERY_HELP),
+    with_coverage: bool = typer.Option(False, "--with-coverage", help=FLEET_COVERAGE_HELP),
     fleet_inventory_only: bool = typer.Option(
         False,
         "--fleet-inventory-only",
@@ -83,6 +85,7 @@ def command(
                 "host",
                 "session",
                 "fleet",
+                "with_coverage",
                 "fleet_inventory_only",
                 "fleet_config",
                 "limit",
@@ -99,6 +102,7 @@ def command(
                 "host": "string",
                 "session": "string",
                 "fleet": "boolean",
+                "with_coverage": "boolean",
                 "fleet_inventory_only": "boolean",
                 "fleet_config": "string",
                 "limit": "integer",
@@ -122,6 +126,9 @@ def command(
         host = resolve_param(ctx, payload, "host", host)
         session = resolve_param(ctx, payload, "session", session)
         fleet = resolve_bool_param(ctx, payload, "fleet", fleet)
+        with_coverage = resolve_bool_param(ctx, payload, "with_coverage", with_coverage)
+        if with_coverage:
+            validate_coverage_output(fleet=fleet, output_format=output_format)
         fleet_inventory_only = resolve_bool_param(
             ctx,
             payload,
@@ -137,16 +144,22 @@ def command(
         if limit <= 0:
             raise ValueError("limit must be positive")
         fields_value = parse_fields(resolve_param(ctx, payload, "fields", fields))
-        validate_structured_fields(output_format=output_format, fields=fields_value)
+        validate_structured_fields(
+            output_format=output_format,
+            fields=fields_value,
+            allowed_fields=output_fields_for("list") if with_coverage else None,
+            include_cta=cta if with_coverage else False,
+        )
 
         if fleet and session is not None:
             raise ValueError("--session is not supported with --fleet list")
 
         top_endpoint: str | None = None
+        fleet_coverage: FleetCoverage | None = None
         if fleet:
             from recall.cli.fleet import run_fleet_list
 
-            sessions_raw, top_endpoint = run_fleet_list(
+            sessions_raw, top_endpoint, fleet_coverage = run_fleet_list(
                 since=since,
                 source=source,
                 project=project,
@@ -188,9 +201,10 @@ def command(
             health_notice = render_status_notice(include_informational=False)
             if health_notice is not None:
                 typer.echo(health_notice, err=True)
-            emit_data_with_cta(
+            emit_query_rows(
                 sessions,
                 ctas,
+                coverage=fleet_coverage if with_coverage else None,
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
@@ -198,6 +212,7 @@ def command(
             )
             return
 
+        emit_omitted_rows(fleet_coverage)
         notice = render_status_notice()
         if notice is not None:
             typer.echo(notice, err=True)

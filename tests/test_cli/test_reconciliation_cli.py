@@ -81,9 +81,11 @@ def test_fleet_retains_per_host_coverage_and_continuation(monkeypatch):
     assert result.coverage["complete"] is False
     host = result.coverage["hosts"][0]
     assert host["name"] == "edge"
-    assert host["next_cursor"] == "next-page"
-    assert host["coverage"]["unknown_count"] == 1
-    assert host["watching"] is False
+    assert host.get("next_cursor") == "next-page"
+    coverage = host.get("coverage")
+    assert isinstance(coverage, dict)
+    assert coverage["unknown_count"] == 1
+    assert host.get("watching") is False
 
 
 def test_legacy_fleet_array_cannot_claim_complete_coverage(monkeypatch):
@@ -94,7 +96,8 @@ def test_legacy_fleet_array_cannot_claim_complete_coverage(monkeypatch):
     result = fleet_live(inventory_executor([FleetHost(name="legacy", ssh="legacy")]))
     assert result.hosts_ok == 1
     assert result.coverage["complete"] is False
-    assert result.coverage["hosts"][0]["coverage"] is None
+    host = result.coverage["hosts"][0]
+    assert "coverage" in host and host["coverage"] is None
 
 
 def test_text_after_rewrite_names_the_cursor_reset(monkeypatch):

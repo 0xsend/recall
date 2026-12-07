@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
+from recall.core.fleet_page import (
+    FleetCoverage,
+    FleetHostFailure,
+    FleetHostReport,
+    FleetHostRows,
+    FleetLiveHost,
+    LiveEndpointPage,
+)
 from recall.core.host_text import HostValue
 from recall.core.models import SUBAGENTS_LISTED_MAX
 from recall.core.rpc_params import (
@@ -33,17 +42,51 @@ from recall.services.fleet_transport import DEFAULT_CONCURRENCY, DEFAULT_PER_HOS
 @dataclass(frozen=True)
 class FleetQueryResult:
     rows: list[dict[str, Any]]
-    errors: list[dict[str, str]] = field(default_factory=list)
-    hosts_ok: int = 0
-    hosts_failed: int = 0
+    coverage: FleetCoverage
     # Canonical answering endpoint per returned row (parallel to `rows`),
     # distinct from the preserved stored origin in `row["host"]`.
-    endpoints: tuple[HostValue, ...] = field(default=(), kw_only=True)
+    endpoints: tuple[HostValue, ...] = ()
+
+    @property
+    def errors(self) -> list[dict[str, str]]:
+        return _host_errors(self.coverage["hosts"])
+
+    @property
+    def hosts_ok(self) -> int:
+        return self.coverage["hosts_ok"]
+
+    @property
+    def hosts_failed(self) -> int:
+        return self.coverage["hosts_failed"]
 
 
-@dataclass(frozen=True)
-class FleetLiveResult(FleetQueryResult):
-    coverage: dict[str, Any] = field(default_factory=dict)
+def _host_errors(hosts: Sequence[FleetHostReport]) -> list[dict[str, str]]:
+    return [
+        {"name": host["name"], "error": cast(FleetHostFailure, host)["error"]}
+        for host in hosts
+        if "error" in host
+    ]
+
+
+def _coverage(
+    hosts: Sequence[FleetHostReport],
+    *,
+    received: int,
+    returned: int,
+    endpoint_pages_complete: bool,
+) -> FleetCoverage:
+    assert 0 <= returned <= received
+    failed = sum("error" in host for host in hosts)
+    truncated = returned < received
+    return {
+        "complete": bool(hosts) and failed == 0 and not truncated and endpoint_pages_complete,
+        "hosts": list(hosts),
+        "received": received,
+        "returned": returned,
+        "truncated": truncated,
+        "hosts_ok": len(hosts) - failed,
+        "hosts_failed": failed,
+    }
 
 
 def stamp_host(row: dict[str, Any], inventory_name: str) -> dict[str, Any]:
@@ -256,22 +299,63 @@ def decode_object(value: Any) -> dict[str, Any]:
     return {**normalized, "host": HostValue(host)} if isinstance(host, str) else normalized
 
 
-def _arrays(
-    executor: FleetExecutor, operation: FleetOperation, concurrency: int
-) -> FleetQueryResult:
+@dataclass(frozen=True)
+class _ArrayReplies:
+    rows: list[dict[str, Any]]
+    endpoints: tuple[HostValue, ...]
+    hosts: list[FleetHostRows | FleetHostFailure]
+
+    @property
+    def errors(self) -> list[dict[str, str]]:
+        return _host_errors(self.hosts)
+
+    @property
+    def hosts_ok(self) -> int:
+        return len(self.hosts) - self.hosts_failed
+
+    @property
+    def hosts_failed(self) -> int:
+        return sum("error" in host for host in self.hosts)
+
+    def below_row_limit(self, limit: int) -> bool:
+        return limit <= 0 or all(
+            cast(FleetHostRows, host)["received"] < limit
+            for host in self.hosts
+            if "received" in host
+        )
+
+    def merge_result(
+        self,
+        rows: list[dict[str, Any]],
+        endpoints: tuple[HostValue, ...],
+        *,
+        endpoint_pages_complete: bool,
+    ) -> FleetQueryResult:
+        return FleetQueryResult(
+            rows,
+            _coverage(
+                self.hosts,
+                received=len(self.rows),
+                returned=len(rows),
+                endpoint_pages_complete=endpoint_pages_complete,
+            ),
+            endpoints,
+        )
+
+
+def _arrays(executor: FleetExecutor, operation: FleetOperation, concurrency: int) -> _ArrayReplies:
     rows: list[dict[str, Any]] = []
     endpoints: list[HostValue] = []
-    errors: list[dict[str, str]] = []
-    successful = 0
+    hosts: list[FleetHostRows | FleetHostFailure] = []
     for outcome in executor.execute(operation, concurrency=concurrency):
         if isinstance(outcome, EndpointSuccess):
-            successful += 1
+            hosts.append({"name": outcome.name, "received": len(outcome.value)})
             for row in outcome.value:
                 rows.append(stamp_host(row, outcome.name))
                 endpoints.append(outcome.name)
         else:
-            errors.append({"name": outcome.name, "error": outcome.error})
-    return FleetQueryResult(rows, errors, successful, len(errors), endpoints=tuple(endpoints))
+            hosts.append({"name": outcome.name, "coverage": None, "error": outcome.error})
+    return _ArrayReplies(rows, tuple(endpoints), hosts)
 
 
 def _merge_with_endpoints(
@@ -324,13 +408,16 @@ def fleet_list(
         concurrency,
     )
     if subagents:
-        merged_rows, merged_endpoints = _merge_session_trees(raw.rows, raw.endpoints, limit=limit)
+        merged_rows, merged_endpoints, endpoint_pages_complete = _merge_session_trees(
+            raw.rows, raw.endpoints, limit=limit
+        )
     else:
         merged_rows, merged_endpoints = _merge_with_endpoints(
             raw.rows, raw.endpoints, key=_recency_key, limit=limit
         )
-    return FleetQueryResult(
-        merged_rows, raw.errors, raw.hosts_ok, raw.hosts_failed, endpoints=merged_endpoints
+        endpoint_pages_complete = raw.below_row_limit(limit)
+    return raw.merge_result(
+        merged_rows, merged_endpoints, endpoint_pages_complete=endpoint_pages_complete
     )
 
 
@@ -359,7 +446,7 @@ def _merge_session_trees(
     endpoints: Sequence[HostValue],
     *,
     limit: int,
-) -> tuple[list[dict[str, Any]], tuple[HostValue, ...]]:
+) -> tuple[list[dict[str, Any]], tuple[HostValue, ...], bool]:
     """Merge list pages so `limit` counts whole session trees (REQ-CLI-031).
 
     Each endpoint lists a tree's head first; its linked rows name the tree in
@@ -379,7 +466,16 @@ def _merge_session_trees(
     if limit > 0:
         ordered = ordered[:limit]
     placed = [item for tree in ordered for item in tree]
-    return [row for row, _ in placed], tuple(endpoint for _, endpoint in placed)
+    endpoint_tree_counts = Counter(endpoint for endpoint, _ in trees)
+    saturated_tree_page = limit > 0 and any(
+        count >= limit for count in endpoint_tree_counts.values()
+    )
+    saturated_tree = any(tree.linked_count >= SUBAGENTS_LISTED_MAX for tree in trees.values())
+    return (
+        [row for row, _ in placed],
+        tuple(endpoint for _, endpoint in placed),
+        not saturated_tree_page and not saturated_tree,
+    )
 
 
 def _parse_finite_score(value: Any) -> float:
@@ -538,8 +634,8 @@ def fleet_search(
     merged_rows, merged_endpoints = _merge_search_with_endpoints(
         raw.rows, raw.endpoints, limit=limit, per_session=per_session
     )
-    return FleetQueryResult(
-        merged_rows, raw.errors, raw.hosts_ok, raw.hosts_failed, endpoints=merged_endpoints
+    return raw.merge_result(
+        merged_rows, merged_endpoints, endpoint_pages_complete=raw.below_row_limit(limit)
     )
 
 
@@ -549,7 +645,8 @@ def _decode_live_rows(value: Any) -> list[dict[str, Any]]:
     return decode_array(value)
 
 
-def _decode_live(value: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _decode_live(value: Any) -> tuple[list[dict[str, Any]], LiveEndpointPage]:
+    metadata: LiveEndpointPage
     if isinstance(value, list):
         rows = _decode_live_rows(value)
         metadata = {"schema_version": 1, "watching": None, "coverage": None, "next_cursor": None}
@@ -563,13 +660,10 @@ def _decode_live(value: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         ):
             raise ValueError("invalid live observation or continuation")
         metadata = {
-            key: value.get(key)
-            for key in (
-                "schema_version",
-                "watching",
-                "coverage",
-                "next_cursor",
-            )
+            "schema_version": value["schema_version"],
+            "watching": value["watching"],
+            "coverage": coverage,
+            "next_cursor": cursor,
         }
     else:
         raise ValueError("unsupported live output; expected version 2 envelope or legacy array")
@@ -587,7 +681,7 @@ def fleet_live(
     limit: int = 50,
     concurrency: int = DEFAULT_CONCURRENCY,
     timeout: float = DEFAULT_PER_HOST_TIMEOUT_SECONDS,
-) -> FleetLiveResult:
+) -> FleetQueryResult:
     if not 1 <= limit <= 256:
         raise ValueError("live limit must be 1..256")
     argv = ["recall", "live", "--json", "--limit", str(limit)]
@@ -606,45 +700,32 @@ def fleet_live(
         invalid_reply_prefix="",
     )
     rows: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    reports: list[dict[str, Any]] = []
-    outcomes = executor.execute(operation, concurrency=concurrency)
-    for outcome in outcomes:
+    reports: list[FleetLiveHost | FleetHostFailure] = []
+    endpoint_pages_complete = True
+    for outcome in executor.execute(operation, concurrency=concurrency):
         if isinstance(outcome, EndpointSuccess):
+            metadata: LiveEndpointPage
             page, metadata = outcome.value
             rows.extend(stamp_host(row, outcome.name) for row in page)
             reports.append({"name": outcome.name, **metadata})
+            coverage = metadata["coverage"]
+            page_complete = (
+                coverage is not None
+                and coverage.get("complete") is True
+                and metadata["next_cursor"] is None
+            )
+            endpoint_pages_complete = endpoint_pages_complete and page_complete
         else:
-            errors.append({"name": outcome.name, "error": outcome.error})
             reports.append({"name": outcome.name, "coverage": None, "error": outcome.error})
     merged = merge_live_rows(rows, limit=limit)
-    truncated = len(merged) < len(rows)
-    complete = (
-        bool(outcomes)
-        and not errors
-        and not truncated
-        and all(
-            report.get("coverage") is not None
-            and report["coverage"].get("complete") is True
-            and report.get("next_cursor") is None
-            for report in reports
-        )
-    )
-    successful = len(outcomes) - len(errors)
-    return FleetLiveResult(
+    return FleetQueryResult(
         merged,
-        errors,
-        successful,
-        len(errors),
-        {
-            "complete": complete,
-            "hosts": reports,
-            "received": len(rows),
-            "returned": len(merged),
-            "truncated": truncated,
-            "hosts_ok": successful,
-            "hosts_failed": len(errors),
-        },
+        _coverage(
+            reports,
+            received=len(rows),
+            returned=len(merged),
+            endpoint_pages_complete=endpoint_pages_complete,
+        ),
     )
 
 

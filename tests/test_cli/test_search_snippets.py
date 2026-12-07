@@ -79,6 +79,15 @@ def test_search_cli_backfills_missing_snippet_from_older_fleet_peer(monkeypatch)
                 }
             ],
             "ae-dev",
+            {
+                "complete": True,
+                "hosts": [{"name": "ae-dev", "received": 1}],
+                "received": 1,
+                "returned": 1,
+                "truncated": False,
+                "hosts_ok": 1,
+                "hosts_failed": 0,
+            },
         ),
     )
     monkeypatch.setattr("recall.cli.search.fetch_daemon_status", lambda *_args, **_kwargs: None)
@@ -90,6 +99,21 @@ def test_search_cli_backfills_missing_snippet_from_older_fleet_peer(monkeypatch)
     assert json_res.exit_code == 0, json_res.output
     rows = json.loads(json_res.stdout)
     assert "needle_from_old_peer" in rows[0]["snippet"]
+
+    covered = runner.invoke(
+        app,
+        [
+            "search",
+            "needle_from_old_peer",
+            "--fleet",
+            "--json",
+            "--with-coverage",
+            "--fields",
+            "session_id,snippet",
+        ],
+    )
+    assert covered.exit_code == 0, covered.output
+    assert json.loads(covered.stdout)["sessions"] == rows
 
     text_res = runner.invoke(
         app,
@@ -123,6 +147,7 @@ def test_search_cli_sanitizes_tool_call_osc_in_text_output(monkeypatch) -> None:
                 }
             ],
             "ae-dev",
+            None,
         ),
     )
     monkeypatch.setattr("recall.cli.search.fetch_daemon_status", lambda *_args, **_kwargs: None)
@@ -163,6 +188,7 @@ def test_search_cli_sanitizes_metadata_and_survives_lone_surrogate_peer_row(monk
                 }
             ],
             "ae-dev",
+            None,
         ),
     )
     monkeypatch.setattr("recall.cli.search.fetch_daemon_status", lambda *_args, **_kwargs: None)
@@ -227,6 +253,7 @@ def test_search_cli_handles_deeply_nested_tool_input_without_recursion_error(mon
                 }
             ],
             "ae-dev",
+            None,
         ),
     )
     monkeypatch.setattr("recall.cli.search.fetch_daemon_status", lambda *_args, **_kwargs: None)

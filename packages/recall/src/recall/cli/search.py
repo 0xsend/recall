@@ -11,7 +11,6 @@ from recall.cli.contract import (
     CliError,
     ErrorCode,
     OutputFormat,
-    emit_data_with_cta,
     emit_error,
     parse_fields,
     parse_params,
@@ -25,7 +24,8 @@ from recall.cli.contract import (
     validate_structured_fields,
 )
 from recall.cli.cta import cta_for_search
-from recall.cli.fleet_help import FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
+from recall.cli.fleet import emit_omitted_rows, emit_query_rows, validate_coverage_output
+from recall.cli.fleet_help import FLEET_COVERAGE_HELP, FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
 from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import rpc_call_or_error
 from recall.cli.status_notices import (
@@ -36,6 +36,7 @@ from recall.cli.status_notices import (
 from recall.cli.utils import with_fleet_host
 from recall.core.config import AppConfig
 from recall.core.daemon_status import KeywordSearchState
+from recall.core.fleet_page import FleetCoverage
 from recall.core.search_filters import (
     ROLE_HELP,
     has_filtered_search_params,
@@ -347,6 +348,7 @@ def command(
     ),
     limit: int = typer.Option(20, "--limit", help="Maximum results to return"),
     fleet: bool = typer.Option(False, "--fleet", help=FLEET_QUERY_HELP),
+    with_coverage: bool = typer.Option(False, "--with-coverage", help=FLEET_COVERAGE_HELP),
     fleet_inventory_only: bool = typer.Option(
         False,
         "--fleet-inventory-only",
@@ -385,6 +387,7 @@ def command(
                 "mode",
                 "limit",
                 "fleet",
+                "with_coverage",
                 "fleet_inventory_only",
                 "fleet_config",
                 "fields",
@@ -405,6 +408,7 @@ def command(
                 "mode": "string",
                 "limit": "integer",
                 "fleet": "boolean",
+                "with_coverage": "boolean",
                 "fleet_inventory_only": "boolean",
                 "fleet_config": "string",
                 "fields": "string",
@@ -434,6 +438,9 @@ def command(
             raise ValueError(f"unsupported search mode: {mode}")
         limit = resolve_int_param(ctx, payload, "limit", limit)
         fleet = resolve_bool_param(ctx, payload, "fleet", fleet)
+        with_coverage = resolve_bool_param(ctx, payload, "with_coverage", with_coverage)
+        if with_coverage:
+            validate_coverage_output(fleet=fleet, output_format=output_format)
         fleet_inventory_only = resolve_bool_param(
             ctx,
             payload,
@@ -447,7 +454,12 @@ def command(
         if limit <= 0:
             raise ValueError("limit must be positive")
         fields_value = parse_fields(resolve_param(ctx, payload, "fields", fields))
-        validate_structured_fields(output_format=output_format, fields=fields_value)
+        validate_structured_fields(
+            output_format=output_format,
+            fields=fields_value,
+            allowed_fields=output_fields_for("search") if with_coverage else None,
+            include_cta=cta if with_coverage else False,
+        )
         if not query:
             raise CliError(
                 code=ErrorCode.VALIDATION,
@@ -466,6 +478,7 @@ def command(
         since_str = since.strip() if since is not None else None
 
         top_endpoint: str | None = None
+        fleet_coverage: FleetCoverage | None = None
         if fleet:
             if session is not None:
                 raise CliError(
@@ -475,7 +488,7 @@ def command(
                 )
             from recall.cli.fleet import run_fleet_search
 
-            results, top_endpoint = run_fleet_search(
+            results, top_endpoint, fleet_coverage = run_fleet_search(
                 query=query,
                 tool=tool,
                 source=source,
@@ -621,9 +634,10 @@ def command(
         if health_notice is not None:
             typer.echo(health_notice, err=True)
         try:
-            emit_data_with_cta(
+            emit_query_rows(
                 results,
                 ctas,
+                coverage=fleet_coverage if with_coverage else None,
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
@@ -634,6 +648,7 @@ def command(
             raise typer.Exit(code=err.exit_code) from None
         return
 
+    emit_omitted_rows(fleet_coverage)
     notice = status_notice(include_informational=True)
     if notice is not None:
         typer.echo(notice, err=True)
