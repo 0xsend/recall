@@ -52,6 +52,7 @@ from recall.db.ownership import (
 from recall.services.move_census import MoveCensus, census_moved_duplicates
 from recall.services.moves import MovedDuplicate, apply_moved_duplicates
 from recall.services.recovery_admission import RecoveryAdmission
+from recall.services.repair_progress import repair_in_progress_notice, repair_lock_message
 from recall.services.self_repair import DaemonStartupRefused
 
 app = typer.Typer(help="Local database maintenance commands")
@@ -231,11 +232,11 @@ def check_indexes_command(
 
 
 def _daemon_holds_message(config: AppConfig) -> str:
-    """`DAEMON_HOLDS_DB_MESSAGE`, with the repair the holder is running when one is published."""
-    from recall.services.repair_progress import repair_in_progress_notice
-
+    """Explain why the current database owner prevents an offline rebuild."""
     notice = repair_in_progress_notice(config)
-    return DAEMON_HOLDS_DB_MESSAGE if notice is None else f"{DAEMON_HOLDS_DB_MESSAGE}; {notice}"
+    if notice is None:
+        return DAEMON_HOLDS_DB_MESSAGE
+    return f"{notice}. An offline rebuild would race the repair."
 
 
 @contextmanager
@@ -298,7 +299,9 @@ def _probe_indexes_locally(config: AppConfig, sample: int) -> dict[str, Any]:
     except duckdb.IOException as err:
         if is_lock_conflict(err):
             raise CliError(
-                code=ErrorCode.RUNTIME, message=READONLY_BLOCKED_MESSAGE, exit_code=2
+                code=ErrorCode.RUNTIME,
+                message=repair_lock_message(config, READONLY_BLOCKED_MESSAGE),
+                exit_code=2,
             ) from None
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=2) from err
     try:

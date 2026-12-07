@@ -70,6 +70,7 @@ from recall.services.embed_phase import PendingSplit, count_pending_split
 from recall.services.fts_sidecar_reconcile import rescope_sidecar_for_fields_on
 from recall.services.indexer import IndexSummary
 from recall.services.repair_progress import (
+    active_repair_status,
     recovery_for_busy_gate,
     recovery_for_free_gate,
     repair_in_progress_notice,
@@ -360,10 +361,19 @@ def _repair_refusal(config: AppConfig, *, outcome: str) -> str | None:
     socket, so a stop would find nothing to stop and say so. Ownership of the repair is not
     this command's to end: nothing is signalled, and the text names the repair instead.
     """
-    notice = repair_in_progress_notice(config)
-    if notice is None:
+    repair = active_repair_status(config)
+    if repair is None:
         return None
-    return f"{notice}; {outcome}; wait for the repair to finish"
+    message = repair["message"]
+    if repair["state"] == "stalled":
+        return (
+            f"{message}. {outcome.capitalize()}. The repair progress record looks stale. "
+            "Find the recorded PID in `recovery.recorded_by_pid` "
+            "from `recall daemon status --json`. "
+            "After confirming that PID belongs to the Recall repair process for this data "
+            "directory, you can signal it."
+        )
+    return f"{message}; see `recall daemon status`; {outcome}; wait for the repair to finish"
 
 
 def stop_daemon_soft(config: AppConfig | None = None) -> DaemonStopResult:
