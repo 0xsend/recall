@@ -2053,6 +2053,16 @@ def test_idle_snapshot_does_not_scan_unchanged_history(tmp_path: Path) -> None:
 @pytest.mark.parametrize("change", ["append", "tool", "repair-message", "repair-tool", "rewrite"])
 def test_idle_snapshot_selects_work_after_committed_changes(tmp_path: Path, change: str) -> None:
     from recall.db import connect
+    from recall.db.lease import StandaloneLifetime
+    from recall.db.queries import (
+        delete_message_embeddings,
+        delete_removed_messages,
+        delete_tool_call_embeddings,
+        insert_message_embeddings,
+        insert_messages,
+        insert_tool_call_embeddings,
+        insert_tool_calls,
+    )
     from recall.services.indexer import _write_session
 
     config = _app_config(tmp_path)
@@ -2062,39 +2072,54 @@ def test_idle_snapshot_selects_work_after_committed_changes(tmp_path: Path, chan
             ToolCall(id="tool", session_id=session.id, message_id=None, idx=0, tool_name="Read")
         ]
         _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
-        conn.execute("INSERT INTO message_embeddings(message_id) SELECT id FROM messages")
-        conn.execute("INSERT INTO tool_call_embeddings(tool_call_id) SELECT id FROM tool_calls")
+        msg_ids = [str(r[0]) for r in conn.execute("SELECT id FROM messages").fetchall()]
+        tc_ids = [str(r[0]) for r in conn.execute("SELECT id FROM tool_calls").fetchall()]
+        with StandaloneLifetime().lease(conn) as lease, lease.transaction("test:embed_seed") as tx:
+            insert_message_embeddings(tx, [(mid, None, None) for mid in msg_ids])
+            insert_tool_call_embeddings(tx, [(tid, None) for tid in tc_ids])
         state = EmbedPhaseState(_config=config)
         driver = _IdleSnapshotDriver(config, conn)
         assert driver.prepare(config, state).pending.total == 0
 
         # Writes through another handle exercise database-wide invalidation.
         def mutate() -> None:
-            with conn.cursor() as writer:
+            with (
+                conn.cursor() as writer,
+                StandaloneLifetime().lease(writer) as wlease,
+                wlease.transaction(f"test:mutate:{change}") as tx,
+            ):
                 if change == "repair-message":
-                    writer.execute("DELETE FROM message_embeddings")
+                    delete_message_embeddings(tx, msg_ids)
                 elif change == "repair-tool":
-                    writer.execute("DELETE FROM tool_call_embeddings")
+                    delete_tool_call_embeddings(tx, tc_ids)
                 elif change == "tool":
-                    writer.execute(
-                        "INSERT INTO tool_calls(id, session_id, idx, tool_name) "
-                        "VALUES ('new-tool', 'processed', 1, 'Read')"
+                    insert_tool_calls(
+                        tx,
+                        [
+                            ToolCall(
+                                id="new-tool",
+                                session_id="processed",
+                                message_id=None,
+                                idx=1,
+                                tool_name="Read",
+                            )
+                        ],
                     )
                 else:
-                    writer.execute("BEGIN")
                     if change == "rewrite":
-                        writer.execute("DELETE FROM message_embeddings")
-                        writer.execute("DELETE FROM message_state")
-                        writer.execute("DELETE FROM messages")
-                    writer.execute(
-                        "INSERT INTO messages(id, session_id, idx) "
-                        "VALUES ('new-message','processed',1)"
+                        delete_removed_messages(tx, msg_ids)
+                    insert_messages(
+                        tx,
+                        [
+                            Message(
+                                id="new-message",
+                                session_id="processed",
+                                idx=1,
+                                role=Role.ASSISTANT,
+                                content="new body",
+                            )
+                        ],
                     )
-                    writer.execute(
-                        "INSERT INTO message_state(message_id, role, content) "
-                        "VALUES ('new-message','assistant','new body')"
-                    )
-                    writer.execute("COMMIT")
 
         driver.write(mutate)
         prepared = driver.prepare(config, state)
