@@ -535,7 +535,7 @@ def test_without_a_record_a_free_gate_shows_nothing(scratch) -> None:
 def forks(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     spawned: list[list[str]] = []
 
-    def spawn(data_dir, arguments):
+    def spawn(data_dir, arguments, *, outcome):
         spawned.append(list(arguments))
         raise OSError("the test never starts a process")
 

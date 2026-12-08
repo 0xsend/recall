@@ -42,7 +42,17 @@ context prefix is identical. Tool vectors retain their existing values.
 
 Gains depend on the corpus and the queries. In a small development pilot, per-message LLM prefixes did not improve task completion over keyword retrieval; that result does not establish how other workloads or backends behave. Start with `off` or `template`, and enable an `llm-*` mode only after measuring a benefit on your own workload.
 
-A configured `llm-*` backend that is unavailable on the host (missing extra, credential, or CLI) is fatal at daemon startup, with a message naming what is missing and the `mode = "template"` / `"off"` escape hatch.
+The daemon checks configured LLM prerequisites before listening, even when
+embeddings are disabled. A missing extra, credential, executable, or proven
+native dependency failure makes startup exit 1. The diagnostic names the
+failed prerequisite and how to fix it. You can also set `mode = "template"`
+or `"off"` and start again.
+
+MLX startup checks local dependencies without loading model weights. If the
+native import does not finish within its check window, the daemon logs that
+availability is unconfirmed. `recall index` checks the selected backend at
+run start, including whether it can load the configured model. It reports an
+unavailable backend before writing any data for the request.
 
 ## Configuration
 

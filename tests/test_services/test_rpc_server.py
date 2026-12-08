@@ -820,11 +820,11 @@ class TestAutoCompactMonitor:
         async def fake_start_embed_phase() -> None:
             return None
 
-        async def fake_start_watch_mode() -> tuple[object, asyncio.Task[None]]:
+        def fake_start_watch_mode(_runtime: object) -> asyncio.Task[None]:
             async def fake_watch_loop() -> None:
                 await server._shutdown_event.wait()
 
-            return object(), asyncio.create_task(fake_watch_loop())
+            return asyncio.create_task(fake_watch_loop())
 
         async def fake_stop_watch_mode(_runtime: object) -> None:
             pass

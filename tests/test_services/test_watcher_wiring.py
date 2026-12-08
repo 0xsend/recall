@@ -75,37 +75,37 @@ def test_live_session_set_has_single_production_construction_site() -> None:
     )
 
 
-def test_rpc_start_watch_mode_calls_build_live_watch_runtime() -> None:
+def test_rpc_watch_construction_calls_build_live_watch_runtime() -> None:
     """REQ-DAEMON-057/063: the RPC watch entry point reaches the shared helper."""
 
     rpc_path = next(path for path in _iter_py_files() if path.name == "rpc_server.py")
     tree = ast.parse(rpc_path.read_text(encoding="utf-8"))
 
-    start_watch_mode: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    construct_watch_runtime: ast.FunctionDef | ast.AsyncFunctionDef | None = None
     for node in ast.walk(tree):
         if (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "_start_watch_mode"
+            and node.name == "_construct_watch_runtime"
         ):
-            start_watch_mode = node
+            construct_watch_runtime = node
             break
 
-    assert start_watch_mode is not None, (
-        "RpcServer._start_watch_mode not found in services/rpc_server.py"
+    assert construct_watch_runtime is not None, (
+        "RpcServer._construct_watch_runtime not found in services/rpc_server.py"
     )
 
     called_names: set[str] = set()
-    if _find_call_sites(start_watch_mode, "build_live_watch_runtime"):
+    if _find_call_sites(construct_watch_runtime, "build_live_watch_runtime"):
         called_names.add("build_live_watch_runtime")
 
     if "build_live_watch_runtime" not in called_names:
-        for call in ast.walk(start_watch_mode):
+        for call in ast.walk(construct_watch_runtime):
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
                 called_names.add(call.func.id)
             elif isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
                 called_names.add(call.func.attr)
 
     assert "build_live_watch_runtime" in called_names, (
-        "_start_watch_mode must call build_live_watch_runtime by name "
+        "_construct_watch_runtime must call build_live_watch_runtime by name "
         f"(REQ-DAEMON-057/063). Current call names: {sorted(called_names)}"
     )

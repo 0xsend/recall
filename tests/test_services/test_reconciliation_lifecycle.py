@@ -1028,7 +1028,8 @@ def test_watch_commit_updates_durable_runtime_metrics(server: RpcServer) -> None
     )
 
     async def scenario() -> None:
-        runtime, drain = await server._start_watch_mode()
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
         raw = None
         try:
             await wait_until(lambda: str(path) in get_live_snapshot().live_session_paths)
@@ -1086,7 +1087,8 @@ def test_watch_fts_rebuild_recovers_and_searches_committed_content(
     monkeypatch.setattr(recall.db, "create_fts_indexes", fail_first)
 
     async def scenario() -> None:
-        runtime, drain = await server._start_watch_mode()
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
         server._keyword_dirty = True
         raw = asyncio.create_task(server._run_reconciliation_poll_loop())
         try:
@@ -1185,7 +1187,8 @@ def test_watch_harvest_recovers_after_observation_and_database_failures(
     monkeypatch.setattr(usage_harvest, "commit_grok_usage_batch_on", harvest)
 
     async def scenario() -> None:
-        runtime, drain = await server._start_watch_mode()
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
         try:
             assert await asyncio.to_thread(harvested.wait, 5)
             assert tick_failed.is_set()
@@ -1230,7 +1233,8 @@ def test_readiness_waits_for_a_noticed_write_to_be_observed(server: RpcServer) -
         os.utime(transcript)
         await server.index_session_now(transcript)
         inventory = asyncio.create_task(server._run_inventory_loop())
-        runtime, drain = await server._start_watch_mode()
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
         try:
             await wait_until(lambda: server._inventory_complete)
             await wait_until(lambda: str(transcript) in get_live_snapshot().live_session_paths)
@@ -1774,7 +1778,8 @@ def test_later_watch_notice_is_catalogued_while_raw_service_is_blocked(
 
     async def scenario() -> None:
         await complete_one_inventory_walk(server)
-        runtime, drain = await server._start_watch_mode()
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
         await server._raw_slots.acquire()
         await server._raw_slots.acquire()
         try:

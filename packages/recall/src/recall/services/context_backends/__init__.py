@@ -35,7 +35,7 @@ LLM_CONTEXT_MODES = frozenset({"llm-local", "llm-remote", "llm-codex"})
 # load failure); this maps the mode to the concrete fix the operator must apply.
 _MODE_REMEDIATION: dict[str, str] = {
     "llm-local": (
-        "install the MLX extra, e.g. "
+        "check the configured model and install the MLX extra if missing, e.g. "
         '`uv tool install --force --editable --python 3.12 "packages/recall[mlx]"`'
     ),
     "llm-remote": (
@@ -69,8 +69,9 @@ class ContextBackendUnavailableError(RuntimeError):
         detail = f": {reason}" if reason is not None else ""
         super().__init__(
             f"context mode {mode!r} is configured but its backend is unavailable on "
-            f"this host{detail}. To fix, {hint}, then restart the daemon — or set "
-            f"[embedding.context].mode to 'template' or 'off' to run without an LLM."
+            f"this host{detail}. To fix, {hint}, then retry startup or indexing. "
+            "To run without an LLM, set [embedding.context].mode to 'template' or 'off'. "
+            "For an index run against a running daemon, use --context template or --context off."
         )
 
 
@@ -80,8 +81,8 @@ def ensure_context_backend(config: AppConfig | ContextConfig) -> ContextBackend 
     Returns the backend (``None`` for off/template). For ``llm-*`` modes this is
     the single chokepoint that converts "configured but unsupported" into a loud,
     actionable failure (``ContextBackendUnavailableError``) instead of a silent
-    fallback to template. Callers run it at daemon startup and at the start of
-    each index run so the failure surfaces immediately rather than per message.
+    fallback to template. Index runs use it at admission. Daemon startup checks
+    MLX prerequisites separately because availability here includes loading the configured model.
     """
     context_config = config.embedding.context if isinstance(config, AppConfig) else config
     backend = get_context_backend(context_config)

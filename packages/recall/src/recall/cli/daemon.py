@@ -10,10 +10,11 @@ import signal
 import stat as _stat
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import typer
 
@@ -60,7 +61,12 @@ from recall.cli.rpc import (
 from recall.cli.status_notices import _render_status_notice_from_status
 from recall.core.config import AppConfig, StoragePaths
 from recall.core.daemon_status import SourcePage
-from recall.core.entrypoint import DetachedStartError, spawn_detached_recall
+from recall.core.entrypoint import (
+    DetachedStartError,
+    StartupOutcome,
+    capture_startup_outcome,
+    spawn_detached_recall,
+)
 from recall.core.poll_reads import PollRead, PollSnapshot, PollSnapshotSelected
 from recall.core.rpc_types import RpcConnectionError, serialize_rpc_value
 from recall.core.schema_version import UNFENCED_SCHEMA_REMEDY, SchemaTooNewError
@@ -571,6 +577,12 @@ def command(
 _CYCLE_OWNERSHIP_ATTEMPTS = 3
 
 
+def _propagate_startup_signal(received: signal.Signals) -> Never:
+    # Ownership is already released and the temporary handler is removed.
+    signal.raise_signal(received)
+    raise typer.Exit(code=128 + received)
+
+
 def _run_one_cycle(params: dict[str, object], *, verbose: bool) -> Any:
     """Run one cycle as this data dir's daemon, or have its running daemon serve it.
 
@@ -587,6 +599,7 @@ def _run_one_cycle(params: dict[str, object], *, verbose: bool) -> Any:
         CycleInterrupted,
         CyclePhase,
         RpcServer,
+        StartupInterrupted,
     )
     from recall.services.self_repair import DaemonStartupRefused
 
@@ -647,6 +660,12 @@ def _run_one_cycle(params: dict[str, object], *, verbose: bool) -> Any:
                 ),
                 exit_code=1,
             ) from err
+        except StartupInterrupted as err:
+            if err.term_signal is not None:
+                _propagate_startup_signal(err.term_signal)
+            raise CliError(
+                code=ErrorCode.RUNTIME, message=no_cycle_ran(str(err)), exit_code=1
+            ) from err
     raise CliError(code=ErrorCode.RUNTIME, message=no_cycle_ran(unreachable), exit_code=1)
 
 
@@ -684,7 +703,7 @@ def _start_foreground_server(
 
     from recall.core.socket_path import validate_socket_path
     from recall.core.types import DaemonMode, parse_daemon_mode, parse_source
-    from recall.services.rpc_server import start_server_blocking
+    from recall.services.rpc_server import StartupInterrupted, start_server_blocking
     from recall.services.watcher import resolve_daemon_mode
 
     config = AppConfig.load()
@@ -716,6 +735,7 @@ def _start_foreground_server(
     idle_timeout = config.daemon.idle_timeout
     effective_timeout = None if watch else idle_timeout
     from recall.db.ownership import DatabaseOwnershipError
+    from recall.services.context_backends import ContextBackendUnavailableError
     from recall.services.self_repair import DaemonStartupRefused
 
     try:
@@ -732,6 +752,13 @@ def _start_foreground_server(
     except DatabaseOwnershipError as err:
         typer.echo(f"recall daemon cannot start: {err}", err=True)
         raise typer.Exit(code=1) from None
+    except ContextBackendUnavailableError as err:
+        raise CliError(
+            code=ErrorCode.RUNTIME, message=f"recall daemon cannot start: {err}", exit_code=1
+        ) from err
+    except StartupInterrupted as err:
+        assert err.term_signal is not None
+        _propagate_startup_signal(err.term_signal)
     except DaemonStartupRefused as err:
         # REQ-RESIL-016: the same fatal signature recurred after an index
         # rebuild. A non-zero exit keeps the supervisor's restart cheap and the
@@ -812,10 +839,16 @@ def start_command(
 
         check_database_schema(config)
         if background:
-            bg = _start_background(config, verbose)
-            # Wait for the daemon subprocess to write its PID file so an
-            # immediate "stop" after "start" does not race with NOT_FOUND.
-            _wait_for_pid_file(config, timeout=timeout)
+            with ExitStack() as stack:
+                try:
+                    outcome = stack.enter_context(
+                        capture_startup_outcome(config.data_dir, inherit=True)
+                    )
+                except OSError as err:
+                    raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=1) from err
+                bg = _start_background(config, verbose, outcome=outcome)
+                # Wait for the PID so an immediate stop cannot race with bind.
+                _wait_for_pid_file(config, timeout=timeout, outcome=outcome)
             result: dict[str, object] = {
                 "scheduler": "pid",
                 "started": True,
@@ -1102,11 +1135,13 @@ def refuse_start_while_repairing(config: AppConfig) -> None:
         raise CliError(code=ErrorCode.RUNTIME, message=notice, exit_code=1)
 
 
-def _start_background(config: AppConfig, verbose: bool) -> _BackgroundResult:
+def _start_background(
+    config: AppConfig, verbose: bool, *, outcome: StartupOutcome | None = None
+) -> _BackgroundResult:
     refuse_start_while_repairing(config)
     try:
         started = spawn_detached_recall(
-            config.data_dir, ["daemon", "--verbose"] if verbose else ["daemon"]
+            config.data_dir, ["daemon", "--verbose"] if verbose else ["daemon"], outcome=outcome
         )
     except RuntimeError as err:
         raise CliError(
@@ -1167,7 +1202,9 @@ def _stop_running_daemon(config: AppConfig) -> int | None:
     return pid
 
 
-def _wait_for_pid_file(config: AppConfig, *, timeout: float = 5.0) -> None:
+def _wait_for_pid_file(
+    config: AppConfig, *, timeout: float = 5.0, outcome: StartupOutcome | None = None
+) -> None:
     """Wait for the daemon subprocess to write its PID file.
 
     The background daemon creates recall.pid once the RPC server is listening.
@@ -1178,13 +1215,13 @@ def _wait_for_pid_file(config: AppConfig, *, timeout: float = 5.0) -> None:
 
     pid_path = config.data_dir / "recall.pid"
     log_dir = config.data_dir / "logs"
-    # WAIVER(fail fast on a dead start): this waits out the timeout even when the daemon
-    # it started has already exited. Under concurrent starts the losing daemon exits
-    # non-zero while the winner is still starting, so its exit alone cannot fail the
-    # start. Debt: removed when the daemon reports its own startup outcome (a readiness
-    # pipe the starter reads), which tells losing a race from failing.
+    # WAIVER(fail fast on a dead start): an unclassified child exit can be a
+    # concurrent start losing ownership. Debt: classify the remaining outcomes
+    # in the startup receipt so the waiter can distinguish failures from races.
     deadline = time.monotonic() + timeout
     while not pid_path.exists():
+        if outcome is not None and (refusal := outcome.refusal()) is not None:
+            raise CliError(code=ErrorCode.RUNTIME, message=refusal, exit_code=1)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
