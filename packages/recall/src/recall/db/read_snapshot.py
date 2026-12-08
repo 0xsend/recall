@@ -38,7 +38,18 @@ def read_snapshot[T](
         return read_snapshot_on(lease, lambda active: active.call("snapshot:read", read))
 
 
+def _ensure_syntactic_error_policy(conn: duckdb.DuckDBPyConnection) -> None:
+    rows = conn.execute(
+        "SELECT current_setting('default_transaction_invalidation_policy')"
+    ).fetchall()
+    if not rows or rows[0][0] != "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE":
+        conn.execute(
+            "SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'"
+        )
+
+
 def read_snapshot_on[T](lease: DbLease, read: Callable[[DbLease], T]) -> T:
+    lease.call("read_snapshot:policy", _ensure_syntactic_error_policy)
     with lease.transaction("read_snapshot"):
         result = read(lease)
         try:

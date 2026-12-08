@@ -8,7 +8,7 @@ version = "0.50.4"
 description = "Session recall and analytics for AI agent sessions"
 requires-python = ">=3.12"
 dependencies = [
-  "duckdb==1.5.5",
+  "duckdb==2.0.1",
   # Bounded raw writes and ID binding require Arrow even without MLX.
   # PyArrow 25 / DuckDB 1.5.4 replacement scans reproduced Linux exit 139;
   # the PyArrow 24 control passed. Retain the cap until native integration

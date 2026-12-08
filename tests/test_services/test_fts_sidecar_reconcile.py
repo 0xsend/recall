@@ -232,7 +232,7 @@ def test_healthy_membership_checks_have_linear_scan_work(
             raw = raw[end:].lstrip()
         assert profiles, "DuckDB must emit actual scan-work measurements"
         # Returning smaller pages must not cause repeated full-table scans.
-        assert sum(profile["cumulative_rows_scanned"] for profile in profiles) <= 2 * 513
+        assert sum(profile["query"]["total_rows_scanned"] for profile in profiles) <= 2 * 513
         assert stats == ReconcileStats(
             pending_drained=_zero_counts(),
             orphans_backfilled=_zero_counts(),

@@ -20,7 +20,9 @@ from recall.services.rpc_server import RpcServer
 def server(tmp_path: Path) -> Iterator[RpcServer]:
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 17 AS value")
     instance = RpcServer(config=cfg)
     instance._database.call("fixture", lambda conn: None)

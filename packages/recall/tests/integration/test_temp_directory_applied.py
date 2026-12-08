@@ -62,7 +62,7 @@ def test_reconnect_after_read_spills(
             "SELECT row_number() OVER (ORDER BY hash(i)) rn FROM range(1000000) t(i))"
         ).fetchall() == [(500000500000,)]
         conn.execute("PRAGMA disable_profiling")
-        assert json.loads(profile_path.read_text())["system_peak_temp_dir_size"] > 0
+        assert json.loads(profile_path.read_text())["system"]["peak_temp_dir_size"] > 0
 
         for _ in range(2):
             with opener(config) as reopened:

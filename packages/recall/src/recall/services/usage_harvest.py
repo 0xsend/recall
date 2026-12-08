@@ -22,6 +22,7 @@ import duckdb
 
 from recall.core.time import to_naive_utc, utcnow_naive
 from recall.core.types import Source
+from recall.db.connection import registered_relation
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.mutations import execute_count
 from recall.parsers.common import parse_timestamp, resolve_grok_home
@@ -531,8 +532,7 @@ def _insert_new_events(
             ),
         }
     )
-    conn.register("_recall_usage_event_inserts", table)
-    try:
+    with registered_relation(conn, "_recall_usage_event_inserts", table):
         return execute_count(
             conn,
             """
@@ -550,5 +550,3 @@ def _insert_new_events(
             """,
             [_GROK_SOURCE, host, to_naive_utc(harvested_at)],
         )
-    finally:
-        conn.unregister("_recall_usage_event_inserts")

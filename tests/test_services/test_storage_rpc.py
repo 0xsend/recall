@@ -16,7 +16,9 @@ from recall.services.rpc_server import RpcServer
 def test_storage_rpc_preview_conflict_apply_retry_and_completion(tmp_path: Path) -> None:
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 
@@ -71,7 +73,9 @@ def test_storage_rpc_preview_conflict_apply_retry_and_completion(tmp_path: Path)
 def test_storage_rpc_reports_conflict_while_queued_without_mutating_job(tmp_path: Path) -> None:
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 
@@ -102,7 +106,9 @@ def test_storage_rpc_reports_conflict_while_queued_without_mutating_job(tmp_path
 def test_maintenance_capture_waits_beyond_responsive_status_budget(tmp_path: Path) -> None:
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 
@@ -142,7 +148,9 @@ def test_running_maintenance_status_uses_snapshot_without_database_reads(
 ) -> None:
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 
@@ -205,7 +213,9 @@ def test_overlapping_storage_applies_have_one_owner(
 
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 
@@ -291,7 +301,9 @@ def test_failed_maintenance_status_is_current_and_includes_error(
 
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 
@@ -372,7 +384,9 @@ def test_terminal_maintenance_refreshes_previous_inventory_failure(
 
     cfg = lane_config(tmp_path)
     cfg.data_dir.mkdir(parents=True)
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 3 AS value")
     server = RpcServer(config=cfg)
 

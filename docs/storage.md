@@ -7,7 +7,7 @@ the SQLite FTS sidecar backend is enabled, its keyword index lives beside it in
 ## Matched rollback after index recovery
 
 Schema 41 adds the durable index-recovery singleton and fences ordinary old
-opens. DuckDB remains 1.5.5 with storage compatibility v1.2.0. An old binary alone
+opens. DuckDB is pinned to 2.0.1 with fixed storage compatibility v1.2.0. An old binary alone
 is not a rollback artifact. Before upgrade, qualify a consistent pre-upgrade
 DuckDB/WAL set, a consistent SQLite sidecar, configuration and source roots,
 runtime artifacts, the presence or absence of failure/refusal/spool files,
@@ -90,7 +90,7 @@ limit. See [DuckDB memory management](https://duckdb.org/2024/07/09/memory-manag
 
 ## Storage format maintenance
 
-recall pins DuckDB 1.5.5 and creates new databases with fixed storage format
+recall pins DuckDB 2.0.1 and creates new databases with fixed storage format
 `v1.2.0`. Ordinary opens preserve existing formats. The running daemon can
 convert an older file through explicit maintenance with a consistent DuckDB
 and keyword-sidecar backup:
@@ -113,6 +113,46 @@ Recovery backups are excluded from automatic snapshot-age cleanup.
 Storage-only maintenance preserves the pause switch and index version;
 completion of a combined migration also requires its captured index scope to
 verify. Current or newer formats are never downgraded.
+
+## Legacy DuckDB FTS downgrade caveat
+
+Default `[fts] backend = "sqlite_sidecar"` databases keep full bidirectional
+compatibility between DuckDB 2.0.1 and recall v0.50.3 (DuckDB 1.5.5) under
+fixed storage format `v1.2.0`.
+
+Hosts using the legacy `[fts] backend = "duckdb"` option (`REQ-FTS-SIDECAR-015`)
+have two upgrade/downgrade notes:
+
+- **One-time `fts` extension download on upgrade:** DuckDB 2.0.1 runs
+  `INSTALL fts` on native keyword rebuilds and legacy keyword searches. Offline
+  hosts fail legacy keyword search and native keyword rebuild until the 2.0.1
+  `fts` extension is available.
+- **Downgrading to v0.50.3 after a 2.0.1 keyword rebuild:** The first DuckDB
+  2.0.1 daemon start (as well as indexing or compaction) rewrites `fts_main_*`
+  using DuckDB 2.0's FTS layout (`docs.field_lens BIGINT[]`, `stats` list
+  columns, `index_metadata` view, `analyze_text` table macro, and reordered
+  `terms`). On a subsequent downgrade to v0.50.3 (DuckDB 1.5.5), offline
+  `recall compact`, manual keyword repair, and Part A `capture_oracle` fail
+  closed with `OracleUnavailable: unsupported exact-content type: BIGINT[]`
+  until the 1.5.5 `fts_main_*` layout is restored. Recover via either path:
+  1. **Start the v0.50.3 daemon once** (`recall daemon start`, or `recall daemon`
+     in the foreground). Startup runs `probe_index_divergence` and then
+     `_init_fts`, which rebuilds `fts_main_*` back to DuckDB 1.5.5's layout
+     before auto-compaction runs (requires the 1.5.5 `fts` extension to be
+     available). Because v0.50.3 logs startup `_init_fts` failures without
+     surfacing them in `recall daemon status --json`, confirm in the daemon log
+     that `FTS indexes initialized on startup (backend=duckdb)` appears with no
+     `FTS init failed on startup` warning (or verify read-only that
+     `SELECT count(*) FROM duckdb_columns() WHERE schema_name IN ('fts_main_message_state','fts_main_tool_calls') AND column_name='field_lens'`
+     returns `0`) before running offline compaction or manual keyword repair.
+  2. **Restore the pre-upgrade matched backup** per
+     [Matched rollback after index recovery](#matched-rollback-after-index-recovery).
+     This path is required for offline-only recovery or if v0.50.3 startup
+     triggers Part A automatic index repair before `_init_fts` runs.
+
+An interrupted manual repair whose publication reference was captured on DuckDB
+1.5.5 and resumed after DuckDB 2.0.1 rebuilt native keyword tables detects the
+namespace mismatch and fails closed safely.
 
 ## Migration backup recovery
 

@@ -17,6 +17,11 @@ from recall.core.failure_observation import FailureObserver, observe_failure
 from recall.core.fts_text import sql_derive_fts
 from recall.core.models import Message, Session, StopMarker, ToolCall
 from recall.core.time import to_naive_utc, utcnow_naive
+from recall.db.connection import (
+    is_aborted_transaction_error,
+    is_no_active_transaction_error,
+    registered_relation,
+)
 from recall.db.mutations import execute_count
 
 if TYPE_CHECKING:
@@ -95,14 +100,14 @@ def _restore_fts_session_settings(
         with observe_failure(observer, "fts:restore_settings"):
             _set_fts_session_settings(conn, prior)
     except duckdb.TransactionException as err:
-        if not _is_aborted_transaction_error(err):
+        if not is_aborted_transaction_error(err):
             _raise_fts_settings_restore_error(prior, err, err)
         rollback_needed = True
         try:
             with observe_failure(observer, "fts:restore_rollback"):
                 conn.execute("ROLLBACK")
         except duckdb.TransactionException as rollback_err:
-            if not _is_no_active_transaction_error(rollback_err):
+            if not is_no_active_transaction_error(rollback_err):
                 _raise_fts_settings_restore_error(prior, err, rollback_err)
         except Exception as rollback_err:
             _raise_fts_settings_restore_error(prior, err, rollback_err)
@@ -123,15 +128,6 @@ def _restore_fts_session_settings(
 def _set_fts_session_settings(conn: duckdb.DuckDBPyConnection, prior: dict[str, object]) -> None:
     conn.execute(f"SET preserve_insertion_order = {prior['preserve_insertion_order']}")
     conn.execute(f"SET threads = {prior['threads']}")
-
-
-def _is_aborted_transaction_error(err: duckdb.TransactionException) -> bool:
-    message = str(err)
-    return "Current transaction is aborted" in message or "please ROLLBACK" in message
-
-
-def _is_no_active_transaction_error(err: duckdb.TransactionException) -> bool:
-    return "no transaction is active" in str(err)
 
 
 def _raise_fts_settings_restore_error(
@@ -204,10 +200,10 @@ def create_fts_indexes(
                         "stemmer='porter', stopwords='english', overwrite=1)"
                     )
                 # why: PRAGMA create_fts_index with overwrite=1 writes a DROP SCHEMA op that
-                # DuckDB 1.5.5 cannot replay after replacing a persisted FTS schema
-                # (DependencyException on shadow tables inside the
-                # FTS schema). Force a checkpoint here so the drop+recreate is materialized
-                # into the main DB file and never has to replay on daemon restart.
+                # DuckDB 1.5.5 failed to replay after replacing a persisted FTS schema
+                # (DependencyException on shadow tables inside the FTS schema).
+                # Force a checkpoint here so the drop+recreate is materialized into the
+                # main DB file and never has to replay on daemon restart.
                 # Retire only when test_create_fts_indexes_checkpoints_unreplayable_
                 # shadow_schema_drop passes without this guard on supported runtimes.
                 conn.execute("CHECKPOINT")
@@ -485,11 +481,8 @@ def _bound_identifiers(
 
     assert 0 < len(identifiers) <= _ID_LOOKUP_CHUNK
     table = pa.table({"id": pa.array(identifiers, type=pa.string())})
-    conn.register("_recall_bound_ids", table)
-    try:
+    with registered_relation(conn, "_recall_bound_ids", table):
         yield
-    finally:
-        conn.unregister("_recall_bound_ids")
 
 
 def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str]) -> None:
@@ -497,8 +490,8 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
 
     The prior-row inner join cannot see a message without its state, or state
     without its message. Clearing both owned identities prevents duplicate-key
-    errors when repairing such historical inconsistencies. DuckDB 1.5.5 still
-    raises ConstraintException without this cleanup in test_orphan_message_state.
+    errors when repairing such historical inconsistencies. DuckDB raises
+    ConstraintException without this cleanup in test_orphan_message_state.
     Retire it only when another writer-owned path reconciles orphan companions
     before insertion and those real-database repair cases still pass.
     """
@@ -576,8 +569,7 @@ def insert_messages(
             ],
             schema=schema,
         )
-        conn.register("_recall_message_inserts", table)
-        try:
+        with registered_relation(conn, "_recall_message_inserts", table):
             conn.execute(
                 "INSERT INTO messages (id, session_id, idx, agent_id) "
                 "SELECT id, session_id, idx, agent_id FROM _recall_message_inserts"
@@ -596,8 +588,6 @@ def insert_messages(
                 FROM _recall_message_inserts
                 """
             )
-        finally:
-            conn.unregister("_recall_message_inserts")
 
 
 def insert_tool_calls(conn: duckdb.DuckDBPyConnection, tool_calls: Iterable[ToolCall]) -> None:
@@ -650,8 +640,7 @@ def insert_tool_calls(conn: duckdb.DuckDBPyConnection, tool_calls: Iterable[Tool
             ],
             schema=schema,
         )
-        conn.register("_recall_tool_inserts", table)
-        try:
+        with registered_relation(conn, "_recall_tool_inserts", table):
             conn.execute(
                 """
                 INSERT INTO tool_calls (
@@ -665,8 +654,6 @@ def insert_tool_calls(conn: duckdb.DuckDBPyConnection, tool_calls: Iterable[Tool
                 FROM _recall_tool_inserts
                 """
             )
-        finally:
-            conn.unregister("_recall_tool_inserts")
 
 
 def _insert_arrow_rows(
@@ -686,11 +673,8 @@ def _insert_arrow_rows(
             ],
             schema=schema,
         )
-        conn.register("_recall_insert_rows", table)
-        try:
+        with registered_relation(conn, "_recall_insert_rows", table):
             conn.execute(statement)
-        finally:
-            conn.unregister("_recall_insert_rows")
 
 
 def insert_tool_use_ids(
@@ -840,22 +824,21 @@ def upsert_stop_markers(
 
     # One SQL stream selects final facts across all input batches before any
     # update. Per-batch upserts transiently rewrite already-current positions.
-    with pa.RecordBatchReader.from_batches(schema, batches()) as reader:
-        conn.register("_recall_stop_markers", reader)
-        try:
-            conn.execute(
-                "INSERT INTO session_stop_markers "
-                "(session_id, message_idx, reason, ends_turn) "
-                "SELECT session_id, message_idx, reason, ends_turn FROM _recall_stop_markers "
-                "QUALIFY row_number() OVER ("
-                "PARTITION BY session_id, message_idx ORDER BY event_order DESC) = 1 "
-                "ON CONFLICT (session_id, message_idx) DO UPDATE SET "
-                "reason = excluded.reason, ends_turn = excluded.ends_turn "
-                "WHERE session_stop_markers.reason IS DISTINCT FROM excluded.reason "
-                "OR session_stop_markers.ends_turn IS DISTINCT FROM excluded.ends_turn"
-            )
-        finally:
-            conn.unregister("_recall_stop_markers")
+    with (
+        pa.RecordBatchReader.from_batches(schema, batches()) as reader,
+        registered_relation(conn, "_recall_stop_markers", reader),
+    ):
+        conn.execute(
+            "INSERT INTO session_stop_markers "
+            "(session_id, message_idx, reason, ends_turn) "
+            "SELECT session_id, message_idx, reason, ends_turn FROM _recall_stop_markers "
+            "QUALIFY row_number() OVER ("
+            "PARTITION BY session_id, message_idx ORDER BY event_order DESC) = 1 "
+            "ON CONFLICT (session_id, message_idx) DO UPDATE SET "
+            "reason = excluded.reason, ends_turn = excluded.ends_turn "
+            "WHERE session_stop_markers.reason IS DISTINCT FROM excluded.reason "
+            "OR session_stop_markers.ends_turn IS DISTINCT FROM excluded.ends_turn"
+        )
 
 
 def resolve_tool_call_ids(

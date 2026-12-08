@@ -68,7 +68,9 @@ def future_database(
     }.items():
         monkeypatch.setenv(key, str(path))
     monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
-    with _native.duckdb_connect(str(data / "recall.duckdb")) as conn:
+    with _native.duckdb_connect(
+        str(data / "recall.duckdb"), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         ensure_schema(conn)
         conn.execute("CREATE TABLE retained AS SELECT 'keep me' AS content")
     _mark_future(data, retain_wal=bool(request.param))

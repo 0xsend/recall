@@ -1997,7 +1997,7 @@ def test_idle_snapshot_does_not_scan_unchanged_history(tmp_path: Path) -> None:
         try:
             conn.execute("SELECT 1").fetchall()
             assert driver.prepare(config, state).pending.total == 0
-            assert json.loads(profile.read_text())["cumulative_rows_scanned"] == 0
+            assert json.loads(profile.read_text())["query"]["total_rows_scanned"] == 0
         finally:
             conn.execute("RESET enable_profiling")
 
@@ -2131,7 +2131,7 @@ def test_idle_snapshot_rechecks_after_database_or_model_changes(
         # stored rows. A reused empty observation would scan none.
         assert driver.prepare(config, state).pending.total == 0
         conn.execute("RESET enable_profiling")
-        assert json.loads(profile.read_text())["cumulative_rows_scanned"] > 0
+        assert json.loads(profile.read_text())["query"]["total_rows_scanned"] > 0
     finally:
         conn.close()
 
@@ -2172,7 +2172,7 @@ def test_idle_snapshot_survives_catalog_only_writes(tmp_path: Path) -> None:
         conn.execute("SELECT 1").fetchall()
         assert driver.prepare(config, state).pending.total == 0
         conn.execute("RESET enable_profiling")
-        assert json.loads(profile.read_text())["cumulative_rows_scanned"] == 0
+        assert json.loads(profile.read_text())["query"]["total_rows_scanned"] == 0
 
 
 @pytest.mark.parametrize("writer", ["direct-lock", "failed-turn"])
@@ -2239,7 +2239,7 @@ def test_idle_snapshot_survives_periodic_keyword_repair(tmp_path: Path) -> None:
         conn.execute("SELECT 1").fetchall()
         assert driver.prepare(config, state).pending.total == 0
         conn.execute("RESET enable_profiling")
-        assert json.loads(profile.read_text())["cumulative_rows_scanned"] == 0
+        assert json.loads(profile.read_text())["query"]["total_rows_scanned"] == 0
 
 
 def test_processed_recent_session_does_not_expire_an_empty_snapshot(tmp_path: Path) -> None:
@@ -2263,7 +2263,7 @@ def test_processed_recent_session_does_not_expire_an_empty_snapshot(tmp_path: Pa
         conn.execute("SELECT 1").fetchall()
         assert driver.prepare(config, state, now=1600.001).pending.total == 0
         conn.execute("RESET enable_profiling")
-        assert json.loads(profile.read_text())["cumulative_rows_scanned"] == 0
+        assert json.loads(profile.read_text())["query"]["total_rows_scanned"] == 0
 
 
 def test_successful_backend_load_is_info_once(

@@ -17,6 +17,7 @@ import duckdb
 from recall.core.models import NORMALIZATION_CHECKPOINT_BYTES_MAX
 from recall.core.source_path import SourcePath
 from recall.core.types import Source
+from recall.db.connection import registered_relation
 from recall.db.mutations import execute_count
 from recall.db.queries import _bound_identifiers
 from recall.db.source_keywords import KEYWORD_OWNERS, KeywordMembership, keyword_membership
@@ -892,8 +893,7 @@ class SourceCatalog:
         # One typed relation serves every lane without per-path scalar conversion.
         # This connection belongs to the scheduling snapshot, including registration.
         table = pa.table({"path": pa.array(list(active_paths), type=pa.string())})
-        self._conn.register("_recall_active_paths", table)
-        try:
+        with registered_relation(self._conn, "_recall_active_paths", table):
             active = query(
                 "AND is_active" + scope,
                 scope_args,
@@ -907,8 +907,6 @@ class SourceCatalog:
             )
             oldest = query(scope, scope_args, fair_order)
             return active, recent_rows, oldest
-        finally:
-            self._conn.unregister("_recall_active_paths")
 
     def _query_pending(
         self,

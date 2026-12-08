@@ -64,8 +64,8 @@ Dependencies flow `cli/ → services/ → parsers/, db/ → core/`.
 
 - No `ON DELETE CASCADE` support: deletions are done manually in order.
 - FTS via `PRAGMA create_fts_index()` creates the `fts_main_<table>.match_bm25()` macro.
-- Naming an indexed column in UPDATE rewrites the row on DuckDB 1.5.5, even
-  when its value is unchanged. Preserve exact changed-column masks; the
+- Naming an indexed column in UPDATE rewrote the full row on DuckDB 1.5.5, even
+  when its value was unchanged. Preserve exact changed-column masks; the
   rewrite regression in `tests/test_services/test_indexer.py` verifies this.
 - Message identity, state and embeddings have separate ownership. Clear orphan
   companions before replacement; `test_orphan_message_state.py` covers repair.

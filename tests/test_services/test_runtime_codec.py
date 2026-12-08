@@ -20,7 +20,7 @@ def test_legacy_roaring_stays_writable_and_compaction_reopens_without_roaring(
         conn.execute("CREATE TABLE historical(id VARCHAR PRIMARY KEY, v FLOAT[384])")
         conn.execute(
             "INSERT INTO historical SELECT md5(i::VARCHAR), "
-            "list_transform(range(384), j -> CASE WHEN i%4=0 THEN NULL::FLOAT "
+            "list_transform(range(384), lambda j: CASE WHEN i%4=0 THEN NULL::FLOAT "
             "ELSE .25::FLOAT END)::FLOAT[384] FROM range(2000)t(i)"
         )
         conn.execute("CHECKPOINT")
@@ -37,7 +37,7 @@ def test_legacy_roaring_stays_writable_and_compaction_reopens_without_roaring(
                     "fixture",
                     lambda conn: conn.execute(
                         "INSERT INTO historical VALUES ('append', array_value(.5::FLOAT) || "
-                        "list_transform(range(383), j -> .5::FLOAT))"
+                        "list_transform(range(383), lambda j: .5::FLOAT))"
                     ).fetchall(),
                 ),
                 "append",

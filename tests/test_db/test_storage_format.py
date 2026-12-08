@@ -64,7 +64,9 @@ def test_new_database_allows_later_ordinary_connections(config: AppConfig) -> No
 
 
 def test_existing_legacy_database_keeps_its_format_on_ordinary_open(config: AppConfig) -> None:
-    conn = _native.duckdb_connect(str(config.db_path))
+    conn = _native.duckdb_connect(
+        str(config.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    )
     conn.execute("CREATE TABLE owned_marker AS SELECT 7 AS value")
     conn.close()
     assert reopened_format(config.db_path) == "v1.0.0+"

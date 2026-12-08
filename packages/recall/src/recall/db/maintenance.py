@@ -314,10 +314,15 @@ class _AnalyzedAccess(BaseModel):
 
 class _AnalyzedOperator(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
-    operator_type: str | None = None
-    operator_cardinality: int | None = None
+    operator_type: str | None = Field(default=None, alias="type")
+    intermediate_rows: int | None = None
     extra_info: _AnalyzedAccess = Field(default_factory=_AnalyzedAccess)
     children: tuple[Self, ...] = Field(default=(), max_length=PROBE_PLAN_NODES_MAX)
+
+
+class _AnalyzedPlan(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
+    operator: tuple[_AnalyzedOperator, ...] = Field(default=(), max_length=PROBE_PLAN_NODES_MAX)
 
 
 class _ProbeCatalogUnavailable(Exception):
@@ -393,10 +398,10 @@ def _analyzed_index_access(
     if len(row[1].encode()) > PROBE_PLAN_BYTES_MAX:
         return False
     try:
-        root = _AnalyzedOperator.model_validate_json(row[1])
+        root = _AnalyzedPlan.model_validate_json(row[1])
     except (ValidationError, ValueError, RecursionError):
         return False
-    stack = [(root, 0)]
+    stack = [(node, 0) for node in root.operator]
     visited = 0
     explained = False
     scans: list[_AnalyzedOperator] = []
@@ -413,14 +418,14 @@ def _analyzed_index_access(
     if not explained or len(scans) != 1:
         return False
     scan = scans[0]
-    if scan.extra_info.access_type != "Index Scan" or scan.operator_cardinality != count:
+    if scan.extra_info.access_type != "Index Scan" or scan.intermediate_rows != count:
         return False
     if _qualified_table(scan.extra_info.table) != (database, "main", target.table):
         return False
     assert len(target.columns) == 1 and len(key) == 1 and isinstance(key[0], str)
     value = "'" + key[0].replace("'", "''") + "'"
     column = target.columns[0]
-    expected = {column + "=" + value, _quote(column) + "=" + value}
+    expected = {f"({column} = {value})", f"({_quote(column)} = {value})"}
     filters = scan.extra_info.filters
     if isinstance(filters, tuple):
         return len(filters) == 1 and filters[0] in expected
@@ -469,8 +474,11 @@ def probe_index_divergence(
             keys = _recent_keys(guarded, target, sample)
             indexes_probed += 1
             index_arm = " AND ".join(f"{_quote(column)} = ?" for column in target.columns)
-            sequential_arm = " AND ".join(
-                f"({_quote(column)} || '') = ?" for column in target.columns
+            # Conditional aggregation without a WHERE clause forces a true
+            # sequential scan; DuckDB 2.0 simplifies `(col || '') = ?` back
+            # into an index scan.
+            sequential_sql = (
+                f"SELECT COALESCE(SUM(CASE WHEN {index_arm} THEN 1 ELSE 0 END), 0) FROM {table}"
             )
             for key in keys:
                 if any(value is None for value in key):
@@ -479,9 +487,7 @@ def probe_index_divergence(
                 index_count = _count(
                     guarded, f"SELECT COUNT(*) FROM {table} WHERE {index_arm}", key
                 )
-                full_count = _count(
-                    guarded, f"SELECT COUNT(*) FROM {table} WHERE {sequential_arm}", key
-                )
+                full_count = _count(guarded, sequential_sql, key)
                 if index_count != full_count:
                     diverged.append(
                         DivergedKey(

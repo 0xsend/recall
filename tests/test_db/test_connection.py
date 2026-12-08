@@ -129,4 +129,82 @@ def test_runtime_pragmas_bound_native_workers_and_allocator_retention(tmp_path: 
             assert conn.execute(
                 "SELECT current_setting('allocator_flush_threshold'), "
                 "current_setting('allocator_bulk_deallocation_flush_threshold')"
-            ).fetchone() == ("1.0 MiB", "1.0 MiB")
+            ).fetchone() == ("1MiB", "1.0 MiB")
+
+
+def test_registered_relation_handles_undrained_fetchone_and_aborted_transaction() -> None:
+    import gc
+    import weakref
+
+    import duckdb
+    import pyarrow as pa
+    import pytest
+    from recall.db.connection import registered_relation
+
+    with _native.duckdb_connect(":memory:") as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO items VALUES (1)")
+
+        # Undrained single-row fetchone() before register() and inside body must not fail.
+        assert conn.execute("SELECT id FROM items LIMIT 1").fetchone() == (1,)
+        with registered_relation(conn, "_test_items", pa.table({"id": [2]})):
+            assert conn.execute("SELECT id FROM _test_items LIMIT 1").fetchone() == (2,)
+            conn.execute("INSERT INTO items SELECT id FROM _test_items")
+
+        # Aborted transaction must preserve the primary ConstraintException rather than
+        # masking it with TransactionException from unregister(); ROLLBACK must release
+        # both the temporary view and the Python Arrow table reference.
+        duplicate = pa.table({"id": [1]})
+        table_ref = weakref.ref(duplicate)
+        conn.execute("BEGIN")
+        with (
+            pytest.raises(duckdb.ConstraintException),
+            registered_relation(conn, "_test_dup", duplicate),
+        ):
+            del duplicate
+            conn.execute("INSERT INTO items SELECT id FROM _test_dup")
+        conn.execute("ROLLBACK")
+        gc.collect()
+        assert table_ref() is None
+        with pytest.raises(duckdb.CatalogException):
+            conn.execute("SELECT * FROM _test_dup").fetchall()
+
+
+def test_batched_read_batches_aborts_tail_and_preserves_primary_error() -> None:
+    import duckdb
+    import pyarrow as pa
+    import pytest
+    from recall.db.connection import batched_read_batches, registered_relation
+
+    with _native.duckdb_connect(":memory:") as conn:
+        conn.execute("CREATE TABLE nums (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO nums SELECT i FROM range(20) t(i)")
+
+        # Early exit inside an explicit write transaction discards unread rows without
+        # aborting the transaction and leaves conn clean for a subsequent register().
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO nums VALUES (100)")
+        seen: list[int] = []
+        with batched_read_batches(conn, "SELECT id FROM nums ORDER BY id", [], 3) as batches:
+            first = next(batches)
+            seen.extend(int(row[0]) for row in first)
+        assert seen == [0, 1, 2]
+        with registered_relation(conn, "_after_batch", pa.table({"id": [101]})):
+            conn.execute("INSERT INTO nums SELECT id FROM _after_batch")
+        conn.execute("COMMIT")
+        assert conn.execute("SELECT COUNT(*) FROM nums WHERE id >= 100").fetchone() == (2,)
+
+        # A primary error that aborts the transaction must not be masked by abort() cleanup.
+        conn.execute("BEGIN")
+        with (
+            pytest.raises(duckdb.InvalidInputException, match="boom"),
+            batched_read_batches(
+                conn,
+                "SELECT CASE WHEN i > 2050 THEN error('boom') ELSE i END FROM range(5000) t(i)",
+                [],
+                100,
+            ) as batches,
+        ):
+            for _ in batches:
+                pass
+        conn.execute("ROLLBACK")

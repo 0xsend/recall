@@ -593,6 +593,10 @@ def _replace_database_files(replacement_path: Path, db_path: Path) -> None:
 
 
 def _checkpoint_database(config: AppConfig, path: Path) -> None:
+    # Existing files only: bare connect() on a missing path would create a
+    # DuckDB default-version file instead of recall's fixed STORAGE_VERSION.
+    if not path.is_file():
+        raise CompactionError(f"checkpoint target must already exist: {path}")
     with owned_connection(
         StandaloneLifetime(), "compact_install_fold", lambda: _native.duckdb_connect(str(path))
     ) as lease:
