@@ -92,11 +92,11 @@ def test_unrecognized_analyzed_access_never_counts_checked(tmp_path: Path, missi
                 row = result.fetchone()
                 assert row is not None
                 plan = json.loads(row[1])
-                stack = [plan]
+                stack = list(plan.get("operator", []))
                 scans = []
                 while stack:
                     node = stack.pop()
-                    if node.get("operator_type") == "TABLE_SCAN":
+                    if node.get("type") == "TABLE_SCAN":
                         scans.append(node)
                     stack.extend(node.get("children", []))
                 assert len(scans) == 1
@@ -108,14 +108,16 @@ def test_unrecognized_analyzed_access_never_counts_checked(tmp_path: Path, missi
                 elif missing == "table":
                     scan["extra_info"]["Table"] = "memory.main.unrelated"
                 elif missing == "predicate":
-                    scan["extra_info"]["Filters"] = "k='another-key'"
+                    scan["extra_info"]["Filters"] = "(k = 'another-key')"
                 elif missing == "cardinality":
-                    scan["operator_cardinality"] = 0
+                    scan["intermediate_rows"] = 0
                 elif missing == "ambiguous":
-                    plan["children"].append(copy.deepcopy(scan))
+                    plan["operator"][0]["children"].append(copy.deepcopy(scan))
                 elif missing == "depth":
+                    wrapped: dict[str, Any] = plan["operator"][0]
                     for _ in range(34):
-                        plan = {"children": [plan]}
+                        wrapped = {"children": [wrapped]}
+                    plan["operator"] = [wrapped]
                 payload = json.dumps(plan)
                 if missing == "malformed":
                     payload = "{not-json"
@@ -140,3 +142,34 @@ def test_oversized_recent_key_remains_unverifiable_without_fetching_it_whole(tmp
         report = probe_index_divergence(conn, sample=2, budget_seconds=30)
         assert report.complete and report.diverged == ()
         assert report.samples_checked == 0 and report.samples_unverifiable == 1
+
+
+def test_probe_full_scan_arm_executes_sequential_scan(tmp_path: Path):
+    """The full-scan comparison arm must never be rewritten back to an Index Scan."""
+    with duckdb.connect(str(tmp_path / "coverage.duckdb")) as conn:
+        conn.execute("CREATE TABLE probe_keys(k VARCHAR)")
+        conn.execute("INSERT INTO probe_keys SELECT 'key-'||i FROM range(10000) t(i)")
+        conn.execute("CREATE INDEX intended ON probe_keys(k)")
+        scan_types: list[str | None] = []
+
+        class RecordingConnection:
+            def execute(self, sql, params=None):
+                if "COALESCE(SUM(CASE WHEN" in sql and params is not None:
+                    explained = conn.execute("EXPLAIN (ANALYZE,FORMAT JSON) " + sql, params)
+                    row = explained.fetchone()
+                    assert row is not None
+                    plan = json.loads(row[1])
+                    stack = list(plan.get("operator", []))
+                    while stack:
+                        node = stack.pop()
+                        if node.get("type") == "TABLE_SCAN":
+                            scan_types.append(node.get("extra_info", {}).get("Type"))
+                        stack.extend(node.get("children", []))
+                return conn.execute(sql, params) if params is not None else conn.execute(sql)
+
+        report = probe_index_divergence(
+            cast(Any, RecordingConnection()), sample=2, budget_seconds=30
+        )
+        assert report.complete and report.diverged == ()
+        assert report.samples_checked == 2
+        assert scan_types == ["Sequential Scan", "Sequential Scan"]

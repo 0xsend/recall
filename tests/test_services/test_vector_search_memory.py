@@ -33,7 +33,7 @@ def test_vector_search_bounds_wide_candidate_payloads(tmp_path: Path, kind: str)
         if kind == "message":
             conn.execute("""
                 INSERT INTO message_embeddings (message_id, content_embedding)
-                SELECT i::TEXT, list_transform(range(384), j ->
+                SELECT i::TEXT, list_transform(range(384), lambda j:
                     CASE WHEN j = 0 THEN 1.0 WHEN j = 1 THEN i::FLOAT ELSE 0.0 END)
                 FROM range(8192) r(i)
             """)
@@ -45,7 +45,7 @@ def test_vector_search_bounds_wide_candidate_payloads(tmp_path: Path, kind: str)
             """)
             conn.execute("""
                 INSERT INTO tool_call_embeddings (tool_call_id, bash_embedding)
-                SELECT i::TEXT, list_transform(range(384), j ->
+                SELECT i::TEXT, list_transform(range(384), lambda j:
                     CASE WHEN j = 0 THEN 1.0 WHEN j = 1 THEN i::FLOAT ELSE 0.0 END)
                 FROM range(8192) r(i)
             """)
@@ -85,7 +85,7 @@ def test_vector_search_bounds_vectors_during_identity_joins(tmp_path: Path, kind
         if kind == "message":
             conn.execute("""
                 INSERT INTO message_embeddings (message_id, content_embedding)
-                SELECT i::TEXT, list_transform(range(384), j ->
+                SELECT i::TEXT, list_transform(range(384), lambda j:
                     CASE WHEN j = 0 THEN 1.0 WHEN j = 1 THEN i::FLOAT ELSE 0.0 END)
                 FROM range(32768) r(i)
             """)
@@ -96,7 +96,7 @@ def test_vector_search_bounds_vectors_during_identity_joins(tmp_path: Path, kind
             """)
             conn.execute("""
                 INSERT INTO tool_call_embeddings (tool_call_id, bash_embedding)
-                SELECT i::TEXT, list_transform(range(384), j ->
+                SELECT i::TEXT, list_transform(range(384), lambda j:
                     CASE WHEN j = 0 THEN 1.0 WHEN j = 1 THEN i::FLOAT ELSE 0.0 END)
                 FROM range(32768) r(i)
             """)
@@ -160,7 +160,7 @@ def test_vector_search_filtered_per_session_respects_memory_bound(
         if kind == "message":
             conn.execute("""
                 INSERT INTO message_embeddings (message_id, content_embedding)
-                SELECT i::TEXT, list_transform(range(384), j ->
+                SELECT i::TEXT, list_transform(range(384), lambda j:
                     CASE WHEN j = 0 THEN 1.0 WHEN j = 1 THEN (i::FLOAT / 10.0) ELSE 0.0 END)
                 FROM range(8192) r(i)
             """)
@@ -173,7 +173,7 @@ def test_vector_search_filtered_per_session_respects_memory_bound(
             """)
             conn.execute("""
                 INSERT INTO tool_call_embeddings (tool_call_id, bash_embedding)
-                SELECT i::TEXT, list_transform(range(384), j ->
+                SELECT i::TEXT, list_transform(range(384), lambda j:
                     CASE WHEN j = 0 THEN 1.0 WHEN j = 1 THEN (i::FLOAT / 10.0) ELSE 0.0 END)
                 FROM range(8192) r(i)
             """)

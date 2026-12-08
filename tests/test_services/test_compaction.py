@@ -135,7 +135,9 @@ def _config_with_fts_backend(
 
 def _connect_schema(config: AppConfig) -> duckdb.DuckDBPyConnection:
     config.data_dir.mkdir(parents=True, exist_ok=True)
-    conn = _native.duckdb_connect(str(config.db_path))
+    conn = _native.duckdb_connect(
+        str(config.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    )
     ensure_schema(conn, embed_dim=config.embedding.dimensions)
     return conn
 
@@ -395,7 +397,7 @@ def test_estimate_bloat_ratio_detects_insert_or_replace_churn(
             """
             INSERT INTO tool_call_embeddings
             SELECT 'tc' || i,
-                   list_transform(range(0, 32), x -> (random() + i)::FLOAT)::FLOAT[32]
+                   list_transform(range(0, 32), lambda x: (random() + i)::FLOAT)::FLOAT[32]
             FROM range(0, 30000) t(i)
             """
         )
@@ -450,7 +452,7 @@ def test_estimate_bloat_ratio_excludes_checkpoint_free_blocks(
             """
             INSERT INTO tool_call_embeddings
             SELECT 'tc' || i,
-                   list_transform(range(0, 128), x -> (random() + i)::FLOAT)::FLOAT[128]
+                   list_transform(range(0, 128), lambda x: (random() + i)::FLOAT)::FLOAT[128]
             FROM range(0, 60000) t(i)
             """
         )
@@ -916,7 +918,7 @@ def test_compaction_rejects_roaring_candidate_before_publication(
         conn.execute("CREATE TABLE historical(id VARCHAR PRIMARY KEY, v FLOAT[384])")
         conn.execute(
             "INSERT INTO historical SELECT md5(i::VARCHAR), list_transform(range(384), "
-            "j -> CASE WHEN i%4=0 THEN NULL::FLOAT ELSE .25::FLOAT END)::FLOAT[384] "
+            "lambda j: CASE WHEN i%4=0 THEN NULL::FLOAT ELSE .25::FLOAT END)::FLOAT[384] "
             "FROM range(2000)t(i)"
         )
         conn.execute("CHECKPOINT")

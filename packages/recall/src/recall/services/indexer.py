@@ -54,6 +54,7 @@ from recall.db import (
     insert_tool_call_embeddings,
     insert_tool_calls,
 )
+from recall.db.connection import batched_read_batches, registered_relation
 from recall.db.fatal import is_fatal_db_invalidation
 from recall.db.fts_sidecar import ensure_sidecar
 from recall.db.fts_sidecar_stage import KeywordStage, KeywordTurn, OwnedKeywordTurn, Publication
@@ -2072,18 +2073,18 @@ def _iter_prefix_messages(
             yield from (_PrefixMessage._make(row[:9]) for row in snapshot.rows.message_rows)
         return
     # Read identities and state in one statement: executing another statement
-    # on this connection would truncate an active relation's result stream.
+    # on this connection would truncate an active result stream.
     # Keep the caller's transaction and fetch payloads in bounded batches.
-    with closing(
-        conn.sql(
-            """SELECT m.id, m.session_id, m.idx, s.role, s.content, s.thinking,
-                      s.timestamp, s.has_thinking, m.agent_id
-               FROM messages m JOIN message_state s ON s.message_id = m.id
-               WHERE m.session_id = ? ORDER BY m.idx""",
-            params=[session_id],
-        )
-    ) as messages:
-        while group := messages.fetchmany(_PREFIX_BATCH_ROWS):
+    with batched_read_batches(
+        conn,
+        """SELECT m.id, m.session_id, m.idx, s.role, s.content, s.thinking,
+                  s.timestamp, s.has_thinking, m.agent_id
+           FROM messages m JOIN message_state s ON s.message_id = m.id
+           WHERE m.session_id = ? ORDER BY m.idx""",
+        [session_id],
+        _PREFIX_BATCH_ROWS,
+    ) as batches:
+        for group in batches:
             yield from (_PrefixMessage(*row) for row in group)
 
 
@@ -2097,15 +2098,15 @@ def _iter_prefix_tool_calls(
         if snapshot.rows is not None:
             yield from (_PrefixToolCall._make(row[:10]) for row in snapshot.rows.tool_call_rows)
         return
-    with closing(
-        conn.sql(
-            """SELECT id, session_id, message_id, idx, tool_name, tool_input,
-                  bash_command, bash_base, bash_sub, is_compound
-           FROM tool_calls WHERE session_id = ? ORDER BY idx""",
-            params=[session_id],
-        )
-    ) as calls:
-        while group := calls.fetchmany(_PREFIX_BATCH_ROWS):
+    with batched_read_batches(
+        conn,
+        """SELECT id, session_id, message_id, idx, tool_name, tool_input,
+              bash_command, bash_base, bash_sub, is_compound
+       FROM tool_calls WHERE session_id = ? ORDER BY idx""",
+        [session_id],
+        _PREFIX_BATCH_ROWS,
+    ) as batches:
+        for group in batches:
             yield from (_PrefixToolCall(*row) for row in group)
 
 
@@ -3011,11 +3012,12 @@ def _update_message_states(
         ]
     )
     for batch in batched(updates, 256):
-        # DuckDB 1.5.5 replaces a full row when UPDATE names an indexed column,
-        # even if that column keeps its value. Cohort exact masks so unchanged
-        # has_thinking and payload columns create no durable index or column work.
-        # Remove masks only when test_rewrite_updates_only_changed_columns_and_
-        # preserves_related_rows passes without them on every supported runtime.
+        # DuckDB 1.5.5 replaced a full row when UPDATE named an indexed column,
+        # even if that column kept its value. Retain exact changed-column masks
+        # so unchanged has_thinking and payload columns avoid unnecessary index
+        # or column work. Remove masks only when
+        # test_rewrite_updates_only_changed_columns_and_preserves_related_rows
+        # passes without them on every supported runtime.
         cohorts: dict[int, list[_MessageStateUpdate]] = {}
         for update in batch:
             cohorts.setdefault(update["changed_columns"], []).append(update)
@@ -3026,8 +3028,7 @@ def _update_message_states(
             table = pa.Table.from_pylist(cohort, schema=schema)
             # Explicit registration keeps the relation scoped to this connection,
             # including when a caller wraps it for fault injection or diagnostics.
-            conn.register("_recall_message_updates", table)
-            try:
+            with registered_relation(conn, "_recall_message_updates", table):
                 assignments = _update_assignments(
                     changed_columns, _MESSAGE_STATE_UPDATE_ASSIGNMENTS
                 )
@@ -3039,13 +3040,10 @@ def _update_message_states(
                 WHERE message_state.message_id = incoming.message_id
                 """
                 )
-            finally:
-                conn.unregister("_recall_message_updates")
         agent_updates = [update for update in batch if update["agent_changed"]]
         if agent_updates:
             table = pa.Table.from_pylist(agent_updates, schema=schema)
-            conn.register("_recall_message_updates", table)
-            try:
+            with registered_relation(conn, "_recall_message_updates", table):
                 conn.execute(
                     """
                 UPDATE messages
@@ -3054,8 +3052,6 @@ def _update_message_states(
                 WHERE messages.id = incoming.message_id
                 """
                 )
-            finally:
-                conn.unregister("_recall_message_updates")
 
 
 def _upsert_messages(
@@ -3302,8 +3298,7 @@ def _update_tool_calls(
                 ],
                 schema=schema,
             )
-            conn.register("_recall_tool_updates", table)
-            try:
+            with registered_relation(conn, "_recall_tool_updates", table):
                 assignments = _update_assignments(changed_columns, _TOOL_CALL_UPDATE_ASSIGNMENTS)
                 conn.execute(
                     f"""
@@ -3313,8 +3308,6 @@ def _update_tool_calls(
                 WHERE tool_calls.id = incoming.id
                 """,
                 )
-            finally:
-                conn.unregister("_recall_tool_updates")
 
 
 def _stage_tool_calls(stage: KeywordStage, tool_calls: Iterable[ToolCall]) -> None:

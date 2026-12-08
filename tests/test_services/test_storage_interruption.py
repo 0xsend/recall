@@ -83,7 +83,9 @@ def test_storage_interruption_resumes_original_backup(
     monkeypatch.setenv("RECALL_DATA_DIR", str(data))
     monkeypatch.setenv("RECALL_CONFIG_PATH", str(config_file))
     cfg = AppConfig.load()
-    with _native.duckdb_connect(str(cfg.db_path)) as conn:
+    with _native.duckdb_connect(
+        str(cfg.db_path), config={"storage_compatibility_version": "v1.0.0"}
+    ) as conn:
         conn.execute("CREATE TABLE owned_marker AS SELECT 73 AS value")
     set_paused(cfg, True)
     child = subprocess.run(

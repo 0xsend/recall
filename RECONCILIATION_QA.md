@@ -312,7 +312,7 @@ new engine syntax does not by itself retire bounds or recovery guards.
 
 ## Storage modernization lifecycle
 
-The selected new-file target is fixed `v1.2.0` under DuckDB `1.5.5`; existing formats
+The selected new-file target is fixed `v1.2.0` under DuckDB `2.0.1`; existing formats
 change only through explicit backed-up maintenance. Test legacy ordinary-open
 preservation, durable job/attempt state, persisted header identity, interruption
 before/after conversion, same-scope/original-backup resume, separate-copy rollback,

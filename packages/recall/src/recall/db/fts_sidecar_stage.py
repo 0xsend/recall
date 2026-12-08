@@ -28,6 +28,7 @@ from recall.core import telemetry
 from recall.core.failure_observation import FailureObserver
 from recall.core.telemetry import Span, Stage
 from recall.db import fts_sidecar
+from recall.db.connection import finish_pending_result, is_aborted_transaction_error
 from recall.db.fts_sidecar import (
     FtsSidecarUnavailableError,
     KeywordIndexFailure,
@@ -335,16 +336,17 @@ def _registered(
 ) -> Generator[None, None, None]:
     """Expose columns to one statement as a registered Arrow table.
 
-    DuckDB 1.5.5 searches for an absent optional `pandas` for every bound
-    non-NULL parameter value, list elements included; a registered table is
-    read without per-value Python conversion (REQ-RECON-027).
+    A registered table is read without per-value Python parameter conversion
+    (REQ-RECON-027).
     """
     import pyarrow as pa
 
     def register(conn: duckdb.DuckDBPyConnection) -> None:
+        finish_pending_result(conn)
         conn.register(name, pa.table(columns))
 
     def unregister(conn: duckdb.DuckDBPyConnection) -> None:
+        finish_pending_result(conn)
         conn.unregister(name)
 
     unit.call("keyword:register", register)
@@ -354,6 +356,11 @@ def _registered(
         unit.observe(primary, "keyword:registered_statement")
         try:
             unit.cleanup_call("keyword:unregister", unregister)
+        except duckdb.TransactionException as cleanup:
+            if not is_aborted_transaction_error(cleanup):
+                raise BaseExceptionGroup(
+                    "statement and unregister failed", [primary, cleanup]
+                ) from None
         except BaseException as cleanup:
             raise BaseExceptionGroup(
                 "statement and unregister failed", [primary, cleanup]

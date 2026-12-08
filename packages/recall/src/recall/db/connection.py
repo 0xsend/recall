@@ -5,13 +5,13 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Any, TextIO, cast
 from weakref import WeakKeyDictionary
 
 import duckdb
@@ -77,6 +77,90 @@ def storage_version(conn: duckdb.DuckDBPyConnection) -> str | None:
     ).fetchone()
     assert row is not None
     return str(row[0]) if row[0] is not None else None
+
+
+def is_aborted_transaction_error(err: duckdb.TransactionException) -> bool:
+    """Return True when DuckDB rejected an operation because the transaction is aborted."""
+    message = str(err)
+    return "Current transaction is aborted" in message or "please ROLLBACK" in message
+
+
+def is_no_active_transaction_error(err: duckdb.TransactionException) -> bool:
+    """Return True when DuckDB reports no transaction is active to roll back."""
+    return "no transaction is active" in str(err)
+
+
+def finish_pending_result(conn: duckdb.DuckDBPyConnection) -> None:
+    """Drain any unfinished prior result on conn without aborting an open write transaction."""
+    complete = getattr(conn, "complete", None)
+    if callable(complete):
+        complete()
+
+
+def _abort_pending_result(conn: duckdb.DuckDBPyConnection) -> None:
+    """Cancel any remaining rows of an active read-only result stream on conn."""
+    abort = getattr(conn, "abort", None)
+    if callable(abort):
+        abort()
+
+
+def _run_cleanup_preserving_primary(
+    cleanup: Callable[[], None], *, primary_error: BaseException | None
+) -> None:
+    """Run connection cleanup while preventing aborted-tx errors from masking primary_error."""
+    try:
+        cleanup()
+    except duckdb.TransactionException as err:
+        if primary_error is not None and is_aborted_transaction_error(err):
+            return
+        raise
+
+
+@contextmanager
+def registered_relation(
+    conn: duckdb.DuckDBPyConnection, name: str, relation: object
+) -> Generator[None, None, None]:
+    """Expose relation as a temporary DuckDB view on conn with aborted-tx-safe cleanup."""
+    finish_pending_result(conn)
+    conn.register(name, relation)
+    primary: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+
+        def _unregister() -> None:
+            finish_pending_result(conn)
+            conn.unregister(name)
+
+        _run_cleanup_preserving_primary(_unregister, primary_error=primary)
+
+
+@contextmanager
+def batched_read_batches(
+    conn: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: Sequence[object],
+    batch_size: int,
+) -> Generator[Iterator[list[tuple[Any, ...]]], None, None]:
+    """Stream a read-only SELECT in bounded batches and cancel any unread tail on exit."""
+    assert batch_size > 0
+    result = conn.execute(sql, list(params))
+
+    def _batches() -> Iterator[list[tuple[Any, ...]]]:
+        while group := result.fetchmany(batch_size):
+            yield group
+
+    primary: BaseException | None = None
+    try:
+        yield _batches()
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        _run_cleanup_preserving_primary(lambda: _abort_pending_result(conn), primary_error=primary)
 
 
 def storage_upgrade_needed(current: str | None, target: str = STORAGE_VERSION) -> bool:
@@ -231,6 +315,13 @@ def _apply_runtime_pragmas(conn: duckdb.DuckDBPyConnection, config: AppConfig) -
     if row[0] != str(spill_path):
         conn.execute(f"SET temp_directory = '{_sql_string_literal(spill_path)}'")
     conn.execute(f"SET wal_autocheckpoint = '{_WAL_AUTOCHECKPOINT}'")
+    # DuckDB 2.0 defaults to ALL_ERRORS_INVALIDATE_TRANSACTION, which aborts an
+    # open read snapshot on BinderException/CatalogException when degrading on
+    # an older schema. Preserve pre-execution bind errors without aborting
+    # transactions while keeping all execution errors transaction-aborting.
+    conn.execute(
+        "SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'"
+    )
 
 
 class RecallLockError(RuntimeError):

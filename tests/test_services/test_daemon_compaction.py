@@ -10,6 +10,7 @@ import pytest
 import recall.services.daemon as daemon_module
 from recall import _native
 from recall.core.config import DEFAULT_COMPACTION_BLOAT_THRESHOLD, AppConfig, CompactionConfig
+from recall.db.connection import STORAGE_VERSION
 from recall.db.schema import ensure_schema
 from recall.services.compaction import CompactionError, estimate_bloat_ratio
 from recall.services.rpc_server import RpcServer
@@ -49,7 +50,9 @@ def _config(
 
 def _connect_schema(config: AppConfig) -> duckdb.DuckDBPyConnection:
     config.data_dir.mkdir(parents=True, exist_ok=True)
-    conn = _native.duckdb_connect(str(config.db_path))
+    conn = _native.duckdb_connect(
+        str(config.db_path), config={"storage_compatibility_version": STORAGE_VERSION}
+    )
     ensure_schema(conn, embed_dim=config.embedding.dimensions)
     return conn
 
@@ -85,7 +88,7 @@ def _seed_single_row_group(config: AppConfig) -> None:
             INSERT INTO tool_call_embeddings
             SELECT 'tc' || i,
                    list_transform(
-                       range(0, {_EMBEDDING_DIMENSIONS}), x -> (random() + i)::FLOAT
+                       range(0, {_EMBEDDING_DIMENSIONS}), lambda x: (random() + i)::FLOAT
                    )::FLOAT[{_EMBEDDING_DIMENSIONS}]
             FROM range(0, {_SINGLE_ROW_GROUP_ROWS}) t(i)
             """

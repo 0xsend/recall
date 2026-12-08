@@ -244,10 +244,11 @@ class _DivergingConnection:
     """Wrap a real connection; make the forced-sequential arm disagree for one key.
 
     The probe's two arms are `WHERE col = ?` (index-eligible) and
-    `WHERE (col || '') = ?` (sequential). Real DuckDB keeps them equal; this
-    wrapper adds `extra` rows to the sequential answer for `diverged_key` on
-    `diverged_column`, which is exactly what the incident's file reported
-    (1790 via index vs 1797 via full scan for one git_repo).
+    `SUM(CASE WHEN col = ? THEN 1 ELSE 0 END)` (forced sequential). Real DuckDB
+    keeps them equal; this wrapper adds `extra` rows to the sequential answer
+    for `diverged_key` on `diverged_column`, which is exactly what the
+    incident's file reported (1790 via index vs 1797 via full scan for one
+    git_repo).
     """
 
     def __init__(
@@ -267,7 +268,7 @@ class _DivergingConnection:
         cursor = (
             self._inner.execute(sql, params) if params is not None else self._inner.execute(sql)
         )
-        sequential_arm = f"(\"{self._column}\" || '') = ?" in sql
+        sequential_arm = f'CASE WHEN "{self._column}" = ? THEN 1 ELSE 0 END' in sql
         if sequential_arm and params is not None and list(params) == [self._key]:
             row = cursor.fetchone()
             assert row is not None

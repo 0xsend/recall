@@ -112,6 +112,10 @@ class _PreparedManualCompletion:
     candidate: Path | None
 
 
+class _DiagnoseHeldWal(Exception):
+    """Non-empty WAL holds an interrupted repair; diagnose on a copy before write open."""
+
+
 class ManualRepair(RepairProtocol):
     """The constructor declares manual intent; execute owns its complete offline realm."""
 
@@ -417,14 +421,35 @@ class ManualRepair(RepairProtocol):
 
     def _open(self) -> duckdb.DuckDBPyConnection:
         assert self._owner is not None
+        wal = Path(str(self.config.db_path) + ".wal")
+
+        def precheck_admission(lease: DbLease, version: int | None) -> None:
+            # Diagnose a non-empty WAL on a copy before opening the live
+            # database read-write when the WAL holds an interrupted repair;
+            # ordinary idle crash WALs and pre-fence schemas open normally.
+            if (
+                version is not None
+                and version >= FENCE_VERSION
+                and wal.is_file()
+                and wal.stat().st_size > 0
+                and lease.call("manual:wal_probe_state", load_repair_row).phase == "running"
+            ):
+                raise _DiagnoseHeldWal
+            self._admit(lease, version)
+
         try:
             return connect_owned(
-                self.config, lifetime=self._owner, admission=self._admit, lenient_schema=True
+                self.config,
+                lifetime=self._owner,
+                admission=precheck_admission,
+                lenient_schema=True,
             )
+        except _DiagnoseHeldWal:
+            return self._open_from_diagnosed_wal()
         except duckdb.IOException as error:
             if is_lock_conflict(error):
                 raise
-            if not Path(str(self.config.db_path) + ".wal").exists():
+            if not wal.exists():
                 raise
             return self._open_from_diagnosed_wal()
 

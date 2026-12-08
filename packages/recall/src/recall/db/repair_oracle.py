@@ -90,7 +90,7 @@ class OracleReference(_Model):
 class OracleColumn(_Model):
     name: str
     data_type: str
-    encoding: Literal["text", "blob", "float", "double", "array", "scalar"]
+    encoding: Literal["text", "blob", "float", "double", "array", "list", "scalar"]
 
 
 class OracleTable(_Model):
@@ -138,30 +138,57 @@ class OracleManifest(_Model):
 
 
 NATIVE_KEYWORD_SCHEMAS = frozenset({"fts_main_message_state", "fts_main_tool_calls"})
-NATIVE_KEYWORD_COLUMNS = {
-    "dict": (("termid", "BIGINT"), ("term", "VARCHAR"), ("df", "BIGINT")),
-    "docs": (("docid", "BIGINT"), ("name", "VARCHAR"), ("len", "BIGINT")),
-    "fields": (("fieldid", "BIGINT"), ("field", "VARCHAR")),
-    "stats": (("num_docs", "BIGINT"), ("avgdl", "DOUBLE")),
-    "stopwords": (("sw", "VARCHAR"),),
-    "terms": (("docid", "BIGINT"), ("fieldid", "BIGINT"), ("termid", "BIGINT")),
+# Exact allowed column tuples for each managed FTS shadow table: both the
+# legacy DuckDB 1.5.5 layout (still present on upgraded databases until rebuilt)
+# and the DuckDB 2.0.1 layout.
+NATIVE_KEYWORD_COLUMN_VARIANTS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
+    "dict": ((("termid", "BIGINT"), ("term", "VARCHAR"), ("df", "BIGINT")),),
+    "docs": (
+        (("docid", "BIGINT"), ("name", "VARCHAR"), ("len", "BIGINT")),
+        (
+            ("docid", "BIGINT"),
+            ("name", "VARCHAR"),
+            ("len", "BIGINT"),
+            ("field_lens", "BIGINT[]"),
+        ),
+    ),
+    "fields": ((("fieldid", "BIGINT"), ("field", "VARCHAR")),),
+    "stats": (
+        (("num_docs", "BIGINT"), ("avgdl", "DOUBLE")),
+        (
+            ("num_docs", "BIGINT"),
+            ("avgdl", "DOUBLE"),
+            ("avg_field_lens", "DOUBLE[]"),
+            ("total_len", "HUGEINT"),
+            ("total_field_lens", "HUGEINT[]"),
+        ),
+    ),
+    "stopwords": ((("sw", "VARCHAR"),),),
+    "terms": (
+        (("docid", "BIGINT"), ("fieldid", "BIGINT"), ("termid", "BIGINT")),
+        (("termid", "BIGINT"), ("docid", "BIGINT"), ("fieldid", "INTEGER")),
+    ),
 }
-NATIVE_KEYWORD_TABLES_MAX = 2 * len(NATIVE_KEYWORD_COLUMNS)
+NATIVE_KEYWORD_TABLES_MAX = 2 * len(NATIVE_KEYWORD_COLUMN_VARIANTS)
+NATIVE_KEYWORD_MACROS_MAX = 6
+LIST_ITEMS_MAX = 4096
 
 
 def managed_native_keyword_table(table: OracleTable) -> bool:
-    columns = NATIVE_KEYWORD_COLUMNS.get(table.name)
-    if table.schema_name not in NATIVE_KEYWORD_SCHEMAS or columns is None:
+    variants = NATIVE_KEYWORD_COLUMN_VARIANTS.get(table.name)
+    if table.schema_name not in NATIVE_KEYWORD_SCHEMAS or variants is None:
         return False
-    definitions = ", ".join(
-        ('"name"' if name == "name" else name) + " " + data_type for name, data_type in columns
-    )
-    expected_ddl = f"CREATE TABLE {table.schema_name}.{table.name}({definitions});"
-    return (
-        table.ddl == expected_ddl
-        and tuple((column.name, column.data_type) for column in table.columns) == columns
-        and not table.excluded_columns
-    )
+    actual_columns = tuple((column.name, column.data_type) for column in table.columns)
+    if table.excluded_columns:
+        return False
+    for columns in variants:
+        definitions = ", ".join(
+            ('"name"' if name == "name" else name) + " " + data_type for name, data_type in columns
+        )
+        expected_ddl = f"CREATE TABLE {table.schema_name}.{table.name}({definitions});"
+        if table.ddl == expected_ddl and actual_columns == columns:
+            return True
+    return False
 
 
 class KeywordScope(_Model):
@@ -177,7 +204,7 @@ class KeywordScope(_Model):
 
 class NativeKeywordMacro(_Model):
     schema_name: Literal["fts_main_message_state", "fts_main_tool_calls"]
-    name: Literal["match_bm25", "tokenize"]
+    name: Literal["analyze_text", "match_bm25", "tokenize"]
     parameters: tuple[str, ...] = Field(max_length=16)
     definition: str = Field(max_length=64 * 1024)
 
@@ -188,8 +215,8 @@ def native_keyword_macros(conn: duckdb.DuckDBPyConnection) -> tuple[NativeKeywor
         "WHERE database_name=current_database() "
         "AND schema_name IN ('fts_main_message_state','fts_main_tool_calls') "
         "ORDER BY schema_name,function_name"
-    ).fetchmany(5)
-    if len(rows) > 4:
+    ).fetchmany(NATIVE_KEYWORD_MACROS_MAX + 1)
+    if len(rows) > NATIVE_KEYWORD_MACROS_MAX:
         raise OracleUnavailable("native keyword macro catalog exceeds its bound")
     return tuple(
         NativeKeywordMacro.model_validate(
@@ -214,7 +241,9 @@ class PublicationOracle(KeywordScope):
     native_keywords: tuple[OracleTable, ...] = Field(
         default=(), max_length=NATIVE_KEYWORD_TABLES_MAX
     )
-    native_macros: tuple[NativeKeywordMacro, ...] = Field(default=(), max_length=4)
+    native_macros: tuple[NativeKeywordMacro, ...] = Field(
+        default=(), max_length=NATIVE_KEYWORD_MACROS_MAX
+    )
 
     @property
     def keyword_generation(self) -> str:
@@ -257,7 +286,9 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _encoding(data_type: str) -> Literal["text", "blob", "float", "double", "array", "scalar"]:
+def _encoding(
+    data_type: str, *, schema_name: str = "main"
+) -> Literal["text", "blob", "float", "double", "array", "list", "scalar"]:
     if data_type in {"VARCHAR", "JSON"}:
         return "text"
     if data_type == "BLOB":
@@ -269,6 +300,8 @@ def _encoding(data_type: str) -> Literal["text", "blob", "float", "double", "arr
         and int(data_type.split("[")[1][:-1]) <= 4096
     ):
         return "array"
+    if schema_name in NATIVE_KEYWORD_SCHEMAS and data_type in {"BIGINT[]", "HUGEINT[]", "DOUBLE[]"}:
+        return "list"
     if data_type in {
         "BOOLEAN",
         "TINYINT",
@@ -343,7 +376,7 @@ def _catalog(
                 name=name,
                 ddl=ddl,
                 columns=tuple(
-                    OracleColumn(name=n, data_type=t, encoding=_encoding(t))
+                    OracleColumn(name=n, data_type=t, encoding=_encoding(t, schema_name=schema))
                     for n, t in columns
                     if n not in excluded
                 ),
@@ -371,6 +404,27 @@ def _array(value: list[float | None], data_type: str) -> bytes:
     return FRAME.pack(len(value)) + b"".join(
         b"\x00" if item is None else b"\x01" + struct.pack(code, item) for item in value
     )
+
+
+def _list(value: list[object], data_type: str) -> bytes:
+    if len(value) > LIST_ITEMS_MAX:
+        raise OracleUnavailable(f"list column {data_type} exceeds oracle bound")
+    parts = [FRAME.pack(len(value))]
+    for item in value:
+        if item is None:
+            parts.append(b"\x00")
+        elif data_type == "BIGINT[]":
+            assert isinstance(item, int) and not isinstance(item, bool)
+            parts.append(b"\x01" + struct.pack(">q", item))
+        elif data_type == "HUGEINT[]":
+            assert isinstance(item, int) and not isinstance(item, bool)
+            parts.append(b"\x01" + item.to_bytes(16, "big", signed=True))
+        elif data_type == "DOUBLE[]":
+            assert isinstance(item, (int, float)) and not isinstance(item, bool)
+            parts.append(b"\x01" + struct.pack(">d", float(item)))
+        else:
+            raise OracleUnavailable(f"unsupported exact-content list type: {data_type}")
+    return b"".join(parts)
 
 
 def _write_row(
@@ -418,6 +472,9 @@ def _write_row(
         elif column.encoding == "array":
             assert isinstance(value, (list, tuple))
             _field(stream, _array(list(value), column.data_type))
+        elif column.encoding == "list":
+            assert isinstance(value, (list, tuple))
+            _field(stream, _list(list(value), column.data_type))
         else:
             assert isinstance(value, str)
             _field(stream, value.encode())
@@ -444,7 +501,7 @@ def _capture_table(
                     f"row(octet_length({raw}), CASE WHEN octet_length({raw}) <= "
                     f"{INLINE_CELL_BYTES} THEN {raw} END)"
                 )
-            elif column.encoding in {"float", "double", "array"}:
+            elif column.encoding in {"float", "double", "array", "list"}:
                 expressions.append(quoted)
             else:
                 expressions.append(f"CAST({quoted} AS VARCHAR)")
@@ -1039,8 +1096,16 @@ def require_managed_native_namespace(conn) -> None:
                 "custom table in a native keyword namespace requires matched restore"
             )
     for schema in sorted(NATIVE_KEYWORD_SCHEMAS):
+        if conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM duckdb_views() "
+            "WHERE database_name=current_database() AND schema_name=? "
+            "AND view_name!='index_metadata')",
+            [schema],
+        ).fetchone() != (False,):
+            raise OracleUnavailable(
+                "custom view_name in a native keyword namespace requires matched restore"
+            )
         for catalog, column in (
-            ("duckdb_views()", "view_name"),
             ("duckdb_sequences()", "sequence_name"),
             ("duckdb_types()", "type_name"),
         ):
@@ -1055,7 +1120,10 @@ def require_managed_native_namespace(conn) -> None:
         if conn.execute(
             "SELECT EXISTS(SELECT 1 FROM duckdb_functions() "
             "WHERE database_name=current_database() AND schema_name=? "
-            "AND (function_type!='macro' OR function_name NOT IN ('match_bm25','tokenize')))",
+            "AND NOT ("
+            "(function_type='macro' AND function_name IN ('match_bm25','tokenize')) "
+            "OR (function_type='table_macro' AND function_name='analyze_text')"
+            "))",
             [schema],
         ).fetchone() != (False,):
             raise OracleUnavailable(
