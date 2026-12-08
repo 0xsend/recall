@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import importlib
 import json
+import time
 from typing import Any, cast
 
 import duckdb
@@ -100,13 +102,62 @@ def test_wait_frames_arrive_before_result_and_release_on_idle(monkeypatch, mode)
     asyncio.run(scenario())
 
 
+class _VirtualClockLoop(asyncio.SelectorEventLoop):
+    """Event loop driven by a virtual monotonic clock shared with rpc_server.
+
+    Every asyncio timer (including unpatched helpers) schedules against this
+    loop's clock, so virtual time advances deterministically to the next timer
+    without real wall-clock waits or host scheduling jitter.
+    """
+
+    def __init__(self) -> None:
+        self._clock = 0.0
+        super().__init__()
+
+    def time(self) -> float:
+        return self._clock
+
+    def _run_once(self) -> None:
+        base: Any = self
+        if not base._ready:
+            while base._scheduled and base._scheduled[0]._cancelled:
+                heapq.heappop(base._scheduled)
+            if base._scheduled:
+                self._clock = max(self._clock, base._scheduled[0]._when)
+        cast(Any, super())._run_once()
+
+
+class _LoopClockProxy:
+    def __init__(self, loop: _VirtualClockLoop) -> None:
+        self._loop = loop
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return self._loop.time()
+
+
 @pytest.mark.parametrize("slow", [False, True])
 def test_preference_cap_includes_advisory_backpressure(monkeypatch, slow):
+    search_mod = importlib.import_module("recall.services.search")
+    search_request_mod = importlib.import_module("recall.services.search_request")
     monkeypatch.setattr(rpc, "_SEARCH_ENRICHMENT_WAIT_SECONDS", 0.02)
+    monkeypatch.setattr(search_mod, "resolve_search_mode_on", lambda _lease, mode: mode)
+    monkeypatch.setattr(search_mod, "search_on", lambda _lease, **_kwargs: [])
 
     async def scenario():
+        loop = cast(_VirtualClockLoop, asyncio.get_running_loop())
+        clock_proxy = _LoopClockProxy(loop)
+        monkeypatch.setattr(rpc, "time", clock_proxy)
+        monkeypatch.setattr(search_request_mod, "time", clock_proxy)
         server = RpcServer()
         prepared(monkeypatch, server)
+
+        async def immediate_readonly(fn: Any) -> Any:
+            return fn(None)
+
+        monkeypatch.setattr(server, "_run_readonly_on", immediate_readonly)
         server._background_enrichment_idle.clear()
         writer = Writer()
         writer.slow = slow
@@ -116,12 +167,13 @@ def test_preference_cap_includes_advisory_backpressure(monkeypatch, slow):
             waiting, released = [frame["params"] for frame in writer.frames[:2]]
             assert waiting["preference_limit_ms"] == 20
             assert released["reason"] == "preference_elapsed"
-            assert 20 <= released["wait_ms"] < 100
+            assert released["wait_ms"] == 20
+            assert loop.time() == pytest.approx(0.07 if slow else 0.02)
             assert writer.frames[-1]["result"] == []
         finally:
             await server.stop()
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=_VirtualClockLoop)
 
 
 @pytest.mark.parametrize(
