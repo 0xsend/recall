@@ -1011,3 +1011,41 @@ def test_supersede_moved_apply_upgrades_schema_44_cleanly(tmp_path: Path) -> Non
         assert "s-v44-succ" not in _stored_pending(ro)
     finally:
         ro.close()
+
+
+def test_manual_rebuild_refuses_when_keyword_maintenance_marker_held(tmp_path: Path) -> None:
+    """`ManualRepair._open` with `ensure_schema=False` still enforces `keyword-maintenance.json`
+    before opening an existing database, leaving the database file byte-identical."""
+    import hashlib
+
+    from recall.core.keyword_maintenance import MARKER_NAME
+    from recall.services.manual_repair import ManualRepair
+    from recall.services.self_repair import DaemonStartupRefused
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "recall.duckdb"
+    conn = _native.duckdb_connect(str(db_path))
+    try:
+        ensure_schema(conn, embed_dim=4)
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+
+    before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    (data_dir / MARKER_NAME).write_text('{"state": "building"}\n', encoding="utf-8")
+
+    config = AppConfig(
+        data_dir=data_dir,
+        db_path=db_path,
+        lock_path=data_dir / "recall.lock",
+        config_path=tmp_path / "config.toml",
+        fts=FtsConfig(backend="duckdb"),
+        embedding=EmbeddingConfig(dimensions=4),
+        daemon=DaemonConfig(mode=DaemonMode.POLL),
+        cli=CliConfig(),
+    )
+    with pytest.raises((DaemonStartupRefused, RuntimeError), match="Keyword maintenance is held"):
+        ManualRepair(config).execute()
+
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_sha

@@ -593,11 +593,11 @@ def _connect(
     admission: Callable[[DbLease, int | None], None] | None = None,
     ensure_schema: bool = True,
 ) -> duckdb.DuckDBPyConnection:
-    if not ensure_schema and config.db_path.is_file():
-        return _open_database(config, lifetime=lifetime, admission=admission)
     from recall.core.keyword_maintenance import require_keyword_writes_enabled
 
     require_keyword_writes_enabled(config.data_dir)
+    if not ensure_schema and config.db_path.is_file():
+        return _open_database(config, lifetime=lifetime, admission=admission)
     create_private_dir(config.data_dir)
     if recreate:
         _backup_database(config.db_path)
