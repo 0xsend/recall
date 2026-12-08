@@ -14,7 +14,7 @@ import math
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -244,7 +244,7 @@ def track_pending_embeds(
     *,
     message_ids: Iterable[str] = (),
     tool_call_ids: Iterable[str] = (),
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Keep `session_pending_embeds` exact across mutations to the named IDs.
 
     Requires an active `TransactionCapability` so row mutations and count

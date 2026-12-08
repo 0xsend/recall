@@ -664,15 +664,19 @@ def test_schema_44_read_only_daemon_status_returns_null_pending_without_aborting
         daemon=DaemonConfig(mode=DaemonMode.POLL),
         cli=CliConfig(),
     )
-    ro = _native.duckdb_connect(str(db_path), read_only=True)
+    from recall.db.connection import connect_readonly
+    from recall.db.read_snapshot import read_snapshot
+
+    ro = connect_readonly(config)
     try:
-        ro.execute("BEGIN TRANSACTION READ ONLY")
-        try:
-            status = daemon_status(config, conn=ro)
+
+        def _read(active: duckdb.DuckDBPyConnection):
+            st = daemon_status(config, conn=active)
             # Transaction must remain usable after missing-table bind error.
-            assert ro.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
-        finally:
-            ro.execute("ROLLBACK")
+            assert active.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
+            return st
+
+        status = read_snapshot(ro, _read)
         assert status.embed_pending_eligible is None
         assert status.embed_pending_held is None
         assert status.embed_pending_measured_at is None
