@@ -962,6 +962,7 @@ class RpcServer:
         self._raw_turns_served = 0
         self._raw_served_at: deque[float] = deque(maxlen=_DRAIN_RATE_SAMPLES)
         self._raw_wakeup = asyncio.Event()
+        self._migration_check_needed = False
         self._inventory_wakeup = asyncio.Event()
         self._enrichment_lock = asyncio.Lock()
         self._status_count_lock = asyncio.Lock()
@@ -3618,6 +3619,7 @@ class RpcServer:
         from recall.services.coordinator import set_paused
 
         paused = set_paused(self._config, False)
+        self._migration_check_needed = True
         self._raw_wakeup.set()
         return {"paused": paused}
 
@@ -6080,8 +6082,10 @@ class RpcServer:
             begin_migration,
             begin_storage_migration,
             is_eligible,
+            maybe_complete_migration,
             migration_status,
         )
+        from recall.services.unsupported_diagnostics import reopen_unsupported_parks
 
         cfg = config or self._load_runtime_config()
         if self._shutdown_event.is_set():
@@ -6091,7 +6095,8 @@ class RpcServer:
         if not storage_pending and (is_paused(cfg) or not status.eligible):
             return
 
-        def _begin() -> None:
+        def _begin() -> int:
+            reopened = 0
             try:
 
                 def resume_storage(conn):
@@ -6105,18 +6110,28 @@ class RpcServer:
                     self._finish_storage_maintenance(cfg)
 
                 def begin_index(conn):
+                    nonlocal reopened
                     if not is_paused(cfg) and is_eligible(conn):
                         begin_migration(conn, cfg, observer=self._jobs)
+                        reopened = reopen_unsupported_parks(conn, time.time())
                         return True
                     return False
 
                 if self._database.call("index_migration_begin", begin_index):
                     self._finish_storage_maintenance(cfg)
+                    self._database.call(
+                        "index_migration_complete",
+                        lambda conn: maybe_complete_migration(conn, cfg, observer=self._jobs),
+                    )
             except Exception as err:
                 self._record_maintenance_failure(err)
                 raise
+            return reopened
 
-        await self._writer_call(_begin, "index migration begin")
+        reopened = await self._writer_call(_begin, "index migration begin")
+        if reopened:
+            logger.info("reopened %d unsupported parks for one reparse", reopened)
+            self._raw_wakeup.set()
 
     async def _run_storage_maintenance(self, *, expected_plan_id: str | None = None) -> None:
         """Run explicit storage maintenance through the existing writer/handle owner."""
@@ -6205,12 +6220,26 @@ class RpcServer:
             # run independently; a refused resume leaves normal reads available.
             try:
                 await self._maybe_begin_index_migration()
+            except RpcError as err:
+                if err.code == APP_LOCKED:
+                    self._migration_check_needed = True
+                logger.warning("index migration admission failed: %s", err)
             except Exception as err:
                 logger.warning("index migration admission failed: %s", err)
             while not self._shutdown_event.is_set():
                 self._raw_wakeup.clear()
                 worked = False
                 try:
+                    if self._migration_check_needed and not self._storage_maintenance_running():
+                        self._migration_check_needed = False
+                        try:
+                            await self._maybe_begin_index_migration()
+                        except RpcError as err:
+                            if err.code == APP_LOCKED:
+                                self._migration_check_needed = True
+                            logger.warning("index migration admission failed: %s", err)
+                        except Exception as err:
+                            logger.warning("index migration admission failed: %s", err)
                     worked = await self._serve_raw_turn()
                     repaired = await self._repair_keyword_batch()
                     worked = worked or repaired > 0

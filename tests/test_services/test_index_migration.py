@@ -19,6 +19,7 @@ from recall.db.source_files import SourceCatalog, SourceFile, SourceSignature, s
 from recall.parsers.antigravity_cli import AntigravityCliParser
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
+from recall.parsers.compressed import zstd
 from recall.parsers.grok import GrokParser
 from recall.parsers.kimi_code import KimiCodeParser
 from recall.parsers.pi_agent import PiAgentParser
@@ -271,7 +272,7 @@ def test_empty_captured_scope_cannot_complete_or_begin(
            SET phase = 'running', captured_count = 0, completed_count = 0
            WHERE singleton"""
     )
-    status = maybe_complete_migration(conn, observer=StandaloneLifetime())
+    status = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
     assert status.phase == "running"
     assert applied_version(conn) == 0
     with pytest.raises(RuntimeError, match="captured"):
@@ -575,6 +576,539 @@ def test_unsupported_settlement_survives_interrupt_and_resume(
     assert blocked_item.committed_generation == blocked_item.desired_generation
     assert blocked_item.committed_offset == blocked.stat().st_size
     assert _catalog_row(conn, supported_parser, supported).current is True
+
+
+_CODEX_RECORD = b'{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}\n'
+
+
+def _seed_limit_parked_migration(
+    config: AppConfig,
+    conn: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    leave_key_open: bool = True,
+) -> tuple[SessionParser, Path, SessionParser, Path, str]:
+    """Create a running migration with one supported source and one limit-parked Codex rollout."""
+    supported = _install_fixture(tmp_path, "claude_code/session1.jsonl", "supported.jsonl")
+    supported_parser = _parser_for(ClaudeCodeParser, supported)
+    _reconcile(supported_parser, supported, config, conn)
+    rollout = tmp_path / "codex" / "rollout-2026-08-18T09-39-09-0000.jsonl"
+    rollout.parent.mkdir(exist_ok=True)
+    compressed = rollout.with_suffix(".jsonl.zst")
+    compressed.write_bytes(zstd.compress(_CODEX_RECORD))
+    rollout_parser = _parser_for(CodexParser, rollout)
+    _reconcile(rollout_parser, rollout, config, conn)
+    conn.execute("UPDATE runtime_state SET index_migration_version = 0 WHERE singleton")
+    assert begin_migration(conn, config, observer=StandaloneLifetime()).remaining == 2
+
+    compressed.write_bytes(zstd.compress(_CODEX_RECORD * 50))
+    monkeypatch.setattr(
+        "recall.parsers.compressed.MAX_COMPRESSED_CAPTURE_BYTES", len(_CODEX_RECORD) * 2
+    )
+    _reconcile(rollout_parser, rollout, config, conn)
+    rollout_key = source_key(rollout_parser.source.value, str(rollout))
+    if leave_key_open:
+        conn.execute(
+            "UPDATE index_migration_scope SET completed = FALSE WHERE source_key = ?",
+            [rollout_key],
+        )
+        conn.execute(
+            """UPDATE index_migration_jobs SET completed_count = (
+                   SELECT COUNT(*) FROM index_migration_scope WHERE completed)"""
+        )
+    return supported_parser, supported, rollout_parser, rollout, rollout_key
+
+
+def _session_indexed_at(
+    conn: duckdb.DuckDBPyConnection, parser: SessionParser, path: Path
+) -> object:
+    row = conn.execute(
+        """SELECT session_state.indexed_at
+           FROM session_state
+           JOIN source_files ON source_files.session_id = session_state.session_id
+           WHERE source_files.source_key = ?""",
+        [source_key(parser.source.value, str(path))],
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+@pytest.mark.parametrize("key_left_open", [False, True])
+def test_capture_limit_park_settles_its_captured_key(
+    key_left_open: bool,
+    config: AppConfig,
+    conn: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supported = _install_fixture(tmp_path, "claude_code/session1.jsonl", "supported.jsonl")
+    supported_parser = _parser_for(ClaudeCodeParser, supported)
+    _reconcile(supported_parser, supported, config, conn)
+    rollout = tmp_path / "codex" / "rollout-2026-08-18T09-39-09-0000.jsonl"
+    rollout.parent.mkdir()
+    compressed = rollout.with_suffix(".jsonl.zst")
+    compressed.write_bytes(zstd.compress(_CODEX_RECORD))
+    rollout_parser = _parser_for(CodexParser, rollout)
+    _reconcile(rollout_parser, rollout, config, conn)
+    # Stamp a distinct historical indexed_at to prove park settlement leaves it untouched.
+    conn.execute(
+        """UPDATE session_state SET indexed_at = TIMESTAMP '2025-01-02 03:04:05'
+           WHERE session_id = (SELECT session_id FROM source_files WHERE source_key = ?)""",
+        [source_key(rollout_parser.source.value, str(rollout))],
+    )
+    original_indexed_at = _session_indexed_at(conn, rollout_parser, rollout)
+    messages = _message_snapshot(conn)
+    conn.execute("UPDATE runtime_state SET index_migration_version = 0 WHERE singleton")
+    assert begin_migration(conn, config, observer=StandaloneLifetime()).remaining == 2
+
+    compressed.write_bytes(zstd.compress(_CODEX_RECORD * 50))
+    monkeypatch.setattr(
+        "recall.parsers.compressed.MAX_COMPRESSED_CAPTURE_BYTES", len(_CODEX_RECORD) * 2
+    )
+    _reconcile(rollout_parser, rollout, config, conn)
+    parked = _catalog_row(conn, rollout_parser, rollout)
+    assert parked.last_error == "unsupported"
+    assert parked.committed_generation < parked.desired_generation
+    assert migration_status(conn).remaining == 1
+    assert _session_indexed_at(conn, rollout_parser, rollout) == original_indexed_at
+    rollout_key = source_key(rollout_parser.source.value, str(rollout))
+    if key_left_open:
+        # A resumed run can find an open key beside an existing park. Nothing
+        # reselects a parked source, so completion must settle it.
+        conn.execute(
+            "UPDATE index_migration_scope SET completed = FALSE WHERE source_key = ?",
+            [rollout_key],
+        )
+        conn.execute(
+            """UPDATE index_migration_jobs SET completed_count = (
+                   SELECT COUNT(*) FROM index_migration_scope WHERE completed)"""
+        )
+        assert migration_status(conn).remaining == 2
+
+    _reconcile(supported_parser, supported, config, conn)
+
+    done = migration_status(conn)
+    assert (done.phase, done.remaining) == ("idle", 0)
+    assert applied_version(conn) == INDEX_MIGRATION_VERSION
+    assert _message_snapshot(conn) == messages
+    assert _session_indexed_at(conn, rollout_parser, rollout) == original_indexed_at
+    still_parked = _catalog_row(conn, rollout_parser, rollout)
+    assert still_parked.last_error == "unsupported"
+    assert still_parked.current is False
+    records = json.loads(still_parked.diagnostics or "{}").get("records")
+    assert isinstance(records, list) and records[0]["kind"] == "unsupported_limit"
+
+
+def test_capture_limit_park_settlement_honors_pause_backup_storage_and_direct_verify(
+    config: AppConfig,
+    conn: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supported_parser, supported, _rollout_parser, _rollout, rollout_key = (
+        _seed_limit_parked_migration(config, conn, tmp_path, monkeypatch, leave_key_open=False)
+    )
+    # Complete the supported source first while leaving the rollout key open.
+    mark_captured_complete(conn, source_key(supported_parser.source.value, str(supported)))
+    conn.execute(
+        """UPDATE source_files
+           SET committed_generation = desired_generation, committed_offset = size
+           WHERE source_path = ?""",
+        [str(supported)],
+    )
+    conn.execute(
+        "UPDATE index_migration_scope SET completed = FALSE WHERE source_key = ?",
+        [rollout_key],
+    )
+    conn.execute(
+        """UPDATE index_migration_jobs SET completed_count = (
+               SELECT COUNT(*) FROM index_migration_scope WHERE completed)"""
+    )
+    assert migration_status(conn).remaining == 1
+
+    # 1. Direct verify_and_complete never settles parked keys.
+    with pytest.raises(RuntimeError, match="captured scope is not complete"):
+        verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
+    assert migration_status(conn).remaining == 1
+    assert applied_version(conn) == 0
+
+    # 2. Pause defers cleanly without raising or marking failed.
+    set_paused(config, True)
+    deferred = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    assert (deferred.phase, deferred.remaining) == ("running", 1)
+    assert applied_version(conn) == 0
+    set_paused(config, False)
+
+    # 3. Unqualified/foreign backup refuses before settlement or version advance.
+    original_backup = migration_status(conn).backup_path
+    assert original_backup is not None
+    foreign = tmp_path / "foreign-install" / "snapshots" / "backup"
+    foreign.mkdir(parents=True)
+    conn.execute("UPDATE index_migration_jobs SET backup_path = ? WHERE singleton", [str(foreign)])
+    with pytest.raises(RuntimeError, match="backup"):
+        maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    assert migration_status(conn).remaining == 1
+    assert applied_version(conn) == 0
+    conn.execute(
+        "UPDATE index_migration_jobs SET backup_path = ? WHERE singleton",
+        [original_backup],
+    )
+
+    # 4. Unverified storage_target defers before settlement.
+    conn.execute("UPDATE index_migration_jobs SET storage_target = 'v99.0.0' WHERE singleton")
+    waiting_storage = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    assert (waiting_storage.phase, waiting_storage.remaining) == ("running", 1)
+    assert applied_version(conn) == 0
+    conn.execute("UPDATE index_migration_jobs SET storage_target = NULL WHERE singleton")
+
+    # 5. Once unpaused with qualified backup and no storage pending, settles and completes.
+    done = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    assert (done.phase, done.remaining) == ("idle", 0)
+    assert applied_version(conn) == INDEX_MIGRATION_VERSION
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["old_parser", "missing_parser", "reopened", "non_running_failed", "transient_error"],
+)
+def test_capture_limit_park_requires_current_parser_revision_and_active_park(
+    case: str,
+    config: AppConfig,
+    conn: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supported_parser, supported, _rollout_parser, _rollout, rollout_key = (
+        _seed_limit_parked_migration(config, conn, tmp_path, monkeypatch, leave_key_open=True)
+    )
+    mark_captured_complete(conn, source_key(supported_parser.source.value, str(supported)))
+    conn.execute(
+        """UPDATE source_files
+           SET committed_generation = desired_generation, committed_offset = size
+           WHERE source_path = ?""",
+        [str(supported)],
+    )
+    limit_record = {"kind": "unsupported_limit", "detail": "over limit", "byte_offset": 0}
+    if case == "old_parser":
+        payload = json.dumps({"records": [limit_record], "parser_revision": "stale-revision"})
+        conn.execute(
+            "UPDATE source_files SET diagnostics = ? WHERE source_key = ?",
+            [payload, rollout_key],
+        )
+    elif case == "missing_parser":
+        payload = json.dumps({"records": [limit_record]})
+        conn.execute(
+            "UPDATE source_files SET diagnostics = ? WHERE source_key = ?",
+            [payload, rollout_key],
+        )
+    elif case == "reopened":
+        conn.execute(
+            "UPDATE source_files SET next_retry_at = 0 WHERE source_key = ?",
+            [rollout_key],
+        )
+    elif case == "non_running_failed":
+        conn.execute("UPDATE index_migration_jobs SET phase = 'failed' WHERE singleton")
+    elif case == "transient_error":
+        conn.execute(
+            "UPDATE source_files SET last_error = 'temporary io error' WHERE source_key = ?",
+            [rollout_key],
+        )
+
+    status = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    expected_phase = "failed" if case == "non_running_failed" else "running"
+    assert (status.phase, status.remaining) == (expected_phase, 1)
+    assert applied_version(conn) == 0
+
+
+def test_daemon_admission_settles_stuck_limit_park_and_reopens_stale_park_on_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from recall.services.rpc_server import RpcServer
+
+    def build_stuck_db(root: Path, *, stale_parser: bool = False, foreign_backup: bool = False):
+        cfg = lane_config(root)
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        conn = connect(cfg)
+        try:
+            supported_parser, supported, _rollout_parser, _rollout, rollout_key = (
+                _seed_limit_parked_migration(cfg, conn, root, monkeypatch, leave_key_open=True)
+            )
+            mark_captured_complete(conn, source_key(supported_parser.source.value, str(supported)))
+            conn.execute(
+                """UPDATE source_files
+                   SET committed_generation = desired_generation, committed_offset = size
+                   WHERE source_path = ?""",
+                [str(supported)],
+            )
+            if stale_parser:
+                payload = json.dumps(
+                    {
+                        "records": [
+                            {"kind": "unsupported_limit", "detail": "over limit", "byte_offset": 0}
+                        ],
+                        "parser_revision": "older-parser-fingerprint",
+                    }
+                )
+                conn.execute(
+                    "UPDATE source_files SET diagnostics = ? WHERE source_key = ?",
+                    [payload, rollout_key],
+                )
+            if foreign_backup:
+                foreign = root / "elsewhere" / "backup"
+                foreign.mkdir(parents=True)
+                conn.execute(
+                    "UPDATE index_migration_jobs SET backup_path = ? WHERE singleton",
+                    [str(foreign)],
+                )
+            conn.execute("CHECKPOINT")
+        finally:
+            conn.close()
+        return cfg, rollout_key
+
+    # 1. Resident admission settles an already-stuck DB with zero pending raw work.
+    cfg_resident, _ = build_stuck_db(tmp_path / "resident")
+    server = RpcServer(config=cfg_resident)
+    try:
+        asyncio.run(server._maybe_begin_index_migration())
+        done = server._database.call("check", migration_status)
+        assert (done.phase, done.remaining, done.applied_version) == (
+            "idle",
+            0,
+            INDEX_MIGRATION_VERSION,
+        )
+    finally:
+        if server._database._connection is not None:
+            server._database._connection.close()
+
+    # 2. Paused startup stays running; daemon_resume wakes the real poll loop to complete.
+    cfg_paused, _ = build_stuck_db(tmp_path / "paused")
+    set_paused(cfg_paused, True)
+    paused_server = RpcServer(config=cfg_paused)
+
+    async def paused_resume_scenario() -> None:
+        poll_task = asyncio.create_task(paused_server._run_reconciliation_poll_loop())
+        try:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while asyncio.get_running_loop().time() < deadline:
+                if not paused_server._raw_wakeup.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            still_stuck = await paused_server._run_readonly(migration_status)
+            assert (still_stuck.phase, still_stuck.remaining) == ("running", 1)
+            resumed = await paused_server._handle_daemon_resume({}, None)
+            assert resumed == {"paused": False}
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while asyncio.get_running_loop().time() < deadline:
+                cur = await paused_server._run_readonly(migration_status)
+                if cur.phase == "idle":
+                    break
+                await asyncio.sleep(0.02)
+            done = await paused_server._run_readonly(migration_status)
+            assert (done.phase, done.remaining, done.applied_version) == (
+                "idle",
+                0,
+                INDEX_MIGRATION_VERSION,
+            )
+        finally:
+            paused_server._shutdown_event.set()
+            await asyncio.wait_for(poll_task, timeout=5.0)
+
+    try:
+        asyncio.run(paused_resume_scenario())
+    finally:
+        if paused_server._database._connection is not None:
+            paused_server._database._connection.close()
+
+    # 3. Standalone daemon --once settles an already-stuck DB with zero pending raw work.
+    cfg_once, _ = build_stuck_db(tmp_path / "once")
+    once_server = RpcServer(config=cfg_once)
+    asyncio.run(once_server.run_cycle({"once": True, "embed": False}))
+    verify_conn = connect(cfg_once)
+    try:
+        done = migration_status(verify_conn)
+        assert (done.phase, done.remaining, done.applied_version) == (
+            "idle",
+            0,
+            INDEX_MIGRATION_VERSION,
+        )
+    finally:
+        verify_conn.close()
+
+    # 4. Stale-parser park reopens under writer lock and wakes _raw_wakeup on event-loop thread.
+    cfg_stale, stale_key = build_stuck_db(tmp_path / "stale", stale_parser=True)
+    stale_server = RpcServer(config=cfg_stale)
+
+    async def stale_wakeup_scenario() -> None:
+        woke = asyncio.Event()
+
+        async def waiter() -> None:
+            await stale_server._raw_wakeup.wait()
+            woke.set()
+
+        task = asyncio.create_task(waiter())
+        await asyncio.sleep(0)
+        await stale_server._maybe_begin_index_migration()
+        await asyncio.wait_for(woke.wait(), timeout=2.0)
+        await task
+        status = await stale_server._run_readonly(migration_status)
+        assert (status.phase, status.remaining, status.applied_version) == ("running", 1, 0)
+        next_retry = await stale_server._run_readonly(
+            lambda conn: conn.execute(
+                "SELECT next_retry_at FROM source_files WHERE source_key = ?", [stale_key]
+            ).fetchone()
+        )
+        assert next_retry == (0.0,)
+
+    try:
+        asyncio.run(stale_wakeup_scenario(), debug=True)
+    finally:
+        if stale_server._database._connection is not None:
+            stale_server._database._connection.close()
+
+    # 5. Foreign/unqualified backup refuses with persisted phase='failed' and unchanged counts.
+    cfg_foreign, _ = build_stuck_db(tmp_path / "foreign", foreign_backup=True)
+    foreign_server = RpcServer(config=cfg_foreign)
+    try:
+        with pytest.raises(RuntimeError, match="backup"):
+            asyncio.run(foreign_server._maybe_begin_index_migration())
+        failed = foreign_server._database.call("check", migration_status)
+        assert (failed.phase, failed.completed, failed.remaining, failed.applied_version) == (
+            "failed",
+            1,
+            1,
+            0,
+        )
+    finally:
+        if foreign_server._database._connection is not None:
+            foreign_server._database._connection.close()
+
+
+def test_daemon_resume_during_storage_maintenance_retains_migration_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resume during storage maintenance must settle once storage finishes."""
+    import asyncio
+
+    from recall.db.connection import STORAGE_VERSION
+    from recall.services.rpc_server import RpcServer
+
+    root = tmp_path / "combined-storage-resume"
+    cfg = lane_config(root)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    conn = connect(cfg)
+    try:
+        supported_parser, supported, rollout_parser, rollout, rollout_key = (
+            _seed_limit_parked_migration(cfg, conn, root, monkeypatch, leave_key_open=True)
+        )
+        conn.execute(
+            """UPDATE session_state SET indexed_at = TIMESTAMP '2025-02-03 04:05:06'
+               WHERE session_id = (SELECT session_id FROM source_files WHERE source_key = ?)""",
+            [rollout_key],
+        )
+        original_indexed_at = _session_indexed_at(conn, rollout_parser, rollout)
+        original_messages = _message_snapshot(conn)
+        mark_captured_complete(conn, source_key(supported_parser.source.value, str(supported)))
+        conn.execute(
+            """UPDATE source_files
+               SET committed_generation = desired_generation, committed_offset = size
+               WHERE source_path = ?""",
+            [str(supported)],
+        )
+        # Combined job whose storage format is already at STORAGE_VERSION while target is set.
+        conn.execute(
+            "UPDATE index_migration_jobs SET storage_target = ? WHERE singleton",
+            [STORAGE_VERSION],
+        )
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+
+    set_paused(cfg, True)
+    server = RpcServer(config=cfg)
+
+    async def scenario() -> None:
+        snapshot_entered = asyncio.Event()
+        release_snapshot = asyncio.Event()
+        real_read_status = server._read_daemon_status
+
+        async def held_read_status(params: dict[str, Any]) -> Any:
+            snapshot_entered.set()
+            await release_snapshot.wait()
+            return await real_read_status(params)
+
+        monkeypatch.setattr(server, "_read_daemon_status", held_read_status)
+
+        poll_task = asyncio.create_task(server._run_reconciliation_poll_loop())
+        try:
+            # Let startup admission run while paused.
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while asyncio.get_running_loop().time() < deadline:
+                if not server._raw_wakeup.is_set():
+                    break
+                await asyncio.sleep(0.02)
+
+            # Start storage maintenance RPC and hold it at its status snapshot.
+            response = await server._handle_migrate_storage({"dry_run": False}, None)
+            assert response["accepted"] is True
+            await asyncio.wait_for(snapshot_entered.wait(), timeout=5.0)
+            assert server._storage_maintenance_running() is True
+
+            # Issue one resume while storage maintenance is active.
+            resumed = await server._handle_daemon_resume({}, None)
+            assert resumed == {"paused": False}
+
+            # Wait until the poll loop processes the wakeup while storage is still held.
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while asyncio.get_running_loop().time() < deadline:
+                if not server._raw_wakeup.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            assert server._migration_check_needed is True
+
+            # Release storage maintenance; poll loop must settle without a second resume.
+            release_snapshot.set()
+            deadline = asyncio.get_running_loop().time() + 10.0
+            while asyncio.get_running_loop().time() < deadline:
+                cur = await server._run_readonly(migration_status)
+                if cur.phase == "idle":
+                    break
+                await asyncio.sleep(0.02)
+
+            done = await server._run_readonly(migration_status)
+            assert (done.phase, done.remaining, done.applied_version) == (
+                "idle",
+                0,
+                INDEX_MIGRATION_VERSION,
+            )
+            assert await server._run_readonly(_message_snapshot) == original_messages
+            assert (
+                await server._run_readonly(
+                    lambda c: _session_indexed_at(c, rollout_parser, rollout)
+                )
+                == original_indexed_at
+            )
+            still_parked = await server._run_readonly(
+                lambda c: _catalog_row(c, rollout_parser, rollout)
+            )
+            assert still_parked.last_error == "unsupported"
+            assert still_parked.current is False
+            records = json.loads(still_parked.diagnostics or "{}").get("records")
+            assert isinstance(records, list) and records[0]["kind"] == "unsupported_limit"
+        finally:
+            release_snapshot.set()
+            server._shutdown_event.set()
+            await asyncio.wait_for(poll_task, timeout=5.0)
+            if server._storage_maintenance_task is not None:
+                await asyncio.wait_for(server._storage_maintenance_task, timeout=5.0)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        if server._database._connection is not None:
+            server._database._connection.close()
 
 
 # --- rollback backup presence (REQ-RECON-010) ----------------------------

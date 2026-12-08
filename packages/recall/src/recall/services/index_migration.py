@@ -27,7 +27,9 @@ from recall.db.connection import (
 from recall.db.lease import DbLifetime, StandaloneLifetime, owned_connection
 from recall.db.repair import FENCE_VERSION
 from recall.db.schema import INDEX_MIGRATION_VERSION, SCHEMA_VERSION
-from recall.db.source_files import SourceCatalog
+from recall.db.source_files import SOURCE_PARKED_UNSUPPORTED_LIMIT, SourceCatalog
+from recall.parsers import all_parsers
+from recall.parsers.revision import parser_revision
 from recall.services.migration_backup import original_backup
 from recall.services.recovery_admission import RecoveryAdmission, offline_file_lifetime
 from recall.services.recreation import (
@@ -277,13 +279,20 @@ def perform_storage_transition_owned(config: AppConfig, *, lifetime: DbLifetime)
         )
 
 
-def mark_captured_complete_in_tx(conn: duckdb.DuckDBPyConnection, source_key: str) -> None:
+def mark_captured_complete_in_tx(
+    conn: duckdb.DuckDBPyConnection,
+    source_key: str,
+    *,
+    refresh_indexed_at: bool = True,
+) -> None:
     """Mark one captured migration source complete inside an already-open transaction.
 
-    Refreshes ``session_state.indexed_at`` to naive UTC on the ``FALSE -> TRUE``
-    transition so even legacy sessions whose other columns hit the no-op guard
-    (e.g. timestamp-less sessions) finish version-2 migration with UTC
-    ``indexed_at`` without touching any secondary ART index.
+    When ``refresh_indexed_at`` is true, refreshes ``session_state.indexed_at``
+    to naive UTC on the ``FALSE -> TRUE`` transition so even legacy sessions
+    whose other columns hit the no-op guard (e.g. timestamp-less sessions)
+    finish version-2 migration with UTC ``indexed_at`` without touching any
+    secondary ART index. Capture-limit park settlement passes
+    ``refresh_indexed_at=False`` because no content was indexed.
     """
     result = conn.execute(
         """UPDATE index_migration_scope SET completed = TRUE
@@ -293,13 +302,14 @@ def mark_captured_complete_in_tx(conn: duckdb.DuckDBPyConnection, source_key: st
     ).fetchone()
     if result is None:
         return
-    conn.execute(
-        """UPDATE session_state SET indexed_at = ?
-           WHERE session_id = (
-               SELECT session_id FROM source_files WHERE source_key = ?
-           )""",
-        [utcnow_naive(), source_key],
-    )
+    if refresh_indexed_at:
+        conn.execute(
+            """UPDATE session_state SET indexed_at = ?
+               WHERE session_id = (
+                   SELECT session_id FROM source_files WHERE source_key = ?
+               )""",
+            [utcnow_naive(), source_key],
+        )
     conn.execute(
         """UPDATE index_migration_jobs
            SET completed_count = (
@@ -307,6 +317,44 @@ def mark_captured_complete_in_tx(conn: duckdb.DuckDBPyConnection, source_key: st
            )
            WHERE singleton"""
     )
+
+
+def _settle_limit_parked_scope(
+    conn: duckdb.DuckDBPyConnection, *, observer: FailureObserver
+) -> int:
+    """Settle open captured keys actively limit-parked under the current parser.
+
+    Private to ``maybe_complete_migration`` so park settlement always runs
+    behind its running-phase, pause-deferral, original-backup, and
+    storage-target boundaries (REQ-RECON-012, REQ-RECON-014, REQ-RECON-033).
+    """
+    revisions = [(parser.source.value, parser_revision(type(parser))) for parser in all_parsers()]
+    placeholders = ", ".join("(?, ?)" for _ in revisions)
+    keys = [
+        str(row[0])
+        for row in conn.execute(
+            f"""SELECT source_key FROM index_migration_scope
+                WHERE NOT completed AND source_key IN (
+                    SELECT source_files.source_key
+                    FROM source_files
+                    JOIN (VALUES {placeholders}) AS parser(source, revision)
+                      ON source_files.source = parser.source
+                    WHERE {SOURCE_PARKED_UNSUPPORTED_LIMIT}
+                      AND json_extract_string(source_files.diagnostics, '$.parser_revision')
+                          = parser.revision
+                )
+                ORDER BY source_key""",
+            [value for revision in revisions for value in revision],
+        ).fetchall()
+    ]
+    if not keys:
+        return 0
+    conn.execute("BEGIN")
+    with rollback_on_failure(observer, "index_migration", lambda: conn.execute("ROLLBACK")):
+        for key in keys:
+            mark_captured_complete_in_tx(conn, key, refresh_indexed_at=False)
+        conn.execute("COMMIT")
+    return len(keys)
 
 
 def mark_captured_complete(conn: duckdb.DuckDBPyConnection, source_key: str) -> None:
@@ -367,10 +415,22 @@ def verify_and_complete(
 
 
 def maybe_complete_migration(
-    conn: duckdb.DuckDBPyConnection, *, observer: FailureObserver
+    conn: duckdb.DuckDBPyConnection, config: AppConfig, *, observer: FailureObserver
 ) -> IndexMigrationStatus:
+    from recall.services.coordinator import is_paused
+
     status = migration_status(conn)
-    if status.phase != "running" or status.remaining > 0 or status.captured <= 0:
+    if status.phase != "running" or status.captured <= 0 or is_paused(config):
+        return status
+    require_original_backup(conn, config)
+    if status.storage_target is not None and (
+        status.storage_version is None
+        or storage_upgrade_needed(status.storage_version, status.storage_target)
+    ):
+        return status
+    if status.remaining > 0 and _settle_limit_parked_scope(conn, observer=observer) > 0:
+        status = migration_status(conn)
+    if status.remaining > 0:
         return status
     if not _captured_catalog_current(conn):
         return status
