@@ -36,6 +36,7 @@ from recall.parsers.checkpoint import (
     ChunkBudget,
     ChunkTarget,
     UnsupportedResumeState,
+    read_resume_flag,
     read_resume_metadata,
     read_resume_state,
     resume_checkpoint,
@@ -55,15 +56,10 @@ from recall.parsers.protocol import (
 )
 from recall.parsers.revision import parser_revision
 
-# Metadata types still yield sessionId/cwd/gitBranch. They must not diagnose
-# as unsupported and must not become conversation messages.
-_KNOWN_RECORD_TYPES = frozenset(
+_CONVERSATION_RECORD_TYPES = frozenset({"user", "assistant", "message", "system"})
+_NON_CONVERSATION_RECORD_TYPES = frozenset(
     {
-        "user",
-        "assistant",
-        "message",
         "progress",
-        "system",
         "summary",
         "queue-operation",
         "file-history-snapshot",
@@ -93,6 +89,8 @@ _KNOWN_RECORD_TYPES = frozenset(
         "repl-mode",
     }
 )
+_KNOWN_RECORD_TYPES = _CONVERSATION_RECORD_TYPES | _NON_CONVERSATION_RECORD_TYPES
+_CONVERSATION_IDENTITY = "has_conversation_identity"
 
 # The harness's log of the API requests it sent: request parameters, the
 # system/tool shape, and content-addressed copies of the prompt blocks. A blob
@@ -353,13 +351,18 @@ class ClaudeCodeParser:
         state = read_resume_state(
             resume_state,
             offset=offset,
-            supported=frozenset({"usage_scope", "fork_parent_response"}),
+            supported=frozenset({"usage_scope", "fork_parent_response", _CONVERSATION_IDENTITY}),
         )
         scope_token = _usage_scope(state, offset=offset)
         parent_response = _ParentResponse.resume(state, offset=offset)
         fork_capable = _subagent_agent_id(path) is not None
         usage = _ResponseUsage()
         metadata = read_resume_metadata(state, offset=offset)
+        has_conversation_identity = read_resume_flag(
+            state, _CONVERSATION_IDENTITY, required=offset > 0
+        )
+        if has_conversation_identity and not metadata.source_session_id:
+            raise UnsupportedResumeState("missing Claude conversation identity")
         absolute_path = str(transcript_identity(path))
         session_id_value = make_session_id(self.source.value, absolute_path)
         stat = path.stat()
@@ -384,6 +387,7 @@ class ClaudeCodeParser:
                     metadata=metadata,
                     adapter_state={
                         "usage_scope": {"format": 1, "token": scope_token},
+                        _CONVERSATION_IDENTITY: has_conversation_identity,
                         **parent_response.state(),
                     },
                     parser_revision=parser_revision(type(self)),
@@ -447,8 +451,11 @@ class ClaudeCodeParser:
                     metadata.git_branch = first_of(
                         entry, "gitBranch", ("git", "branch"), "git_branch"
                     )
+                candidate_session_id = (
+                    None if has_conversation_identity else first_of(entry, "sessionId")
+                )
                 if metadata.source_session_id is None:
-                    metadata.source_session_id = first_of(entry, "sessionId")
+                    metadata.source_session_id = candidate_session_id
 
                 if not owned_by_parent:
                     usage.add(entry)
@@ -522,6 +529,12 @@ class ClaudeCodeParser:
                                 )
                             )
                             continue
+                        if (
+                            candidate_session_id is not None
+                            and record_type not in _NON_CONVERSATION_RECORD_TYPES
+                        ):
+                            metadata.source_session_id = candidate_session_id
+                            has_conversation_identity = True
                         message, message_tool_results = _parse_message(
                             message_payload=message_payload,
                             session_id=session_id_value,

@@ -46,6 +46,46 @@ def test_claude_code_dev_mods_record_is_acknowledged() -> None:
     assert session.source_session_id == "dev-mods-session-001"
 
 
+def test_claude_conversation_identity_takes_precedence_over_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    path.write_text('{"type":"mode","sessionId":"metadata-id"}\n')
+    parser = ClaudeCodeParser()
+    prefix = parser.parse(path)
+    checkpoint = prefix.normalization_checkpoint
+    assert checkpoint is not None
+
+    with path.open("a") as transcript:
+        transcript.write(
+            '{"type":"user","sessionId":"conversation-id",'
+            '"message":{"role":"user","content":"Hello"}}\n'
+            '{"type":"assistant","sessionId":"conversation-id",'
+            '"message":{"role":"assistant","content":"Hi"}}\n'
+        )
+
+    full = parser.parse(path)
+    suffix = parser.parse(
+        path,
+        offset=checkpoint.offset,
+        message_idx_base=checkpoint.message_idx_base,
+        resume_state=checkpoint.adapter_state,
+    )
+    assert full.session.source_session_id == suffix.session.source_session_id == "conversation-id"
+    assert full.diagnostics == suffix.diagnostics == ()
+    assert [message.content for message in full.session.messages] == ["Hello", "Hi"]
+    assert suffix.session.messages == full.session.messages
+
+
+def test_claude_metadata_only_transcript_retains_its_identity(tmp_path: Path) -> None:
+    path = tmp_path / "transcript.jsonl"
+    path.write_text('{"type":"mode","sessionId":"metadata-id"}\n')
+
+    result = ClaudeCodeParser().parse(path)
+
+    assert result.session.source_session_id == "metadata-id"
+    assert result.session.messages == []
+    assert result.diagnostics == ()
+
+
 def test_claude_code_parser_parses_messages() -> None:
     """Legacy format: tokens at root level, no nested message metadata."""
     fixture = FIXTURES / "session1.jsonl"
