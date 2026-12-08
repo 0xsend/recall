@@ -404,6 +404,34 @@ def _reconciliation(**overrides: Any) -> dict[str, Any]:
     return payload
 
 
+@pytest.mark.parametrize(
+    ("paused", "phase", "error"),
+    [
+        (True, "running", None),
+        (False, "failed", "Cannot read the original migration backup"),
+    ],
+)
+def test_daemon_status_text_reports_pause_and_migration_failure(
+    monkeypatch: pytest.MonkeyPatch, paused: bool, phase: str, error: str | None
+) -> None:
+    status = _base_status()
+    status["reconciliation"] = _reconciliation(
+        paused=paused,
+        index_migration={"phase": phase, "error": error},
+    )
+    monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", lambda *_a, **_kw: status)
+
+    result = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    assert ("paused=true" in result.stdout) is paused
+    assert f"Index migration: phase={phase}" in result.stdout
+    if error:
+        assert f"Index migration error: {error}" in result.stdout
+    else:
+        assert "Index migration error:" not in result.stdout
+
+
 @pytest.mark.parametrize("last_error", ["incomplete capture", "parser result is incomplete"])
 def test_status_text_points_to_blocking_parse_diagnostics_on_its_page(
     monkeypatch: pytest.MonkeyPatch, last_error: str

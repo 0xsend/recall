@@ -2045,17 +2045,18 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
     typer.echo(embed_line)
 
     pending = reconciliation.get("pending")
+    paused = " paused=true" if reconciliation.get("paused") is True else ""
     if isinstance(pending, int):
         typer.echo(
             f"  reconciliation: pending={pending} "
             f"{_noticed_text(reconciliation.get('noticed_pending'))}"
             f"catalog_scan_complete={_status_bool(reconciliation.get('catalog_scan_complete'))} "
             f"keyword_search_ready={_status_bool(reconciliation.get('keyword_search_ready'))}"
-            f"{_index_only_text(reconciliation.get('index_only_sessions'))}"
+            f"{_index_only_text(reconciliation.get('index_only_sessions'))}{paused}"
         )
     else:
         reason = reconciliation.get("error") or "daemon RPC did not report coverage"
-        typer.echo(f"  reconciliation: coverage unavailable ({reason})")
+        typer.echo(f"  reconciliation: coverage unavailable ({reason}){paused}")
 
     parse_notice = _parse_limitation_notice(reconciliation, limit=limit, cursor=cursor)
     if parse_notice:
@@ -2179,14 +2180,17 @@ def _print_daemon_status_text(
                     + "; ".join(reasons)
                 )
         migration = reconciliation.get("index_migration")
-        if isinstance(migration, dict) and migration.get("phase") not in (None, "idle"):
-            typer.echo(
-                "Index migration: "
-                f"phase={migration.get('phase')} "
-                f"{migration.get('completed', 0)}/{migration.get('captured', 0)} "
-                f"applied={migration.get('applied_version')} "
-                f"target={migration.get('target_version')}"
-            )
+        if isinstance(migration, dict):
+            if migration.get("phase") not in (None, "idle"):
+                typer.echo(
+                    "Index migration: "
+                    f"phase={migration.get('phase')} "
+                    f"{migration.get('completed', 0)}/{migration.get('captured', 0)} "
+                    f"applied={migration.get('applied_version')} "
+                    f"target={migration.get('target_version')}"
+                )
+            if migration.get("error"):
+                typer.echo(f"Index migration error: {migration['error']}")
         if reconciliation.get("next_cursor"):
             typer.echo(
                 f"More source coverage: --cursor {_shell_word(reconciliation['next_cursor'])}"

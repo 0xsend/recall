@@ -25,6 +25,10 @@ _FILES = frozenset({"recall.duckdb", "recall.fts.sqlite"})
 _INCOMPLETE = "original migration backup is incomplete or missing; cannot resume or restore"
 
 
+class UnqualifiedMigrationBackupError(RuntimeError):
+    """The recorded backup did not qualify for access in this installation."""
+
+
 @dataclass(frozen=True)
 class NoBackup:
     """No backup identity was recorded."""
@@ -215,7 +219,7 @@ def original_backup(config: AppConfig, recorded: str | None) -> Generator[Backup
     """Require a complete local backup before resume, inspection or restore."""
     with access_backup(config, recorded) as access:
         if isinstance(access, UnqualifiedBackup):
-            raise RuntimeError(
+            raise UnqualifiedMigrationBackupError(
                 "foreign or unqualified migration backup is uninspected; cannot resume or restore"
             )
         if isinstance(access, NoBackup):

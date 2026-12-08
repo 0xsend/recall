@@ -120,6 +120,7 @@ from recall.services.connection_owner import ConnectionOwner, ReadToken
 from recall.services.connection_owner import ReadAbandoned as _ReadAbandoned
 from recall.services.live import FreshReadResult
 from recall.services.live_events import SessionIndexedNotifier
+from recall.services.migration_backup import UnqualifiedMigrationBackupError
 from recall.services.owned_jobs import DaemonJobs, JobLane, ObservedFailure, WorkNotAdmitted
 from recall.services.reconciler import Admission, RefusedSource
 from recall.services.repair_progress import NO_PROGRESS, ProgressPublisher, RepairProgress
@@ -700,7 +701,7 @@ def _request_error(err: Exception) -> tuple[RpcError, bool]:
 
     if isinstance(err, RpcError):
         return err, False
-    if isinstance(err, ContextBackendUnavailableError):
+    if isinstance(err, (ContextBackendUnavailableError, UnqualifiedMigrationBackupError)):
         return RpcError(code=INTERNAL_ERROR, message=str(err)), False
     if isinstance(err, ValueError):
         from recall.core.host_text import HostMessageError
@@ -5561,7 +5562,9 @@ class RpcServer:
     def _cycle_failure(self, err: Exception, phase: CyclePhase) -> CycleFailed:
         """Classify a one-cycle failure as a served request's would be."""
         error, unexpected = _request_error(err)
-        if unexpected:
+        if isinstance(err, UnqualifiedMigrationBackupError):
+            logger.error("daemon --once refused during %s: %s", phase, err)
+        elif unexpected:
             logger.error("daemon --once failed during %s", phase, exc_info=err)
             # Startup steps already hand fatal failures to the funnel as a
             # daemon's startup does; the cycle gets the served request's handling.
