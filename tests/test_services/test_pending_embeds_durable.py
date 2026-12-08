@@ -511,7 +511,10 @@ def test_bidirectional_self_healing_snapshot_overcount_and_timer_sweep(
             ).fetchone(),
         )
 
-        # Next timer tick runs round-robin sweep BEFORE _idle_snapshot short-circuit!
+        # Advance past `embed_interval` so the next timer tick runs the round-robin sweep
+        # BEFORE the `_idle_snapshot` short-circuit!
+        assert state2._last_reconcile_at is not None
+        state2._last_reconcile_at -= float(held_cfg.daemon.embed_interval)
         repaired_tick = asyncio.run(server2._run_owned_embed_batch(held_cfg, state2))
         assert repaired_tick.drained == 0  # c-under is held (future mtime)
 

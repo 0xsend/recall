@@ -232,6 +232,7 @@ class EmbedPhaseState:
     _config: AppConfig = field(repr=False)
     _idle_snapshot: _IdleEmbedSnapshot | None = field(default=None, repr=False)
     _reconcile_cursor: PendingReconcileState | None = field(default=None, repr=False)
+    _last_reconcile_at: float | None = field(default=None, repr=False)
     _selection_cursors: dict[str, tuple[str, int, str]] = field(
         default_factory=dict, repr=False
     )  # required constructor argument
@@ -672,13 +673,19 @@ def _prepare_embed_cycle(
     if max_sessions <= 0:
         raise ValueError("max_sessions must be positive")
     now_epoch = time.time() if now is None else now
-    # Bounded level-triggered sweep runs before the idle short-circuit so an
-    # undercount cannot hide permanently behind an empty idle snapshot.
-    if work_generation is not None:
+    # Bounded level-triggered sweep runs at most once per `embed_interval` before
+    # the idle short-circuit so an undercount cannot hide permanently behind an
+    # empty idle snapshot while keeping rapid idle wakeups at zero row scans.
+    reconcile_interval = float(config.daemon.embed_interval)
+    if work_generation is not None and (
+        state._last_reconcile_at is None
+        or (now_epoch - state._last_reconcile_at) >= reconcile_interval
+    ):
         next_cursor, repaired = reconcile_pending_embeds_batch(
             lease, cursor=state._reconcile_cursor, work_generation=work_generation
         )
         state._reconcile_cursor = next_cursor
+        state._last_reconcile_at = now_epoch
         if repaired > 0:
             state._idle_snapshot = None
     # Only a caller holding the generation's writer lock may reuse an empty

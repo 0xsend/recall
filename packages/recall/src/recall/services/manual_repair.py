@@ -511,15 +511,12 @@ class ManualRepair(RepairProtocol):
             self._admit(lease, version)
 
         try:
-            if self.config.db_path.is_file():
-                return connect_recovery_owned(
-                    self.config, lifetime=self._owner, admission=self._admit
-                )
             return connect_owned(
                 self.config,
                 lifetime=self._owner,
                 admission=precheck_admission,
                 lenient_schema=True,
+                ensure_schema=not self.config.db_path.is_file(),
             )
         except _DiagnoseHeldWal:
             return self._open_from_diagnosed_wal()
