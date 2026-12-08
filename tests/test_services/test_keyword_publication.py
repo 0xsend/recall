@@ -29,6 +29,7 @@ from lane_harness import HANG_TIMEOUT_SECONDS, Lane, build_lane
 from recall import _native
 from recall.core import telemetry
 from recall.core.config import AppConfig
+from recall.core.rpc_types import APP_LOCKED, RpcError
 from recall.db import connect, fts_sidecar, fts_sidecar_stage
 from recall.db.fts_sidecar import (
     KeywordIndexFailure,
@@ -477,12 +478,7 @@ def test_req_fts_sidecar_018_locked_sidecar_commits_raw_turn_and_defers_keyword_
 
 @dataclass
 class PublicationWaits:
-    """Charge a controlled clock when SQLite admits a contended retry.
-
-    SQLite still owns the locks and executes the transactions. Its positive
-    busy_timeout marks retry admission; advancing the injected clock there
-    excludes fixture work and host scheduling from the lock-wait contract.
-    """
+    """Advance a controlled clock while real SQLite holds the reader locks."""
 
     now: float = 0.0
     release_reader: sqlite3.Connection | None = None
@@ -490,14 +486,9 @@ class PublicationWaits:
     def clock(self) -> float:
         return self.now
 
-    def trace(self, statement: str) -> None:
-        if not statement.startswith("PRAGMA busy_timeout = "):
-            return
-        milliseconds = int(statement.removeprefix("PRAGMA busy_timeout = "))
-        if milliseconds == 0:
-            return
+    def sleep(self, seconds: float) -> None:
         if self.release_reader is None:
-            self.now += milliseconds / 1000
+            self.now += seconds
         else:
             # The first reader consumes 0.7 s of the budget and then releases
             # its lock. The next batch must receive only the remainder.
@@ -512,14 +503,7 @@ def publication_waits(monkeypatch: pytest.MonkeyPatch) -> PublicationWaits:
 
     class ControlledDeadline(fts_sidecar.PublicationDeadline):
         def __init__(self) -> None:
-            super().__init__(clock=waits.clock)
-
-        def run_locking(self, conn: sqlite3.Connection, statement: str) -> None:
-            conn.set_trace_callback(waits.trace)
-            try:
-                super().run_locking(conn, statement)
-            finally:
-                conn.set_trace_callback(None)
+            super().__init__(clock=waits.clock, sleep=waits.sleep)
 
     monkeypatch.setattr(fts_sidecar_stage, "PublicationDeadline", ControlledDeadline)
     return waits
@@ -588,6 +572,61 @@ def test_req_fts_sidecar_018_publication_wait_is_one_deadline(
     assert all((key in published) != (key in pending) for key in staged)
     assert _counter(recorder, "keyword_publish_deferrals") == deferrals + 1
     assert _counter(recorder, "keyword_publish_commits") == commits + 1
+
+
+@pytest.mark.parametrize(
+    ("wake_at", "committed"),
+    [(0.0009, True), (0.001, False), (0.0011, False)],
+    ids=["before-deadline", "at-deadline", "after-deadline"],
+)
+def test_req_fts_sidecar_018_commit_admission_and_late_success(
+    tmp_path: Path, wake_at: float, committed: bool
+) -> None:
+    path = sidecar_path(tmp_path)
+    open_sidecar(path).close()
+    now = 0.0
+    reader_released = False
+
+    with (
+        closing(_native.sqlite_connect(path, isolation_level=None)) as reader,
+        closing(fts_sidecar.open_sidecar_for_publication(path)) as writer,
+    ):
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM message_fts_rowid").fetchone()
+
+        def wake(seconds: float) -> None:
+            nonlocal now, reader_released
+            assert seconds == pytest.approx(0.001)
+            reader.execute("COMMIT")
+            reader_released = True
+            now = wake_at
+
+        def finish_late(sql: str) -> None:
+            nonlocal now
+            if sql == "COMMIT" and reader_released:
+                now = 0.002
+
+        writer.set_trace_callback(finish_late)
+        deadline = fts_sidecar.PublicationDeadline(
+            remaining_seconds=0.001, clock=lambda: now, sleep=wake
+        )
+
+        def publish() -> None:
+            with fts_sidecar.publish_sidecar(writer, deadline=deadline) as publication:
+                publication.messages([("new", "publishedtoken", "")])
+
+        if committed:
+            publish()
+            assert now == 0.002
+        else:
+            with pytest.raises(fts_sidecar.PublicationDeadlineExceededError) as caught:
+                publish()
+            assert str(caught.value.__cause__) == "database is locked"
+        assert reader_released
+        assert deadline.exhausted
+        assert not writer.in_transaction
+
+    assert _keyword_hits(path, "publishedtoken") == (["new"] if committed else [])
 
 
 def _changed_context_cycle(
@@ -1055,6 +1094,45 @@ def test_req_fts_sidecar_018_locked_sidecar_at_startup_defers_the_keyword_sync(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("holder_begin", "contended_sql"),
+    [("BEGIN IMMEDIATE", "BEGIN IMMEDIATE"), ("BEGIN", "COMMIT")],
+    ids=["metadata-begin", "metadata-commit"],
+)
+def test_req_fts_sidecar_018_startup_metadata_write_survives_released_lock(
+    tmp_path: Path, holder_begin: str, contended_sql: str
+) -> None:
+    path = sidecar_path(tmp_path)
+    with closing(open_sidecar(path)) as conn:
+        fts_sidecar.set_fts_fields_signature(conn, ("content", "thinking"))
+        fts_sidecar.set_rescope_in_progress(conn, ("message",))
+
+    with closing(_native.sqlite_connect(path, isolation_level=None, timeout=0)) as holder:
+
+        def complete_rescope(conn: sqlite3.Connection, existed: bool) -> None:
+            assert existed
+            holder.execute(holder_begin)
+            holder.execute("SELECT value FROM fts_sidecar_meta").fetchall()
+            contended_attempts = 0
+
+            def release_on_retry(sql: str) -> None:
+                nonlocal contended_attempts
+                if sql == contended_sql:
+                    contended_attempts += 1
+                    if contended_attempts == 2:
+                        holder.rollback()
+
+            conn.set_trace_callback(release_on_retry)
+            fts_sidecar.complete_rescope(conn, ("content",))
+            assert not holder.in_transaction
+
+        fts_sidecar.initialize_sidecar(path, complete_rescope, lock_wait_s=1.0)
+
+    with closing(_native.sqlite_connect(path)) as reader:
+        assert fts_sidecar.get_fts_fields_signature(reader) == "content|v3"
+        assert fts_sidecar.get_rescope_in_progress(reader) == frozenset()
+
+
 def test_req_fts_sidecar_018_locked_keyword_read_reports_search_unready(lane: Lane) -> None:
     server = lane.server
     sidecar = sidecar_path(server._config.data_dir)
@@ -1066,8 +1144,13 @@ def test_req_fts_sidecar_018_locked_keyword_read_reports_search_unready(lane: La
     ready = _reconciliation(lane)["keyword_search_ready"]
 
     with _exclusive_lock(sidecar):
-        with pytest.raises(RuntimeError, match=r"keyword index read failed: .*database is locked"):
+        with pytest.raises(
+            RpcError, match=r"keyword index read failed: .*database is locked"
+        ) as caught:
             asyncio.run(server._handle_search(search, None))
+        assert caught.value.code == APP_LOCKED
+        assert caught.value.data == {"kind": "keyword_index_locked", "retryable": True}
+        assert str(sidecar.resolve()) in caught.value.message
         held = _reconciliation(lane)
         assert held["keyword_search_ready"] is False
         assert str(held["keyword_repair_error"]).startswith("keyword index read failed: ")

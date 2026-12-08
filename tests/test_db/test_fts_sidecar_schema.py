@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from recall import _native
 from recall.db.fts_sidecar import (
+    KEYWORD_SYNC_LOCK_WAIT_S,
     FtsSidecarUnavailableError,
     initialize_sidecar,
     open_sidecar,
@@ -23,6 +25,23 @@ def test_open_sidecar_is_idempotent(tmp_path: Path) -> None:
 
     second = open_sidecar(path)
     second.close()
+
+
+def test_req_fts_sidecar_018_startup_open_bounds_held_lock(tmp_path: Path) -> None:
+    path = tmp_path / "keywords.sqlite"
+    open_sidecar(path).close()
+
+    with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            initialize_sidecar(
+                path, lambda _conn, _existed: None, lock_wait_s=KEYWORD_SYNC_LOCK_WAIT_S
+            )
+        elapsed = time.monotonic() - started
+
+    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    assert elapsed < 1.5, f"startup open waited {elapsed:.3f}s for a held lock"
 
 
 def test_probe_raises_when_fts5_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

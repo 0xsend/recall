@@ -82,6 +82,11 @@ class SearchPhase(StrEnum):
     RECOVERY = "recovery"
 
 
+class KeywordIndexLockedDetails(TypedDict):
+    kind: Literal["keyword_index_locked"]
+    retryable: Literal[True]
+
+
 class SearchWaiting(TypedDict):
     request_id: object
     attempt: int

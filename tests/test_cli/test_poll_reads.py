@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import shlex
+import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from recall.cli.app import app
 from recall.core.config import AppConfig
 from recall.db import connect
+from recall.db.fts_sidecar import open_sidecar, set_fts_fields_signature, sidecar_path
 from typer.testing import CliRunner
 
 from tests.scheduler_fakes import SchedulerPlatform
@@ -60,6 +63,24 @@ def test_inactive_poll_stats_reads_existing_snapshot(
         f"RECALL_DATA_DIR={shlex.quote(str(poll_index.data_dir))} recall daemon --once."
         in result.stderr
     )
+    assert not (poll_index.data_dir / "recall.sock").exists()
+
+
+def test_req_cli_005_locked_poll_snapshot_retains_runtime(
+    poll_index: AppConfig, scheduler_records_from_artifacts
+) -> None:
+    path = sidecar_path(poll_index.data_dir)
+    with closing(open_sidecar(path)) as writer:
+        set_fts_fields_signature(writer, poll_index.fts.fields)
+
+    with closing(sqlite3.connect(path, isolation_level=None, timeout=0)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        result = CliRunner().invoke(app, ["search", "hello", "--mode", "keyword", "--json"])
+
+    assert result.exit_code == 1, result.output
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "RUNTIME"
+    assert "details" not in error
     assert not (poll_index.data_dir / "recall.sock").exists()
 
 
