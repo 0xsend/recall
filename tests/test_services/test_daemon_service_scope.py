@@ -440,29 +440,30 @@ def test_relative_cron_paths_use_the_crontab_home_before_inline_assignments(
 
 
 @pytest.mark.parametrize(
-    ("block", "service_dir"),
+    ("block", "relative_dir"),
     [
-        ("RECALL_DATA_DIR=/tmp/inside", "/tmp/inside"),
-        ("# no entry", None),
-        ("", None),
+        ("RECALL_DATA_DIR={inside}", "inside"),
+        ("# no entry", ".local/share/recall"),
+        ("", ".local/share/recall"),
     ],
     ids=["assignment only", "comment only", "markers only"],
 )
 def test_a_cron_block_without_an_entry_ignores_lines_after_it(
-    tmp_path, monkeypatch, block, service_dir
+    tmp_path, monkeypatch, block, relative_dir
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(daemon_module.sys, "platform", "linux")
+    inside = tmp_path / "inside"
     later = tmp_path / "later"
     scheduler = Scheduler(
         crontab=(
-            f"# BEGIN recall daemon\n{block}\n# END recall daemon\n"
+            f"# BEGIN recall daemon\n{block.format(inside=inside)}\n# END recall daemon\n"
             f"RECALL_DATA_DIR={later}\n0 * * * * /bin/later-job\n"
         )
     )
     monkeypatch.setattr(daemon_module.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(subprocess, "run", scheduler.run)
-    expected = Path(service_dir) if service_dir else tmp_path / ".local" / "share" / "recall"
+    expected = (tmp_path / relative_dir).resolve()
 
     scope = daemon_module.resolve_service_scope(_config(tmp_path, later))
     assert scope.other_service is not None
