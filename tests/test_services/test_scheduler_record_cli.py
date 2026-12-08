@@ -187,12 +187,30 @@ state_path.write_text(json.dumps(state))
 """
 
 WRAPPER = r"""
-import functools, os, pathlib, pwd, shutil, sys
+import functools, os, pathlib, pwd, shutil, subprocess, sys
+from recall.cli import compact as compact_cli
 from recall.cli.app import app
-from recall.services import service_records
+from recall.services import daemon as daemon_svc, service_records
+_hang_guard = float(os.environ["FAKE_HANG_GUARD"])
 service_records.query = functools.partial(
-    service_records.query, timeout_seconds=float(os.environ["FAKE_HANG_GUARD"])
+    service_records.query, timeout_seconds=_hang_guard
 )
+if sys.argv[1:2] == ["compact"]:
+    def _with_hang_guard(fn):
+        def wrapped(*args, **kwargs):
+            kwargs["timeout"] = _hang_guard
+            return fn(*args, **kwargs)
+        return wrapped
+    class _SubprocessProxy:
+        def __getattr__(self, name):
+            return getattr(subprocess, name)
+        def run(self, *args, **kwargs):
+            if "timeout" in kwargs:
+                kwargs["timeout"] = _hang_guard
+            return subprocess.run(*args, **kwargs)
+    daemon_svc.subprocess = _SubprocessProxy()
+    compact_cli._stop_service = _with_hang_guard(compact_cli._stop_service)
+    compact_cli._start_service = _with_hang_guard(compact_cli._start_service)
 def scheduler_guard(event, args):
     if event == "subprocess.Popen":
         executable = os.fsdecode(args[0])
