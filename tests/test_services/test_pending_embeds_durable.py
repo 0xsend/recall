@@ -950,5 +950,33 @@ def test_reconcile_unrelated_commits_and_same_cardinality_untracked_move(tmp_pat
                     break
         assert aba_done and cursor3.session_id is None
         assert _stored_pending(conn)["c-move"] == (1, 0)
+
+        # Part 4: continuously active large session receiving tracked writes on every tick
+        # does not starve successor sessions (advances past after _MAX_RECONCILE_CONFIRM_ATTEMPTS).
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) "
+            "VALUES ('d-after-active', 'codex', '/tmp/d.jsonl')"
+        )
+        conn.execute(
+            "INSERT INTO session_state "
+            "(session_id, file_mtime, file_size, message_count, tool_count) "
+            "VALUES ('d-after-active', 100.0, 100, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) VALUES ('da-0', 'd-after-active', 0)"
+        )
+        cursor4 = PendingReconcileState(last_completed_session_id="b-next")
+        with StandaloneLifetime().lease(conn) as lease:
+            for step in range(40):
+                cursor4, _ = reconcile_pending_embeds_batch(
+                    lease, cursor=cursor4, page_ids=512, cpu_budget_seconds=0.0001
+                )
+                if cursor4.session_id == "c-move":
+                    # Simulate continuous tracked writes to active session c-move every tick.
+                    with lease.transaction(f"test:active_write_{step}") as tx:
+                        insert_message_embeddings(tx, [("cm-000000", [0.1, 0.2], None)])
+                if _stored_pending(conn).get("d-after-active") == (1, 0):
+                    break
+        assert _stored_pending(conn).get("d-after-active") == (1, 0)
     finally:
         conn.close()

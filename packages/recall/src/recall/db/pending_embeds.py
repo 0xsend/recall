@@ -492,14 +492,22 @@ def reconcile_pending_embeds_batch(
         state = PendingReconcileState()
 
     # If a tracked Recall write touched the session currently being scanned (e.g.
-    # an ABA delete+insert across pages), discard the partial scan for this session
-    # only — unrelated commits to other sessions never bump this session's epoch.
+    # an ABA delete+insert across pages), retry up to `_MAX_RECONCILE_CONFIRM_ATTEMPTS`
+    # then advance past the actively written session so successors are never starved.
     if (
         state.session_id is not None
         and state.started_session_epoch is not None
         and _session_write_epoch(state.session_id) != state.started_session_epoch
     ):
-        state = PendingReconcileState(last_completed_session_id=state.last_completed_session_id)
+        if state.confirm_attempts + 1 < _MAX_RECONCILE_CONFIRM_ATTEMPTS:
+            state = PendingReconcileState(
+                last_completed_session_id=state.last_completed_session_id,
+                confirm_attempts=state.confirm_attempts + 1,
+            )
+        else:
+            state = PendingReconcileState(
+                last_completed_session_id=state.session_id,
+            )
 
     def inspect(
         conn: duckdb.DuckDBPyConnection,
@@ -576,7 +584,7 @@ def reconcile_pending_embeds_batch(
                 multi_tick = False
                 confirm_target = None
                 confirm_stored = None
-                confirm_attempts = 0
+                # Preserve attempt counter when retrying after an epoch reset on this session.
                 started_epoch = _session_write_epoch(sid)
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,

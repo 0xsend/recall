@@ -884,10 +884,70 @@ def test_offline_rebuild_budget_error_propagates_without_refusal_hold_and_allows
     finally:
         ro.close()
 
-    # After raising the limit (restoring normal budget), ordinary open succeeds to schema 45.
+    # Also verify daemon startup self-repair propagates PendingBackfillBudgetError
+    # without writing `daemon-refused`, so raising the limit lets startup succeed!
+    import asyncio
+
+    from recall.services.rpc_server import RpcServer
+
+    server = RpcServer(config)
+    with monkeypatch.context() as m:
+        m.setattr(pe, "_bucket_budget_bytes", lambda _c: (100, "16.0 MiB"))
+        with pytest.raises(PendingBackfillBudgetError):
+            asyncio.run(server._run_startup_self_repair())
+    assert not (data_dir / "daemon-refused").exists()
+
+    # After raising the limit (restoring normal budget), ordinary startup succeeds to schema 45.
+    asyncio.run(server._run_startup_self_repair())
+    server._database.close()
     reopened = connect(config)
     try:
         assert get_schema_version(reopened) == 45
         assert _stored_pending(reopened) == {"s-idle": (10, 0)}
     finally:
         reopened.close()
+
+
+def test_supersede_moved_apply_upgrades_schema_44_cleanly(tmp_path: Path) -> None:
+    """`recall db supersede-moved --apply` on an unupgraded schema-44 database upgrades
+    cleanly to schema 45 instead of failing with a raw CatalogException."""
+    from recall.cli.db import _supersede_moved_locally
+    from recall.db.fts_sidecar import open_sidecar, sidecar_path
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "recall.duckdb"
+    conn = _build_schema_44_db(db_path, embed_dim=4)
+    try:
+        _seed_session_rows(
+            conn,
+            "s-v44-move",
+            num_messages=2,
+            embedded_messages=1,
+            num_tool_calls=0,
+            embedded_tool_calls=0,
+        )
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+    open_sidecar(sidecar_path(data_dir)).close()
+
+    config = AppConfig(
+        data_dir=data_dir,
+        db_path=db_path,
+        lock_path=data_dir / "recall.lock",
+        config_path=tmp_path / "config.toml",
+        fts=FtsConfig(backend="sqlite_sidecar"),
+        embedding=EmbeddingConfig(dimensions=4),
+        daemon=DaemonConfig(mode=DaemonMode.POLL),
+        cli=CliConfig(),
+    )
+    _plans, _census, superseded = _supersede_moved_locally(config, apply=True)
+    assert superseded == 0
+
+    ro = _native.duckdb_connect(str(db_path), read_only=True)
+    try:
+        assert get_schema_version(ro) == 45
+        assert _stored_pending(ro) == {"s-v44-move": (1, 0)}
+    finally:
+        ro.close()

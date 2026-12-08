@@ -498,6 +498,10 @@ def run_startup_self_repair_on(
     except (DaemonStartupRefused, SchemaTooNewError):
         raise
     except Exception as error:
+        from recall.db.pending_embeds import PendingBackfillBudgetError
+
+        if isinstance(error, PendingBackfillBudgetError):
+            raise
         message = (
             f"refusing to start: startup recovery failed: {error}; "
             "retain the recovery files and run `recall db rebuild-indexes` offline "
