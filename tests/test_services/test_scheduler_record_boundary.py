@@ -97,6 +97,8 @@ def test_systemd_default_working_directory_is_account_home(
             "FragmentPath": str(account / "recall-daemon.service"),
             "Environment": "RECALL_DATA_DIR=relative",
             "UnsetEnvironment": "",
+            "PassEnvironment": "",
+            "User": "",
             "Type": "simple",
             "WorkingDirectory": cwd,
             "ExecStart": "{ path=/bin/recall ; argv[]=/bin/recall daemon ; }",
