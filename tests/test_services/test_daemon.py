@@ -14,6 +14,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import pytest
@@ -845,6 +846,56 @@ def test_stop_daemon_durable_invokes_systemctl_stop(tmp_path, monkeypatch) -> No
     assert result.stopped is True
     assert result.scheduler == "systemd"
     assert ["systemctl", "--user", "stop", "recall-daemon.service"] in commands
+
+
+@pytest.mark.parametrize(
+    ("daemon_alive", "unit_active", "stopped"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["stopped", "live-pid", "active-unit"],
+)
+def test_stop_daemon_durable_checks_state_after_slow_systemctl_stop(
+    tmp_path, monkeypatch, daemon_alive: bool, unit_active: bool, stopped: bool
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = _app_config(tmp_path)
+    service_path = tmp_path / ".config/systemd/user/recall-daemon.service"
+    service_path.parent.mkdir(parents=True, exist_ok=True)
+    service_path.write_text("[Service]\nType=simple\n", encoding="utf-8")
+    config.data_dir.mkdir(parents=True)
+    pid_path = config.data_dir / "recall.pid"
+    pid_path.write_text("12345", encoding="utf-8")
+    now = 0.0
+
+    def fake_run(args: list[str], **_kwargs) -> CompletedProcess:
+        nonlocal now
+        assert args == ["systemctl", "--user", "stop", "recall-daemon.service"]
+        now += 11.0
+        return CompletedProcess(args)
+
+    monkeypatch.setattr(daemon_module.sys, "platform", "linux")
+    monkeypatch.setattr(daemon_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        daemon_module,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now,
+            sleep=lambda _seconds: pytest.fail("stop budget is exhausted"),
+        ),
+    )
+    monkeypatch.setattr(daemon_module, "_process_is_alive", lambda _pid: now == 0 or daemon_alive)
+    monkeypatch.setattr(
+        daemon_module, "_systemd_unit_active", lambda _unit: now == 0 or unit_active
+    )
+
+    result = stop_daemon_durable(config)
+
+    assert result.stopped is stopped
+    if stopped:
+        assert not pid_path.exists()
+    else:
+        assert result.message == "daemon still alive or scheduler still loaded after 0.0s"
+        if daemon_alive:
+            assert pid_path.exists()
 
 
 def test_stop_daemon_durable_polls_until_pid_is_gone(tmp_path, monkeypatch) -> None:
