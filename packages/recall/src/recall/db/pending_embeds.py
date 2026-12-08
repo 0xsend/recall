@@ -197,6 +197,7 @@ def _apply_pending_deltas(
 ) -> None:
     touched = sorted(set(before_m) | set(after_m) | set(before_tc) | set(after_tc))
     for session_id in touched:
+        _bump_session_write_epoch(session_id)
         delta_m = after_m.get(session_id, 0) - before_m.get(session_id, 0)
         delta_tc = after_tc.get(session_id, 0) - before_tc.get(session_id, 0)
         if delta_m == 0 and delta_tc == 0:
@@ -297,6 +298,7 @@ def track_pending_embeds(
 
 def delete_session_pending_embeds(transaction: TransactionCapability, session_id: str) -> None:
     """Remove a deleted session's durable pending-count row inside `transaction`."""
+    _bump_session_write_epoch(session_id)
     transaction.call(
         "pending_embeds:delete_session",
         lambda conn: conn.execute(
@@ -345,6 +347,7 @@ def recompute_session_pending_embeds(
     transaction: TransactionCapability, session_id: str
 ) -> tuple[int, int]:
     """Recompute and persist exact pending counts for one session inside `transaction`."""
+    _bump_session_write_epoch(session_id)
 
     def work(conn: duckdb.DuckDBPyConnection) -> tuple[int, int]:
         actual_m, actual_tc = _count_session_pending_exact(conn, session_id)
@@ -372,6 +375,21 @@ def recompute_session_pending_embeds(
 
 
 _MAX_RECONCILE_CONFIRM_ATTEMPTS: Final = 2
+_rebuild_epoch: int = 0
+_session_write_epochs: dict[str, int] = {}
+
+
+def _bump_session_write_epoch(session_id: str) -> None:
+    _session_write_epochs[session_id] = _session_write_epochs.get(session_id, 0) + 1
+
+
+def _bump_rebuild_epoch() -> None:
+    global _rebuild_epoch
+    _rebuild_epoch += 1
+
+
+def _session_write_epoch(session_id: str) -> tuple[int, int]:
+    return (_rebuild_epoch, _session_write_epochs.get(session_id, 0))
 
 
 def _id_digest_128(row_id: str) -> int:
@@ -397,6 +415,7 @@ class PendingReconcileState:
     confirm_target: tuple[tuple[int, int], tuple[int, int]] | None = None
     confirm_stored: tuple[int, int] | None = None
     confirm_attempts: int = 0
+    started_session_epoch: tuple[int, int] | None = None
 
 
 def _load_reconcile_phase_page(
@@ -472,11 +491,21 @@ def reconcile_pending_embeds_batch(
     else:
         state = PendingReconcileState()
 
+    # If a tracked Recall write touched the session currently being scanned (e.g.
+    # an ABA delete+insert across pages), discard the partial scan for this session
+    # only — unrelated commits to other sessions never bump this session's epoch.
+    if (
+        state.session_id is not None
+        and state.started_session_epoch is not None
+        and _session_write_epoch(state.session_id) != state.started_session_epoch
+    ):
+        state = PendingReconcileState(last_completed_session_id=state.last_completed_session_id)
+
     def inspect(
         conn: duckdb.DuckDBPyConnection,
     ) -> tuple[
         PendingReconcileState,
-        list[tuple[str, tuple[int, int], tuple[int, int]]],
+        list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]],
     ]:
         cpu_start = time.process_time()
         last_completed = state.last_completed_session_id
@@ -494,14 +523,15 @@ def reconcile_pending_embeds_batch(
         confirm_target = state.confirm_target
         confirm_stored = state.confirm_stored
         confirm_attempts = state.confirm_attempts
-        mismatches: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+        started_epoch = state.started_session_epoch
+        mismatches: list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]] = []
         completed_sessions = 0
         steps = 0
 
         def _reset_session() -> None:
             nonlocal session_id, phase, last_id, pending_ids, paged, more_pages
             nonlocal acc_m, acc_tc, dig_m, dig_tc, multi_tick
-            nonlocal confirm_target, confirm_stored, confirm_attempts
+            nonlocal confirm_target, confirm_stored, confirm_attempts, started_epoch
             session_id = None
             phase = "messages"
             last_id = None
@@ -516,6 +546,7 @@ def reconcile_pending_embeds_batch(
             confirm_target = None
             confirm_stored = None
             confirm_attempts = 0
+            started_epoch = None
 
         while completed_sessions < batch_size:
             if steps > 0 and (time.process_time() - cpu_start) >= cpu_budget_seconds:
@@ -546,6 +577,7 @@ def reconcile_pending_embeds_batch(
                 confirm_target = None
                 confirm_stored = None
                 confirm_attempts = 0
+                started_epoch = _session_write_epoch(sid)
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,
                     session_id=sid,
@@ -629,7 +661,8 @@ def reconcile_pending_embeds_batch(
                 continue
 
             if not multi_tick:
-                mismatches.append((sid, stored, actual))
+                assert started_epoch is not None
+                mismatches.append((sid, stored, actual, started_epoch))
                 last_completed = sid
                 _reset_session()
                 completed_sessions += 1
@@ -639,7 +672,8 @@ def reconcile_pending_embeds_batch(
             if confirm_target == (actual, digest) and confirm_stored == stored:
                 # Two independent complete passes over `sid` observed the exact
                 # same set of unembedded message and tool-call IDs; safe to publish.
-                mismatches.append((sid, stored, actual))
+                assert started_epoch is not None
+                mismatches.append((sid, stored, actual, started_epoch))
                 last_completed = sid
                 _reset_session()
                 completed_sessions += 1
@@ -662,6 +696,7 @@ def reconcile_pending_embeds_batch(
                 dig_m = 0
                 dig_tc = 0
                 multi_tick = True
+                started_epoch = _session_write_epoch(sid)
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,
                     session_id=sid,
@@ -696,6 +731,7 @@ def reconcile_pending_embeds_batch(
             confirm_target=confirm_target,
             confirm_stored=confirm_stored,
             confirm_attempts=confirm_attempts,
+            started_session_epoch=started_epoch,
         )
         return next_state, mismatches
 
@@ -707,7 +743,9 @@ def reconcile_pending_embeds_batch(
 
         def apply_repairs(conn: duckdb.DuckDBPyConnection) -> int:
             applied = 0
-            for session_id, expected_stored, actual in mismatches:
+            for session_id, expected_stored, actual, expected_epoch in mismatches:
+                if _session_write_epoch(session_id) != expected_epoch:
+                    continue
                 row = conn.execute(
                     "SELECT pending_messages, pending_tool_calls "
                     "FROM session_pending_embeds WHERE session_id = ?",
@@ -717,6 +755,7 @@ def reconcile_pending_embeds_batch(
                 cur = (int(row[0]), int(row[1])) if row is not None else (0, 0)
                 if cur != expected_stored:
                     continue
+                _bump_session_write_epoch(session_id)
                 _write_session_pending_row(
                     conn,
                     session_id,
@@ -1131,6 +1170,7 @@ def rebuild_session_pending_embeds(
     """Rebuild `session_pending_embeds` from canonical tables inside `transaction`."""
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
+        _bump_rebuild_epoch()
         conn.execute("DELETE FROM session_pending_embeds")
         pass_budget = _BackfillPassBudget(MAX_BACKFILL_BUCKETS)
         destination_empty = True
