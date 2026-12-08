@@ -2454,7 +2454,8 @@ def _wait_for_durable_stop(
 ) -> DaemonStopResult:
     deadline = time.monotonic() + timeout
     pid_path = config.data_dir / "recall.pid"
-    while time.monotonic() < deadline:
+    # Observe the stop even when the scheduler command has used the entire budget.
+    while True:
         scheduler_is_stopped = scheduler_stopped()
         process_stopped = pid is None or not _process_is_alive(pid)
         pidfile_released, removed_stale_pidfile = _release_pidfile_if_stale(pid_path)
@@ -2466,7 +2467,12 @@ def _wait_for_durable_stop(
                 duration_seconds=_elapsed(started_at),
                 message="removed stale daemon pidfile" if removed_stale_pidfile else None,
             )
-        time.sleep(0.1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+        if time.monotonic() >= deadline:
+            break
     return DaemonStopResult(
         scheduler=scheduler,
         stopped=False,
