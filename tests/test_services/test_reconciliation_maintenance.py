@@ -450,18 +450,11 @@ def test_idle_scheduler_rescans_for_a_retry_that_comes_due(lane: Lane) -> None:
     asyncio.run(scenario())
 
 
-async def _until(condition, *, deadline_seconds: float = 20.0) -> None:
-    deadline = time.monotonic() + deadline_seconds
-    while not condition():
-        assert time.monotonic() < deadline, "condition not reached before the deadline"
-        await asyncio.sleep(0.05)
-
-
 def _run_active_observation_until(server, condition) -> None:
     async def scenario() -> None:
         task = asyncio.create_task(server._run_active_observation_loop())
         try:
-            await _until(condition)
+            await wait_for(condition, seconds=20)
         finally:
             server._shutdown_event.set()
             await task
@@ -505,13 +498,19 @@ def test_active_observation_records_a_refusal_without_failing_the_loop(
         grown = fixture(lambda catalog, _conn: catalog.get("claude_code", other))
         assert grown is not None
 
-    def settled() -> bool:
-        refused = fixture(lambda catalog, _conn: catalog.get("claude_code", path))
+    def catalog_settled(conn: duckdb.DuckDBPyConnection) -> bool:
+        catalog = SourceCatalog(conn, clock=time.time)
+        refused = catalog.get("claude_code", path)
         recorded = refused is not None and refused.last_error is not None
         if mixed:
-            observed = fixture(lambda catalog, _conn: catalog.get("claude_code", other))
+            observed = catalog.get("claude_code", other)
             assert observed is not None and grown is not None
             recorded = recorded and observed.signature != grown.signature
+        return recorded
+
+    async def settled() -> bool:
+        # The live loop commits on the parent connection during this poll.
+        recorded = await server._run_readonly(catalog_settled)
         return recorded or server._active_observation_error is not None
 
     _run_active_observation_until(server, settled)

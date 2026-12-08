@@ -12,6 +12,7 @@ from typing import Any, cast
 import duckdb
 import pytest
 from recall.core.config import AppConfig
+from recall.core.types import SearchMode
 from recall.db.fts_sidecar import ensure_sidecar
 from recall.services.rpc_server import ClientConnection, RpcServer, _PeerStreamReader
 
@@ -215,12 +216,25 @@ def test_idle_keyword_tool_and_auto_fallback_have_no_wait_frames(monkeypatch, pa
 )
 def test_timeout_names_active_and_largest_phase_and_cleans_up(monkeypatch, phase):
     monkeypatch.setattr(rpc, "_READ_REQUEST_TIMEOUT", 0.1)
+    loop_factory = _VirtualClockLoop if phase == "enrichment_wait" else None
 
     async def scenario():
         server = RpcServer()
-        # Initialization is not part of these phase barriers. Otherwise the
-        # schema-open cost can legitimately become the largest phase under load.
-        await server._run_readonly(lambda conn: conn.execute("SELECT 1").fetchone())
+        if phase == "enrichment_wait":
+            # Explicit vector mode is already known. Resolve it without a worker
+            # so real cursor scheduling cannot spend the enrichment wait budget.
+            async def resolve_vector(_work):
+                return SearchMode.VECTOR
+
+            monkeypatch.setattr(server, "_run_readonly_on", resolve_vector)
+            clock = _LoopClockProxy(cast(_VirtualClockLoop, asyncio.get_running_loop()))
+            monkeypatch.setattr(rpc, "time", clock)
+            monkeypatch.setattr(
+                importlib.import_module("recall.services.search_request"), "time", clock
+            )
+        else:
+            # Initialize the database outside the measured request.
+            await server._run_readonly(lambda conn: conn.execute("SELECT 1").fetchone())
         prepared(monkeypatch, server)
         writer = Writer()
         owner = None
@@ -312,7 +326,7 @@ def test_timeout_names_active_and_largest_phase_and_cleans_up(monkeypatch, phase
                 await owner
             await server.stop()
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=loop_factory)
 
 
 def test_retry_frames_are_bounded_and_correlated(monkeypatch):
