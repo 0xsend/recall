@@ -910,23 +910,78 @@ def test_offline_rebuild_budget_error_propagates_without_refusal_hold_and_allows
 
 def test_supersede_moved_apply_upgrades_schema_44_cleanly(tmp_path: Path) -> None:
     """`recall db supersede-moved --apply` on an unupgraded schema-44 database upgrades
-    cleanly to schema 45 instead of failing with a raw CatalogException."""
+    cleanly to schema 45, executes `supersede_moved_duplicate` (`delete_session` against
+    `session_pending_embeds`), and matches the independent recount."""
+    import hashlib
+
     from recall.cli.db import _supersede_moved_locally
     from recall.db.fts_sidecar import open_sidecar, sidecar_path
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "recall.duckdb"
+    succ_dir = tmp_path / "new"
+    succ_dir.mkdir(parents=True, exist_ok=True)
+    succ_file = succ_dir / "moved.jsonl"
+    payload = b'{"type":"user","content":"moved transcript prefix"}\n'
+    succ_file.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    pred_path = str(tmp_path / "old" / "moved.jsonl")
+    st = succ_file.stat()
+
     conn = _build_schema_44_db(db_path, embed_dim=4)
     try:
         _seed_session_rows(
             conn,
-            "s-v44-move",
+            "s-v44-pred",
             num_messages=2,
             embedded_messages=1,
             num_tool_calls=0,
             embedded_tool_calls=0,
         )
+        _seed_session_rows(
+            conn,
+            "s-v44-succ",
+            num_messages=3,
+            embedded_messages=0,
+            num_tool_calls=0,
+            embedded_tool_calls=0,
+        )
+        conn.execute(
+            "UPDATE sessions SET source = 'codex', source_path = ?, source_session_id = 'mv-1' "
+            "WHERE id = 's-v44-pred'",
+            [pred_path],
+        )
+        conn.execute(
+            "UPDATE sessions SET source = 'codex', source_path = ?, source_session_id = 'mv-1' "
+            "WHERE id = 's-v44-succ'",
+            [str(succ_file)],
+        )
+        for key, path, sid, missing in (
+            ("codex:" + pred_path, pred_path, "s-v44-pred", True),
+            ("codex:" + str(succ_file), str(succ_file), "s-v44-succ", False),
+        ):
+            conn.execute(
+                "INSERT INTO source_files ("
+                "source_key, source, source_path, root_path, session_id, dev, inode, "
+                "ctime_ns, mtime_ns, size, desired_generation, committed_generation, "
+                "committed_offset, committed_prefix_sha256, missing, observed_at"
+                ") VALUES (?, 'codex', ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, 100.0)",
+                [
+                    key,
+                    path,
+                    str(tmp_path),
+                    sid,
+                    int(st.st_dev),
+                    int(st.st_ino),
+                    int(st.st_ctime_ns),
+                    int(st.st_mtime_ns),
+                    len(payload),
+                    len(payload),
+                    digest,
+                    missing,
+                ],
+            )
         conn.execute("CHECKPOINT")
     finally:
         conn.close()
@@ -943,11 +998,12 @@ def test_supersede_moved_apply_upgrades_schema_44_cleanly(tmp_path: Path) -> Non
         cli=CliConfig(),
     )
     _plans, _census, superseded = _supersede_moved_locally(config, apply=True)
-    assert superseded == 0
+    assert superseded == 1
 
     ro = _native.duckdb_connect(str(db_path), read_only=True)
     try:
         assert get_schema_version(ro) == 45
-        assert _stored_pending(ro) == {"s-v44-move": (1, 0)}
+        assert _stored_pending(ro) == _independent_oracle(ro)
+        assert "s-v44-succ" not in _stored_pending(ro)
     finally:
         ro.close()

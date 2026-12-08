@@ -170,13 +170,15 @@ def _make_session(
 
 def test_scenario_4_status_pending_counts_succeed_under_16mb_limit(tmp_path: Path) -> None:
     """Scenario 4 regression: under a tight 16MB DuckDB memory_limit on a populated
-    schema-45 DB, `count_pending_split` and read-only `daemon_status` succeed with exact
-    counts and leave the snapshot transaction intact (no OOM / #231 abort)."""
-    config = _app_config(tmp_path, embed_dim=384)
+    schema-45 DB (240k messages / 180k embedded — proven to OOM on main 04a20fb8 at
+    16MB with `failed to pin block of size 256.0 KiB`), `count_pending_split` and
+    read-only `daemon_status` succeed with exact counts and leave the snapshot
+    transaction intact (no OOM / #231 abort)."""
+    config = _app_config(tmp_path, embed_dim=8)
     conn = _native.duckdb_connect(str(config.db_path))
     try:
-        ensure_schema(conn, embed_dim=384)
-        # 60,000 messages across 200 sessions, 45,000 embedded -> 15,000 pending.
+        ensure_schema(conn, embed_dim=8)
+        # 240,000 messages across 200 sessions (1,200/session), 180,000 embedded -> 60,000 pending.
         conn.execute(
             "INSERT INTO sessions (id, source, source_path) "
             "SELECT 's-' || lpad(CAST(i AS VARCHAR), 4, '0'), 'codex', '/tmp/s-' || i "
@@ -186,19 +188,19 @@ def test_scenario_4_status_pending_counts_succeed_under_16mb_limit(tmp_path: Pat
             "INSERT INTO session_state "
             "(session_id, file_mtime, file_size, message_count, tool_count) "
             "SELECT 's-' || lpad(CAST(i AS VARCHAR), 4, '0'), "
-            "CASE WHEN i < 150 THEN 100.0 ELSE 9999999999.0 END, 100, 300, 0 "
+            "CASE WHEN i < 150 THEN 100.0 ELSE 9999999999.0 END, 100, 1200, 0 "
             "FROM range(200) t(i)"
         )
         conn.execute(
             "INSERT INTO messages (id, session_id, idx) "
             "SELECT 'm-' || lpad(CAST(i AS VARCHAR), 8, '0'), "
             "'s-' || lpad(CAST(i % 200 AS VARCHAR), 4, '0'), i // 200 "
-            "FROM range(60000) t(i)"
+            "FROM range(240000) t(i)"
         )
         conn.execute(
             "INSERT INTO message_embeddings (message_id, content_embedding) "
-            "SELECT id, array_value(" + ", ".join(["0.1::FLOAT"] * 384) + ") "
-            "FROM messages WHERE idx < 225"
+            "SELECT id, array_value(" + ", ".join(["0.1::FLOAT"] * 8) + ") "
+            "FROM messages WHERE idx < 900"
         )
         from recall.db.pending_embeds import rebuild_session_pending_embeds
 
@@ -220,7 +222,7 @@ def test_scenario_4_status_pending_counts_succeed_under_16mb_limit(tmp_path: Pat
         ro.execute("SET threads = 2")
 
         split = count_pending_split(ro, 600, now=10_000.0)
-        assert split == PendingSplit(eligible=150 * 75, held=50 * 75, measured_at=10_000.0)
+        assert split == PendingSplit(eligible=150 * 300, held=50 * 300, measured_at=10_000.0)
 
         ro.execute("BEGIN TRANSACTION READ ONLY")
         try:
@@ -233,8 +235,8 @@ def test_scenario_4_status_pending_counts_succeed_under_16mb_limit(tmp_path: Pat
         finally:
             ro.execute("ROLLBACK")
 
-        assert status.embed_pending_eligible == 150 * 75
-        assert status.embed_pending_held == 50 * 75
+        assert status.embed_pending_eligible == 150 * 300
+        assert status.embed_pending_held == 50 * 300
         assert status.embed_pending_measured_at is not None
     finally:
         ro.close()
