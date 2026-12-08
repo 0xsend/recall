@@ -186,20 +186,25 @@ class ManualRepair(RepairProtocol):
                     self._hold("the refusal marker is unreadable")
                 with owned_connection(owner, "manual:source", self._open) as lease:
                     was_refused = refusal_marker_path(self.data_dir).exists()
+                    self._ensure_schema_if_unarmed(lease)
+                    row = lease.call("manual:state", load_repair_row)
+                    marker = read_events(self.data_dir).classify(row)
+                    is_release_shortcut = (
+                        row.release_certificate is not None
+                        and marker.value in {"none", "replay"}
+                        and (was_refused or _records(read_events(self.data_dir)))
+                    )
+                    if not is_release_shortcut and row.phase == "idle":
+                        # Upgrade an idle pre-45 DB before writing `daemon-refused` so a
+                        # cleanly rolled-back `PendingBackfillBudgetError` never leaves a hold.
+                        self._ensure_schema_at_current(lease)
                     if not was_refused:
                         write_refusal_marker(
                             self.data_dir,
                             "explicit manual recovery owns this database; "
                             "verified release is required",
                         )
-                    self._ensure_schema_if_unarmed(lease)
-                    row = lease.call("manual:state", load_repair_row)
-                    marker = read_events(self.data_dir).classify(row)
-                    if (
-                        row.release_certificate is not None
-                        and marker.value in {"none", "replay"}
-                        and (was_refused or _records(read_events(self.data_dir)))
-                    ):
+                    if is_release_shortcut:
                         if compact:
                             stats = estimate_bloat_ratio_on(lease, self.config.db_path)
                             self._compact_result = CompactResult(stats, stats, {}, 0, False, None)
@@ -210,8 +215,6 @@ class ManualRepair(RepairProtocol):
                         break_to_finalize = True
                     else:
                         break_to_finalize = False
-                        if row.phase == "idle":
-                            self._ensure_schema_at_current(lease)
                         require_replaceable_sidecar(self.config, lifetime=owner)
                         row = self._select(lease, row)
                         arm = self._arm_manual(lease, row)
@@ -253,6 +256,10 @@ class ManualRepair(RepairProtocol):
             except DaemonStartupRefused:
                 raise
             except Exception as error:
+                from recall.db.pending_embeds import PendingBackfillBudgetError
+
+                if isinstance(error, PendingBackfillBudgetError):
+                    raise
                 if isinstance(error, duckdb.IOException) and is_lock_conflict(error):
                     raise
                 owner.observe(error, "manual:recovery")

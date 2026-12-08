@@ -820,3 +820,74 @@ def test_interrupted_schema_44_manual_rebuild_recovers_before_upgrading_to_45(
         assert _stored_pending(ro2) == expected
     finally:
         ro2.close()
+
+
+def test_offline_rebuild_budget_error_propagates_without_refusal_hold_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle schema-44 DB hitting PendingBackfillBudgetError via offline rebuild propagates
+    the typed budget error without leaving a daemon-refused hold, so raising the limit lets
+    ordinary startup succeed cleanly."""
+    import recall.db.pending_embeds as pe
+    from recall.db.connection import connect
+    from recall.db.fts_sidecar import open_sidecar, sidecar_path
+    from recall.services.manual_repair import ManualRepair
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "recall.duckdb"
+    conn = _build_schema_44_db(db_path, embed_dim=2)
+    try:
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) "
+            "VALUES ('s-idle', 'codex', '/tmp/s-idle.jsonl')"
+        )
+        conn.execute(
+            "INSERT INTO session_state "
+            "(session_id, file_mtime, file_size, message_count, tool_count) "
+            "VALUES ('s-idle', 100.0, 100, 500, 0)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'im-' || i, 's-idle', i FROM range(500) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO message_embeddings (message_id, content_embedding) "
+            "SELECT id, [0.1, 0.2] FROM messages WHERE idx < 490"
+        )
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+    open_sidecar(sidecar_path(data_dir)).close()
+
+    config = AppConfig(
+        data_dir=data_dir,
+        db_path=db_path,
+        lock_path=data_dir / "recall.lock",
+        config_path=tmp_path / "config.toml",
+        fts=FtsConfig(backend="sqlite_sidecar"),
+        embedding=EmbeddingConfig(dimensions=2),
+        daemon=DaemonConfig(mode=DaemonMode.POLL),
+        cli=CliConfig(),
+    )
+
+    with monkeypatch.context() as m:
+        m.setattr(pe, "_bucket_budget_bytes", lambda _c: (100, "16.0 MiB"))
+        with pytest.raises(PendingBackfillBudgetError):
+            ManualRepair(config).execute()
+
+    # Rolled back cleanly to schema 44 with NO daemon-refused hold.
+    assert not (data_dir / "daemon-refused").exists()
+    ro = _native.duckdb_connect(str(db_path), read_only=True)
+    try:
+        assert get_schema_version(ro) == 44
+    finally:
+        ro.close()
+
+    # After raising the limit (restoring normal budget), ordinary open succeeds to schema 45.
+    reopened = connect(config)
+    try:
+        assert get_schema_version(reopened) == 45
+        assert _stored_pending(reopened) == {"s-idle": (10, 0)}
+    finally:
+        reopened.close()

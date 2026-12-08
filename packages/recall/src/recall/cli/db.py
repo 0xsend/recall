@@ -259,12 +259,13 @@ def _rebuild_indexes_locally(
     (or another indexer) owns the database, and the operator must stop it
     rather than have this command race the writer.
     """
+    from recall.db.pending_embeds import PendingBackfillBudgetError
     from recall.services.manual_repair import ManualRepair
 
     try:
         with _translate_writer_lock_errors(lambda: _daemon_holds_message(config)):
             return ManualRepair(config, external_oracle=external_oracle).execute()
-    except SchemaTooNewError as err:
+    except (SchemaTooNewError, PendingBackfillBudgetError) as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=1) from err
     except DaemonStartupRefused as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=err.exit_code) from err

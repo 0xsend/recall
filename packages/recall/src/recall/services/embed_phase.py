@@ -25,7 +25,7 @@ from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.mutations import execute_count
 from recall.db.pending_embeds import (
     PendingReconcileState,
-    recompute_session_pending_embeds,
+    delete_session_pending_embeds,
     reconcile_pending_embeds_batch,
 )
 from recall.services.enrichment_inputs import (
@@ -714,16 +714,15 @@ def _prepare_embed_cycle(
                     continue
                 selected = page.targets
                 if selected.count == 0:
-                    # `session_pending_embeds` overstated work for this session;
-                    # repair it in-place on the writer snapshot path so a stale
-                    # row cannot wedge the roster (even at max_sessions=1).
+                    # `select_pending_targets` already proved zero unembedded messages and
+                    # zero unembedded tool calls for this session in the same writer turn;
+                    # delete the stale summary row directly without rescanning the session.
                     with lease.transaction("embed_snapshot:repair_stale_pending") as tx:
-                        actual = recompute_session_pending_embeds(tx, session_id)
+                        delete_session_pending_embeds(tx, session_id)
                     logger.warning(
                         "repaired stale session_pending_embeds row during embed snapshot "
-                        "session_id=%s actual=%s",
+                        "session_id=%s actual=(0, 0)",
                         session_id,
-                        actual,
                     )
                     repairs += 1
                     repaired_any = True

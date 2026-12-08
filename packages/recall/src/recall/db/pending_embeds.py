@@ -8,6 +8,7 @@ corpus-wide anti-joins at status time.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
@@ -370,6 +371,13 @@ def recompute_session_pending_embeds(
     return transaction.call("pending_embeds:recompute_session", work)
 
 
+_MAX_RECONCILE_CONFIRM_ATTEMPTS: Final = 2
+
+
+def _id_digest_128(row_id: str) -> int:
+    return int.from_bytes(hashlib.blake2b(row_id.encode("utf-8"), digest_size=16).digest(), "big")
+
+
 @dataclass(frozen=True)
 class PendingReconcileState:
     """Resumable cursor for bounded round-robin `session_pending_embeds` verification."""
@@ -383,38 +391,12 @@ class PendingReconcileState:
     more_pages: bool = False
     acc_messages: int = 0
     acc_tool_calls: int = 0
-    started_generation: object | None = None
-    start_fingerprint: tuple[int, int, int, int, int, int] | None = None
-
-
-def _reconcile_fingerprint(
-    conn: duckdb.DuckDBPyConnection, session_id: str
-) -> tuple[int, int, int, int, int, int]:
-    """O(1) table-metadata + PK fingerprint detecting any write during a multi-tick scan."""
-    stored_row = conn.execute(
-        "SELECT pending_messages, pending_tool_calls "
-        "FROM session_pending_embeds WHERE session_id = ?",
-        [session_id],
-    ).fetchone()
-    stored_m, stored_tc = (
-        (int(stored_row[0]), int(stored_row[1])) if stored_row is not None else (0, 0)
-    )
-    counts_row = conn.execute(
-        "SELECT "
-        "(SELECT COUNT(*) FROM messages), "
-        "(SELECT COUNT(*) FROM tool_calls), "
-        "(SELECT COUNT(*) FROM message_embeddings), "
-        "(SELECT COUNT(*) FROM tool_call_embeddings)"
-    ).fetchone()
-    assert counts_row is not None
-    return (
-        stored_m,
-        stored_tc,
-        int(counts_row[0]),
-        int(counts_row[1]),
-        int(counts_row[2]),
-        int(counts_row[3]),
-    )
+    digest_messages: int = 0
+    digest_tool_calls: int = 0
+    multi_tick: bool = False
+    confirm_target: tuple[tuple[int, int], tuple[int, int]] | None = None
+    confirm_stored: tuple[int, int] | None = None
+    confirm_attempts: int = 0
 
 
 def _load_reconcile_phase_page(
@@ -475,12 +457,13 @@ def reconcile_pending_embeds_batch(
     """Verify sessions incrementally in round-robin order and repair any drift.
 
     Reads first so healthy ticks perform zero writes; opens a write transaction
-    only when an overcount or undercount is detected. Large sessions are verified
-    across bounded keyset pages (never skipped), and each tick yields once its
-    CPU budget is reached. Repairs validate an O(1) fingerprint (plus caller
-    `work_generation`) before publishing the accumulated count so even mammoth
-    session repairs stay bounded well under 1 CPU-second.
+    only when an overcount or undercount is confirmed. Large sessions are
+    verified across bounded keyset pages (never skipped), unrelated commits to
+    other sessions never restart an in-progress scan, and any multi-tick
+    mismatch requires a session-scoped 128-bit membership-digest confirmation
+    pass so torn same-cardinality moves between pages cannot corrupt summaries.
     """
+    del work_generation  # Invalidation is session-scoped via membership digest, not DB-wide.
     assert batch_size > 0 and page_ids > 0 and cpu_budget_seconds > 0
     if isinstance(cursor, PendingReconcileState):
         state = cursor
@@ -489,18 +472,11 @@ def reconcile_pending_embeds_batch(
     else:
         state = PendingReconcileState()
 
-    if (
-        state.session_id is not None
-        and work_generation is not None
-        and state.started_generation is not work_generation
-    ):
-        state = PendingReconcileState(last_completed_session_id=state.last_completed_session_id)
-
     def inspect(
         conn: duckdb.DuckDBPyConnection,
     ) -> tuple[
         PendingReconcileState,
-        list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int, int, int, int, int]]],
+        list[tuple[str, tuple[int, int], tuple[int, int]]],
     ]:
         cpu_start = time.process_time()
         last_completed = state.last_completed_session_id
@@ -512,13 +488,34 @@ def reconcile_pending_embeds_batch(
         more_pages = state.more_pages
         acc_m = state.acc_messages
         acc_tc = state.acc_tool_calls
-        started_gen = state.started_generation
-        start_fp = state.start_fingerprint
-        mismatches: list[
-            tuple[str, tuple[int, int], tuple[int, int], tuple[int, int, int, int, int, int]]
-        ] = []
+        dig_m = state.digest_messages
+        dig_tc = state.digest_tool_calls
+        multi_tick = state.multi_tick or (session_id is not None)
+        confirm_target = state.confirm_target
+        confirm_stored = state.confirm_stored
+        confirm_attempts = state.confirm_attempts
+        mismatches: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
         completed_sessions = 0
         steps = 0
+
+        def _reset_session() -> None:
+            nonlocal session_id, phase, last_id, pending_ids, paged, more_pages
+            nonlocal acc_m, acc_tc, dig_m, dig_tc, multi_tick
+            nonlocal confirm_target, confirm_stored, confirm_attempts
+            session_id = None
+            phase = "messages"
+            last_id = None
+            pending_ids = ()
+            paged = False
+            more_pages = False
+            acc_m = 0
+            acc_tc = 0
+            dig_m = 0
+            dig_tc = 0
+            multi_tick = False
+            confirm_target = None
+            confirm_stored = None
+            confirm_attempts = 0
 
         while completed_sessions < batch_size:
             if steps > 0 and (time.process_time() - cpu_start) >= cpu_budget_seconds:
@@ -534,7 +531,8 @@ def reconcile_pending_embeds_batch(
                 if row is None:
                     last_completed = None
                     break
-                session_id = str(row[0])
+                sid = str(row[0])
+                session_id = sid
                 phase = "messages"
                 last_id = None
                 pending_ids = ()
@@ -542,11 +540,15 @@ def reconcile_pending_embeds_batch(
                 more_pages = False
                 acc_m = 0
                 acc_tc = 0
-                started_gen = work_generation
-                start_fp = _reconcile_fingerprint(conn, session_id)
+                dig_m = 0
+                dig_tc = 0
+                multi_tick = False
+                confirm_target = None
+                confirm_stored = None
+                confirm_attempts = 0
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,
-                    session_id=session_id,
+                    session_id=sid,
                     phase="messages",
                     paged=False,
                     last_id=None,
@@ -555,6 +557,8 @@ def reconcile_pending_embeds_batch(
                 steps += 1
                 if pending_ids and (time.process_time() - cpu_start) >= cpu_budget_seconds:
                     break
+            else:
+                sid = session_id
 
             if pending_ids:
                 batch = pending_ids[:_ID_BATCH_SIZE]
@@ -562,22 +566,27 @@ def reconcile_pending_embeds_batch(
                 emb_table = "message_embeddings" if phase == "messages" else "tool_call_embeddings"
                 emb_col = "message_id" if phase == "messages" else "tool_call_id"
                 pred, params = _id_set_predicate(emb_col, batch)
-                cnt_row = conn.execute(
-                    f"SELECT COUNT(*) FROM {emb_table} WHERE {pred}", params
-                ).fetchone()
-                assert cnt_row is not None
-                unembedded = len(batch) - int(cnt_row[0])
-                if phase == "messages":
-                    acc_m += unembedded
-                else:
-                    acc_tc += unembedded
+                embedded = {
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT {emb_col} FROM {emb_table} WHERE {pred}", params
+                    ).fetchall()
+                }
+                for row_id in batch:
+                    if row_id not in embedded:
+                        if phase == "messages":
+                            acc_m += 1
+                            dig_m ^= _id_digest_128(row_id)
+                        else:
+                            acc_tc += 1
+                            dig_tc ^= _id_digest_128(row_id)
                 steps += 1
                 continue
 
             if paged and more_pages:
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,
-                    session_id=session_id,
+                    session_id=sid,
                     phase=phase,
                     paged=True,
                     last_id=last_id,
@@ -593,7 +602,7 @@ def reconcile_pending_embeds_batch(
                 more_pages = False
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,
-                    session_id=session_id,
+                    session_id=sid,
                     phase="tool_calls",
                     paged=False,
                     last_id=None,
@@ -602,11 +611,47 @@ def reconcile_pending_embeds_batch(
                 steps += 1
                 continue
 
-            # Both phases finished for `session_id`: compare against durable summary row.
-            assert start_fp is not None
-            current_fp = _reconcile_fingerprint(conn, session_id)
-            if current_fp != start_fp:
-                session_id = None
+            # Both phases finished for `sid`: compare against durable summary row.
+            stored_row = conn.execute(
+                "SELECT pending_messages, pending_tool_calls "
+                "FROM session_pending_embeds WHERE session_id = ?",
+                [sid],
+            ).fetchone()
+            stored = (int(stored_row[0]), int(stored_row[1])) if stored_row is not None else (0, 0)
+            actual = (acc_m, acc_tc)
+            digest = (dig_m, dig_tc)
+
+            if actual == stored:
+                last_completed = sid
+                _reset_session()
+                completed_sessions += 1
+                steps += 1
+                continue
+
+            if not multi_tick:
+                mismatches.append((sid, stored, actual))
+                last_completed = sid
+                _reset_session()
+                completed_sessions += 1
+                steps += 1
+                continue
+
+            if confirm_target == (actual, digest) and confirm_stored == stored:
+                # Two independent complete passes over `sid` observed the exact
+                # same set of unembedded message and tool-call IDs; safe to publish.
+                mismatches.append((sid, stored, actual))
+                last_completed = sid
+                _reset_session()
+                completed_sessions += 1
+                steps += 1
+                continue
+
+            if confirm_attempts < _MAX_RECONCILE_CONFIRM_ATTEMPTS:
+                # Re-scan this session from page 0 to confirm the membership digest
+                # (immune to unrelated commits on other sessions, rejects torn moves).
+                confirm_target = (actual, digest)
+                confirm_stored = stored
+                confirm_attempts += 1
                 phase = "messages"
                 last_id = None
                 pending_ids = ()
@@ -614,24 +659,24 @@ def reconcile_pending_embeds_batch(
                 more_pages = False
                 acc_m = 0
                 acc_tc = 0
-                started_gen = None
-                start_fp = None
-                break
-            stored = (current_fp[0], current_fp[1])
-            actual = (acc_m, acc_tc)
-            if actual != stored:
-                mismatches.append((session_id, stored, actual, start_fp))
-            last_completed = session_id
-            session_id = None
-            phase = "messages"
-            last_id = None
-            pending_ids = ()
-            paged = False
-            more_pages = False
-            acc_m = 0
-            acc_tc = 0
-            started_gen = None
-            start_fp = None
+                dig_m = 0
+                dig_tc = 0
+                multi_tick = True
+                pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
+                    conn,
+                    session_id=sid,
+                    phase="messages",
+                    paged=False,
+                    last_id=None,
+                    page_ids=page_ids,
+                )
+                steps += 1
+                continue
+
+            # Exhausted confirmation attempts (session is under continuous mutation);
+            # advance so successor sessions are not starved.
+            last_completed = sid
+            _reset_session()
             completed_sessions += 1
             steps += 1
 
@@ -645,8 +690,12 @@ def reconcile_pending_embeds_batch(
             more_pages=more_pages,
             acc_messages=acc_m,
             acc_tool_calls=acc_tc,
-            started_generation=started_gen,
-            start_fingerprint=start_fp,
+            digest_messages=dig_m,
+            digest_tool_calls=dig_tc,
+            multi_tick=multi_tick or (session_id is not None),
+            confirm_target=confirm_target,
+            confirm_stored=confirm_stored,
+            confirm_attempts=confirm_attempts,
         )
         return next_state, mismatches
 
@@ -658,30 +707,30 @@ def reconcile_pending_embeds_batch(
 
         def apply_repairs(conn: duckdb.DuckDBPyConnection) -> int:
             applied = 0
-            for session_id, stored, actual, expected_fp in mismatches:
-                if _reconcile_fingerprint(conn, session_id) != expected_fp:
-                    continue
+            for session_id, expected_stored, actual in mismatches:
                 row = conn.execute(
                     "SELECT pending_messages, pending_tool_calls "
                     "FROM session_pending_embeds WHERE session_id = ?",
                     [session_id],
                 ).fetchone()
                 existed = row is not None
-                cur_m, cur_tc = (int(row[0]), int(row[1])) if row is not None else (0, 0)
+                cur = (int(row[0]), int(row[1])) if row is not None else (0, 0)
+                if cur != expected_stored:
+                    continue
                 _write_session_pending_row(
                     conn,
                     session_id,
                     actual[0],
                     actual[1],
                     existed=existed,
-                    cur_messages=cur_m,
-                    cur_tool_calls=cur_tc,
+                    cur_messages=cur[0],
+                    cur_tool_calls=cur[1],
                 )
                 logger.warning(
                     "repaired session_pending_embeds drift session_id=%s "
                     "stored=%s actual=%s recomputed=%s",
                     session_id,
-                    stored,
+                    expected_stored,
                     actual,
                     actual,
                 )

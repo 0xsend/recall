@@ -834,3 +834,96 @@ def test_large_session_over_16384_paged_repair_and_underflow_recovery(
         assert daemon_status(config, conn=conn).embed_pending_eligible == 0
     finally:
         conn.close()
+
+
+def test_reconcile_unrelated_commits_and_same_cardinality_untracked_move(tmp_path: Path) -> None:
+    """1) Continuous unrelated work_generation bumps between ticks do not starve repair of a
+    large session or its successor.
+    2) An untracked same-cardinality companion move between pages never corrupts a correct
+    summary row."""
+    config = _app_config(tmp_path, embed_dim=2)
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=2)
+        # Seed a-large (5,000 msgs, 2 pending, missing) and b-next (1 pending, missing).
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) VALUES "
+            "('a-large', 'codex', '/tmp/a.jsonl'), ('b-next', 'codex', '/tmp/b.jsonl')"
+        )
+        conn.execute(
+            "INSERT INTO session_state "
+            "(session_id, file_mtime, file_size, message_count, tool_count) VALUES "
+            "('a-large', 100.0, 100, 5000, 0), ('b-next', 100.0, 100, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'al-' || lpad(CAST(i AS VARCHAR), 6, '0'), 'a-large', i "
+            "FROM range(5000) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO message_embeddings (message_id, content_embedding) "
+            "SELECT id, [0.1, 0.2] FROM messages WHERE session_id = 'a-large' AND idx < 4998"
+        )
+        conn.execute("INSERT INTO messages (id, session_id, idx) VALUES ('bn-0', 'b-next', 0)")
+
+        # Part 1: unrelated work_generation changes on every single tick!
+        cursor = PendingReconcileState()
+        with StandaloneLifetime().lease(conn) as lease:
+            for _ in range(400):
+                cursor, _ = reconcile_pending_embeds_batch(
+                    lease,
+                    cursor=cursor,
+                    page_ids=512,
+                    cpu_budget_seconds=0.0001,
+                    work_generation=object(),
+                )
+                if _stored_pending(conn) == {"a-large": (2, 0), "b-next": (1, 0)}:
+                    break
+        assert _stored_pending(conn) == {"a-large": (2, 0), "b-next": (1, 0)}
+
+        # Part 2: same-cardinality untracked companion move between pages on a correct summary.
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) "
+            "VALUES ('c-move', 'codex', '/tmp/c.jsonl')"
+        )
+        conn.execute(
+            "INSERT INTO session_state "
+            "(session_id, file_mtime, file_size, message_count, tool_count) "
+            "VALUES ('c-move', 100.0, 100, 5000, 0)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'cm-' || lpad(CAST(i AS VARCHAR), 6, '0'), 'c-move', i "
+            "FROM range(5000) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO message_embeddings (message_id, content_embedding) "
+            "SELECT id, [0.1, 0.2] FROM messages WHERE session_id = 'c-move' AND idx > 0"
+        )
+        conn.execute("INSERT INTO session_pending_embeds VALUES ('c-move', 1, 0)")
+
+        cursor2 = PendingReconcileState(last_completed_session_id="b-next")
+        moved = False
+        with StandaloneLifetime().lease(conn) as lease:
+            for _ in range(400):
+                cursor2, _ = reconcile_pending_embeds_batch(
+                    lease,
+                    cursor=cursor2,
+                    page_ids=512,
+                    cpu_budget_seconds=0.0001,
+                )
+                if not moved and cursor2.session_id == "c-move" and cursor2.acc_messages == 1:
+                    # Untracked move preserving row count: embed cm-000000, unembed cm-004999.
+                    conn.execute("DELETE FROM message_embeddings WHERE message_id = 'cm-004999'")
+                    conn.execute(
+                        "INSERT INTO message_embeddings (message_id, content_embedding) "
+                        "VALUES ('cm-000000', [0.1, 0.2])"
+                    )
+                    moved = True
+                assert _stored_pending(conn)["c-move"] == (1, 0)
+                if moved and cursor2.session_id is None:
+                    break
+        assert moved and cursor2.session_id is None
+        assert _stored_pending(conn)["c-move"] == (1, 0)
+    finally:
+        conn.close()
