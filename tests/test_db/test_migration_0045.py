@@ -679,3 +679,121 @@ def test_schema_44_read_only_daemon_status_returns_null_pending_without_aborting
         assert status.runtime_unavailable_reason is None
     finally:
         ro.close()
+
+
+def test_combined_leaves_and_grouping_slices_respect_max_backfill_buckets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Combined leaves * grouping slices must not exceed MAX_BACKFILL_BUCKETS (64),
+    even when both dimensions are individually under 64."""
+    import recall.db.pending_embeds as pe
+
+    db_path = tmp_path / "combined_cap.duckdb"
+    conn = _build_schema_44_db(db_path, embed_dim=2)
+    try:
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'cm-' || lpad(CAST(i AS VARCHAR), 6, '0'), "
+            "'cs-' || lpad(CAST(i % 3000 AS VARCHAR), 5, '0'), i // 3000 "
+            "FROM range(7000) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO message_embeddings (message_id, content_embedding) "
+            "SELECT id, [0.1, 0.2] FROM messages WHERE idx = 0 AND hash(id) % 2 = 0"
+        )
+        # With 6,000-byte budget: ~1,500 embeddings => ~20-40 leaves (< 64), and each leaf has
+        # ~3,000 unmatched sessions => ~7 grouping slices (< 64), combined > 64 -> must fail!
+        monkeypatch.setattr(pe, "_bucket_budget_bytes", lambda _c: (6_000, "16.0 MiB"))
+
+        with pytest.raises(PendingBackfillBudgetError) as exc_info:
+            ensure_schema(conn, embed_dim=2)
+
+        assert f"max {MAX_BACKFILL_BUCKETS}" in str(exc_info.value)
+        assert get_schema_version(conn) == 44
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+            ).fetchall()
+        }
+        assert "session_pending_embeds" not in tables
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations "
+            "WHERE migration_id = '0045_session_pending_embeds'"
+        ).fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+def test_interrupted_schema_44_manual_rebuild_recovers_before_upgrading_to_45(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupted schema-44 armed rebuild completes verification against its saved
+    schema-44 content oracle before upgrading to schema 45."""
+    import recall.db.schema as schema_mod
+    from recall.db.fts_sidecar import open_sidecar, sidecar_path
+    from recall.db.repair import load_repair_row
+    from recall.services.manual_repair import ManualRepair
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "recall.duckdb"
+    conn = _build_schema_44_db(db_path, embed_dim=4)
+    try:
+        _seed_session_rows(
+            conn,
+            "s-recover",
+            num_messages=3,
+            embedded_messages=1,
+            num_tool_calls=2,
+            embedded_tool_calls=0,
+        )
+        expected = _independent_oracle(conn)
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+    open_sidecar(sidecar_path(data_dir)).close()
+
+    config = AppConfig(
+        data_dir=data_dir,
+        db_path=db_path,
+        lock_path=data_dir / "recall.lock",
+        config_path=tmp_path / "config.toml",
+        fts=FtsConfig(backend="sqlite_sidecar"),
+        embedding=EmbeddingConfig(dimensions=4),
+        daemon=DaemonConfig(mode=DaemonMode.POLL),
+        cli=CliConfig(),
+    )
+
+    # Simulate a schema-44 binary arming a manual rebuild and dying right after arming
+    # (leaving a schema-44 content oracle, running repair row, and refusal marker).
+    def interrupt_after_arm(name: str) -> None:
+        if name == "after_manual_arm_commit":
+            raise RuntimeError("simulated schema-44 interruption after arm")
+
+    with monkeypatch.context() as m:
+        m.setattr(schema_mod, "SCHEMA_VERSION", 44)
+        with pytest.raises(Exception, match=r"simulated schema-44 interruption|manual recovery"):
+            ManualRepair(config, barrier=interrupt_after_arm).execute()
+
+    ro = _native.duckdb_connect(str(db_path), read_only=True)
+    try:
+        assert get_schema_version(ro) == 44
+        assert load_repair_row(ro).phase == "running"
+    finally:
+        ro.close()
+    assert (data_dir / "daemon-refused").exists()
+
+    # Now the candidate schema-45 build completes recovery against the saved schema-44 oracle,
+    # releases recovery, upgrades 44 -> 45, and populates exact `session_pending_embeds`.
+    result = ManualRepair(config).execute()
+    assert result.created > 0
+    assert not (data_dir / "daemon-refused").exists()
+
+    ro2 = _native.duckdb_connect(str(db_path), read_only=True)
+    try:
+        assert get_schema_version(ro2) == 45
+        assert load_repair_row(ro2).phase == "verified"
+        assert _stored_pending(ro2) == expected
+    finally:
+        ro2.close()

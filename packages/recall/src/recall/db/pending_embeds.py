@@ -11,9 +11,11 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final, Literal
 
@@ -37,7 +39,9 @@ MAX_SKEW_DEPTH: Final = 4
 MIN_BUCKET_BUDGET_BYTES: Final = 256 * 1024
 _ID_BATCH_SIZE: Final = 256
 PENDING_RECONCILE_BATCH_SIZE: Final = 4
-PENDING_RECONCILE_MAX_IDS: Final = 16_384
+PENDING_RECONCILE_PAGE_IDS: Final = 1024
+PENDING_RECONCILE_FAST_LIMIT: Final = 4096
+PENDING_RECONCILE_CPU_BUDGET_SECONDS: Final = 0.25
 
 _LITERAL_SAFE_ID = re.compile(r"\A[A-Za-z0-9_.:+@-]{1,128}\Z")
 _MEMORY_SETTING_RE = re.compile(
@@ -77,6 +81,13 @@ def _id_set_predicate(column: str, identifiers: Sequence[str]) -> tuple[str, lis
         return f"{column} IN ({literals})", []
     placeholders = ", ".join("?" for _ in identifiers)
     return f"{column} IN ({placeholders})", list(identifiers)
+
+
+def _session_id_predicate(session_id: str) -> tuple[str, list[str]]:
+    """Literal equality when safe so DuckDB uses the `session_id` ART index."""
+    if _LITERAL_SAFE_ID.match(session_id):
+        return f"session_id = '{session_id}'", []
+    return "session_id = ?", [session_id]
 
 
 def _txid_current(conn: duckdb.DuckDBPyConnection) -> int:
@@ -198,11 +209,27 @@ def _apply_pending_deltas(
             existed, cur_m, cur_tc = False, 0, 0
         else:
             existed, cur_m, cur_tc = True, int(row[0]), int(row[1])
+        new_m = cur_m + delta_m
+        new_tc = cur_tc + delta_tc
+        if new_m < 0 or new_tc < 0:
+            actual_m, actual_tc = _count_session_pending_exact(conn, session_id)
+            logger.warning(
+                "repaired session_pending_embeds underflow during write session_id=%s "
+                "stored=(%d, %d) delta=(%d, %d) recomputed=(%d, %d)",
+                session_id,
+                cur_m,
+                cur_tc,
+                delta_m,
+                delta_tc,
+                actual_m,
+                actual_tc,
+            )
+            new_m, new_tc = actual_m, actual_tc
         _write_session_pending_row(
             conn,
             session_id,
-            cur_m + delta_m,
-            cur_tc + delta_tc,
+            new_m,
+            new_tc,
             existed=existed,
             cur_messages=cur_m,
             cur_tool_calls=cur_tc,
@@ -281,11 +308,10 @@ def _count_session_pending_exact(
     conn: duckdb.DuckDBPyConnection, session_id: str
 ) -> tuple[int, int]:
     """Compute exact `(pending_messages, pending_tool_calls)` for one session via PK batches."""
+    sid_pred, sid_params = _session_id_predicate(session_id)
     m_ids = [
         str(row[0])
-        for row in conn.execute(
-            "SELECT id FROM messages WHERE session_id = ?", [session_id]
-        ).fetchall()
+        for row in conn.execute(f"SELECT id FROM messages WHERE {sid_pred}", sid_params).fetchall()
     ]
     embedded_m = 0
     for start in range(0, len(m_ids), _ID_BATCH_SIZE):
@@ -299,7 +325,7 @@ def _count_session_pending_exact(
     tc_ids = [
         str(row[0])
         for row in conn.execute(
-            "SELECT id FROM tool_calls WHERE session_id = ?", [session_id]
+            f"SELECT id FROM tool_calls WHERE {sid_pred}", sid_params
         ).fetchall()
     ]
     embedded_tc = 0
@@ -344,79 +370,226 @@ def recompute_session_pending_embeds(
     return transaction.call("pending_embeds:recompute_session", work)
 
 
+@dataclass(frozen=True)
+class PendingReconcileState:
+    """Resumable cursor for bounded round-robin `session_pending_embeds` verification."""
+
+    last_completed_session_id: str | None = None
+    session_id: str | None = None
+    phase: Literal["messages", "tool_calls"] = "messages"
+    last_id: str | None = None
+    pending_ids: tuple[str, ...] = ()
+    paged: bool = False
+    more_pages: bool = False
+    acc_messages: int = 0
+    acc_tool_calls: int = 0
+
+
+def _load_reconcile_phase_page(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    session_id: str,
+    phase: Literal["messages", "tool_calls"],
+    paged: bool,
+    last_id: str | None,
+    page_ids: int,
+) -> tuple[tuple[str, ...], bool, str | None, bool]:
+    source_table = "messages" if phase == "messages" else "tool_calls"
+    sid_pred, sid_params = _session_id_predicate(session_id)
+    if not paged and last_id is None:
+        count_col = "message_count" if phase == "messages" else "tool_count"
+        est_row = conn.execute(
+            f"SELECT {count_col} FROM session_state WHERE session_id = ?", [session_id]
+        ).fetchone()
+        if (
+            est_row is not None
+            and est_row[0] is not None
+            and int(est_row[0]) > PENDING_RECONCILE_FAST_LIMIT
+        ):
+            paged = True
+    if not paged:
+        rows = conn.execute(
+            f"SELECT id FROM {source_table} WHERE {sid_pred}", sid_params
+        ).fetchall()
+        if len(rows) <= PENDING_RECONCILE_FAST_LIMIT:
+            return tuple(str(r[0]) for r in rows), False, None, False
+        paged = True
+
+    if last_id is None:
+        rows = conn.execute(
+            f"SELECT id FROM {source_table} WHERE {sid_pred} ORDER BY id LIMIT ?",
+            [*sid_params, page_ids + 1],
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT id FROM {source_table} WHERE {sid_pred} AND id > ? ORDER BY id LIMIT ?",
+            [*sid_params, last_id, page_ids + 1],
+        ).fetchall()
+    has_more = len(rows) > page_ids
+    page = tuple(str(r[0]) for r in rows[:page_ids])
+    next_last_id = page[-1] if page else last_id
+    return page, True, next_last_id, has_more
+
+
 def reconcile_pending_embeds_batch(
     lease: DbLease,
     *,
-    cursor: str | None,
+    cursor: PendingReconcileState | str | None,
     batch_size: int = PENDING_RECONCILE_BATCH_SIZE,
-    max_ids: int = PENDING_RECONCILE_MAX_IDS,
-) -> tuple[str | None, int]:
-    """Verify up to `batch_size` sessions in round-robin order and repair any drift.
+    page_ids: int = PENDING_RECONCILE_PAGE_IDS,
+    cpu_budget_seconds: float = PENDING_RECONCILE_CPU_BUDGET_SECONDS,
+) -> tuple[PendingReconcileState, int]:
+    """Verify sessions incrementally in round-robin order and repair any drift.
 
     Reads first so healthy ticks perform zero writes; opens a write transaction
-    only when an overcount or undercount is detected. Bounds probed IDs per tick
-    so idle reconciliation stays well under 1 CPU-second per occurrence.
+    only when an overcount or undercount is detected. Large sessions are verified
+    across bounded keyset pages (never skipped), and each tick yields once its
+    CPU budget is reached so idle ticks stay well under 1 CPU-second.
     """
-    assert batch_size > 0 and max_ids > 0
+    assert batch_size > 0 and page_ids > 0 and cpu_budget_seconds > 0
+    if isinstance(cursor, PendingReconcileState):
+        state = cursor
+    elif isinstance(cursor, str):
+        state = PendingReconcileState(last_completed_session_id=cursor)
+    else:
+        state = PendingReconcileState()
 
     def inspect(
         conn: duckdb.DuckDBPyConnection,
-    ) -> tuple[str | None, list[tuple[str, tuple[int, int], tuple[int, int]]]]:
-        if cursor is None:
-            rows = conn.execute(
-                "SELECT id FROM sessions ORDER BY id LIMIT ?", [batch_size]
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT id FROM sessions WHERE id > ? ORDER BY id LIMIT ?", [cursor, batch_size]
-            ).fetchall()
-        if not rows:
-            if cursor is not None:
-                return None, []
-            return None, []
-
-        session_ids = [str(row[0]) for row in rows]
+    ) -> tuple[PendingReconcileState, list[tuple[str, tuple[int, int], tuple[int, int]]]]:
+        cpu_start = time.process_time()
+        last_completed = state.last_completed_session_id
+        session_id = state.session_id
+        phase = state.phase
+        last_id = state.last_id
+        pending_ids = state.pending_ids
+        paged = state.paged
+        more_pages = state.more_pages
+        acc_m = state.acc_messages
+        acc_tc = state.acc_tool_calls
         mismatches: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
-        probed_ids = 0
-        last_checked: str | None = None
-        for session_id in session_ids:
-            m_row = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE session_id = ?", [session_id]
-            ).fetchone()
-            tc_row = conn.execute(
-                "SELECT COUNT(*) FROM tool_calls WHERE session_id = ?", [session_id]
-            ).fetchone()
-            assert m_row is not None and tc_row is not None
-            session_items = int(m_row[0]) + int(tc_row[0])
-            if session_items > max_ids:
-                # Skip a mammoth session in the lightweight idle sweep rather than
-                # exceeding the 1 CPU-s per-occurrence idle floor; advance past it.
-                last_checked = session_id
-                continue
-            if last_checked is not None and probed_ids + session_items > max_ids:
+        completed_sessions = 0
+        steps = 0
+
+        while completed_sessions < batch_size:
+            if steps > 0 and (time.process_time() - cpu_start) >= cpu_budget_seconds:
                 break
-            actual = _count_session_pending_exact(conn, session_id)
-            probed_ids += session_items
-            last_checked = session_id
+            if session_id is None:
+                if last_completed is None:
+                    row = conn.execute("SELECT id FROM sessions ORDER BY id LIMIT 1").fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT id FROM sessions WHERE id > ? ORDER BY id LIMIT 1",
+                        [last_completed],
+                    ).fetchone()
+                if row is None:
+                    last_completed = None
+                    break
+                session_id = str(row[0])
+                phase = "messages"
+                last_id = None
+                pending_ids = ()
+                paged = False
+                more_pages = False
+                acc_m = 0
+                acc_tc = 0
+                # Fetch first page of messages immediately.
+                pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
+                    conn,
+                    session_id=session_id,
+                    phase="messages",
+                    paged=False,
+                    last_id=None,
+                    page_ids=page_ids,
+                )
+                steps += 1
+                if pending_ids and (time.process_time() - cpu_start) >= cpu_budget_seconds:
+                    break
+
+            if pending_ids:
+                batch = pending_ids[:_ID_BATCH_SIZE]
+                pending_ids = pending_ids[_ID_BATCH_SIZE:]
+                emb_table = "message_embeddings" if phase == "messages" else "tool_call_embeddings"
+                emb_col = "message_id" if phase == "messages" else "tool_call_id"
+                pred, params = _id_set_predicate(emb_col, batch)
+                cnt_row = conn.execute(
+                    f"SELECT COUNT(*) FROM {emb_table} WHERE {pred}", params
+                ).fetchone()
+                assert cnt_row is not None
+                unembedded = len(batch) - int(cnt_row[0])
+                if phase == "messages":
+                    acc_m += unembedded
+                else:
+                    acc_tc += unembedded
+                steps += 1
+                continue
+
+            if paged and more_pages:
+                pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
+                    conn,
+                    session_id=session_id,
+                    phase=phase,
+                    paged=True,
+                    last_id=last_id,
+                    page_ids=page_ids,
+                )
+                steps += 1
+                continue
+
+            if phase == "messages":
+                phase = "tool_calls"
+                last_id = None
+                paged = False
+                more_pages = False
+                pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
+                    conn,
+                    session_id=session_id,
+                    phase="tool_calls",
+                    paged=False,
+                    last_id=None,
+                    page_ids=page_ids,
+                )
+                steps += 1
+                continue
+
+            # Both phases finished for `session_id`: compare against durable summary row.
             stored_row = conn.execute(
                 "SELECT pending_messages, pending_tool_calls "
                 "FROM session_pending_embeds WHERE session_id = ?",
                 [session_id],
             ).fetchone()
             stored = (int(stored_row[0]), int(stored_row[1])) if stored_row is not None else (0, 0)
+            actual = (acc_m, acc_tc)
             if actual != stored:
                 mismatches.append((session_id, stored, actual))
+            last_completed = session_id
+            session_id = None
+            phase = "messages"
+            last_id = None
+            pending_ids = ()
+            paged = False
+            more_pages = False
+            acc_m = 0
+            acc_tc = 0
+            completed_sessions += 1
+            steps += 1
 
-        next_cursor = (
-            None
-            if (len(session_ids) < batch_size and last_checked == session_ids[-1])
-            else last_checked
+        next_state = PendingReconcileState(
+            last_completed_session_id=last_completed,
+            session_id=session_id,
+            phase=phase,
+            last_id=last_id,
+            pending_ids=pending_ids,
+            paged=paged,
+            more_pages=more_pages,
+            acc_messages=acc_m,
+            acc_tool_calls=acc_tc,
         )
-        return next_cursor, mismatches
+        return next_state, mismatches
 
-    next_cursor, mismatches = lease.call("pending_embeds:reconcile_inspect", inspect)
+    next_state, mismatches = lease.call("pending_embeds:reconcile_inspect", inspect)
     if not mismatches:
-        return next_cursor, 0
+        return next_state, 0
 
     with lease.transaction("pending_embeds:reconcile_repair") as transaction:
         for session_id, stored, actual in mismatches:
@@ -429,7 +602,7 @@ def reconcile_pending_embeds_batch(
                 actual,
                 recomputed,
             )
-    return next_cursor, len(mismatches)
+    return next_state, len(mismatches)
 
 
 def _render_leaf_predicate(column: str, leaf: _LeafPredicate) -> tuple[str, list[object]]:
@@ -678,6 +851,7 @@ def _rebuild_one_source(
         applied_limit=applied_limit,
     )
 
+    total_passes = 0
     for idx, leaf in enumerate(leaves):
         if leaf:
             emb_sql, emb_params = _render_leaf_predicate(f"e.{emb_id_col}", leaf)
@@ -710,12 +884,14 @@ def _rebuild_one_source(
                 continue
             est_u_bytes = max(1, 2 * d_unmatched) * (64 + 2 * int(float(u_row[1])))
             s_unmatched = max(1, math.ceil(est_u_bytes / bucket_budget))
-            if s_unmatched > MAX_BACKFILL_BUCKETS:
-                raise PendingBackfillBudgetError(
-                    applied_limit=applied_limit,
-                    required_buckets=s_unmatched,
-                    reason="unmatched session grouping exceeds budget",
-                )
+
+        if total_passes + s_unmatched > MAX_BACKFILL_BUCKETS:
+            raise PendingBackfillBudgetError(
+                applied_limit=applied_limit,
+                required_buckets=total_passes + s_unmatched,
+                reason="combined backfill passes exceed budget",
+            )
+        total_passes += s_unmatched
 
         use_plain = destination_empty
         conflict = _insert_or_upsert_clause(is_messages=is_messages, use_plain_insert=use_plain)

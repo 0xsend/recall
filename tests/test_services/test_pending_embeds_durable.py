@@ -27,7 +27,7 @@ from recall.core.models import Message, Session, TailFacts, ToolCall
 from recall.core.types import DaemonMode, Role, Source
 from recall.db.lease import StandaloneLifetime
 from recall.db.maintenance import rebuild_indexes
-from recall.db.pending_embeds import reconcile_pending_embeds_batch
+from recall.db.pending_embeds import PendingReconcileState, reconcile_pending_embeds_batch
 from recall.db.queries import delete_session, insert_message_embeddings
 from recall.db.schema import (
     ensure_schema,
@@ -490,11 +490,11 @@ def test_bidirectional_self_healing_snapshot_overcount_and_timer_sweep(
     try:
         server2._database._connection = conn_s2
         # Prime _idle_snapshot while DB appears idle (cursor past c-under so first tick wraps).
-        state2._reconcile_cursor = "c-under"
+        state2._reconcile_cursor = PendingReconcileState(last_completed_session_id="c-under")
         first = asyncio.run(server2._run_owned_embed_batch(held_cfg, state2))
         assert first.drained == 0
         assert state2._idle_snapshot is not None
-        assert state2._reconcile_cursor is None
+        assert state2._reconcile_cursor == PendingReconcileState()
 
         # Before repair: undercount hides c-under so enrichment_ready falsely reads True.
         st_before = asyncio.run(server2._handle_daemon_status({}, None))
@@ -633,3 +633,131 @@ def test_status_snapshot_mvcc_coherence_under_concurrent_commit(tmp_path: Path) 
         assert after.embed_pending_held == 0
     finally:
         writer.close()
+
+
+def test_public_cli_rebuild_indexes_repairs_pending_drift_and_keeps_json_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Public `recall db rebuild-indexes --json` repairs `session_pending_embeds` drift
+    under ManualRepair ownership while keeping its CLI JSON payload contract unchanged."""
+    import json
+
+    from recall.cli.app import app as cli_app
+    from recall.db.fts_sidecar import open_sidecar, sidecar_path
+    from typer.testing import CliRunner
+
+    config = _app_config(tmp_path, embed_dim=8)
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=8)
+        s1 = _make_session("s-cli-rebuild", num_messages=2, num_tools=1, mtime=100.0)
+        _write_session(conn, s1, tail_facts=TailFacts(), turn=without_keyword_index())
+        # Inject missing summary row drift (status wrongly sees 0 eligible).
+        conn.execute("DELETE FROM session_pending_embeds WHERE session_id = 's-cli-rebuild'")
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+    open_sidecar(sidecar_path(config.data_dir)).close()
+
+    ro_before = _native.duckdb_connect(str(config.db_path), read_only=True)
+    try:
+        assert daemon_status(config, conn=ro_before).embed_pending_eligible == 0
+    finally:
+        ro_before.close()
+
+    monkeypatch.setenv("RECALL_CONFIG_PATH", str(config.config_path))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(config.data_dir))
+    monkeypatch.setenv("RECALL_DB_PATH", str(config.db_path))
+    monkeypatch.setenv("RECALL_LOCK_PATH", str(config.lock_path))
+
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["db", "rebuild-indexes", "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert set(payload.keys()) == {"dropped", "created", "healed", "elapsed_seconds"}
+    assert payload["created"] > 0
+
+    ro_after = _native.duckdb_connect(str(config.db_path), read_only=True)
+    try:
+        assert _stored_pending(ro_after) == {"s-cli-rebuild": (2, 1)}
+        assert daemon_status(config, conn=ro_after).embed_pending_eligible == 3
+    finally:
+        ro_after.close()
+
+
+def test_large_session_over_16384_paged_repair_and_underflow_recovery(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Sessions exceeding 16,384 items are verified across bounded pages (never skipped),
+    and positive undercounts recover cleanly inside write transactions without rolling back."""
+    import logging
+
+    config = _app_config(tmp_path, embed_dim=2)
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=2)
+        total_msgs = 16_385
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) "
+            "VALUES ('mammoth', 'codex', '/tmp/mammoth.jsonl')"
+        )
+        conn.execute(
+            "INSERT INTO session_state "
+            "(session_id, file_mtime, file_size, message_count, tool_count) "
+            "VALUES ('mammoth', 100.0, 1000, ?, 0)",
+            [total_msgs],
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'mm-' || lpad(CAST(i AS VARCHAR), 6, '0'), 'mammoth', i "
+            f"FROM range({total_msgs}) t(i)"
+        )
+        # Embed all except the last two messages (mm-016383, mm-016384).
+        conn.execute(
+            "INSERT INTO message_embeddings (message_id, content_embedding) "
+            "SELECT id, [0.1, 0.2] FROM messages WHERE idx < ?",
+            [total_msgs - 2],
+        )
+        # Part A: missing summary row (undercount = 0 vs actual = 2).
+        assert _stored_pending(conn) == {}
+
+        cursor = PendingReconcileState()
+        repaired_total = 0
+        ticks = 0
+        with StandaloneLifetime().lease(conn) as lease:
+            while ticks < 100:
+                ticks += 1
+                cursor, repaired = reconcile_pending_embeds_batch(
+                    lease, cursor=cursor, page_ids=2048, cpu_budget_seconds=0.005
+                )
+                repaired_total += repaired
+                if repaired_total > 0:
+                    break
+        assert repaired_total == 1
+        assert ticks > 1, "expected large session sweep to span multiple bounded ticks"
+        assert _stored_pending(conn) == {"mammoth": (2, 0)}
+        assert daemon_status(config, conn=conn).embed_pending_eligible == 2
+
+        # Part B: positive undercount (stored=1, actual=2) -> embedding BOTH remaining
+        # messages recovers cleanly inside the write transaction without underflow crash.
+        conn.execute(
+            "UPDATE session_pending_embeds SET pending_messages = 1 WHERE session_id = 'mammoth'"
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="recall.pending_embeds"),
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:mammoth_underflow_recovery") as tx,
+        ):
+            insert_message_embeddings(
+                tx,
+                [
+                    ("mm-016383", [0.3, 0.4], None),
+                    ("mm-016384", [0.5, 0.6], None),
+                ],
+            )
+        assert _stored_pending(conn) == {}
+        assert _independent_oracle(conn) == {}
+        assert any("underflow" in rec.getMessage() for rec in caplog.records)
+        assert daemon_status(config, conn=conn).embed_pending_eligible == 0
+    finally:
+        conn.close()

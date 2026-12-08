@@ -192,6 +192,7 @@ class ManualRepair(RepairProtocol):
                             "explicit manual recovery owns this database; "
                             "verified release is required",
                         )
+                    self._ensure_schema_if_unarmed(lease)
                     row = lease.call("manual:state", load_repair_row)
                     marker = read_events(self.data_dir).classify(row)
                     if (
@@ -203,9 +204,12 @@ class ManualRepair(RepairProtocol):
                             stats = estimate_bloat_ratio_on(lease, self.config.db_path)
                             self._compact_result = CompactResult(stats, stats, {}, 0, False, None)
                         self._release(lease, row)
+                        self._finalize_post_release(lease, compact=compact)
                         return IndexRebuildResult(
                             dropped=0, created=0, healed=(), elapsed_seconds=0
                         )
+                    if row.phase == "idle":
+                        self._ensure_schema_at_current(lease)
                     require_replaceable_sidecar(self.config, lifetime=owner)
                     row = self._select(lease, row)
                     arm = self._arm_manual(lease, row)
@@ -240,12 +244,17 @@ class ManualRepair(RepairProtocol):
                         self._replace_candidate(owner, arm, rebuilt=rebuilt)
                 with owned_connection(owner, "manual:release", self._open) as lease:
                     self._release(lease, lease.call("manual:release_state", load_repair_row))
+                    self._finalize_post_release(lease, compact=compact)
                 return rebuilt.result
             except SchemaTooNewError:
                 raise
             except DaemonStartupRefused:
                 raise
             except Exception as error:
+                from recall.db.pending_embeds import PendingBackfillBudgetError
+
+                if isinstance(error, PendingBackfillBudgetError):
+                    raise
                 if isinstance(error, duckdb.IOException) and is_lock_conflict(error):
                     raise
                 owner.observe(error, "manual:recovery")
@@ -419,6 +428,57 @@ class ManualRepair(RepairProtocol):
             sync_directory(token.candidate.parent)
             self._barrier("after_manual_database_replace_sync")
 
+    def _ensure_schema_if_unarmed(self, lease: DbLease) -> None:
+        """Upgrade pre-fence databases immediately; fenced databases defer until recovery checks."""
+        from recall.db.schema import ensure_schema_on, get_schema_version
+
+        version = lease.call("manual:schema_version", get_schema_version)
+        if version is None or version < FENCE_VERSION:
+            ensure_schema_on(
+                lease,
+                embed_dim=self.config.embedding.dimensions,
+                lenient=True,
+            )
+
+    def _ensure_schema_at_current(self, lease: DbLease) -> None:
+        from recall.db.schema import SCHEMA_VERSION, ensure_schema_on, get_schema_version
+
+        version = lease.call("manual:schema_version", get_schema_version)
+        if version is None or version < SCHEMA_VERSION:
+            ensure_schema_on(
+                lease,
+                embed_dim=self.config.embedding.dimensions,
+                lenient=True,
+            )
+
+    def _finalize_post_release(self, lease: DbLease, *, compact: bool) -> None:
+        """Finish any deferred schema upgrade and rebuild durable pending counts after release."""
+        from recall.db.migrations import table_exists
+        from recall.db.pending_embeds import rebuild_session_pending_embeds
+        from recall.db.schema import SCHEMA_VERSION, ensure_schema_on, get_schema_version
+
+        version = lease.call("manual:post_release_version", get_schema_version)
+        changed = False
+        if version is None or version < SCHEMA_VERSION:
+            ensure_schema_on(
+                lease,
+                embed_dim=self.config.embedding.dimensions,
+                lenient=True,
+            )
+            changed = True
+        elif not compact and lease.call(
+            "manual:pending_embeds_exists",
+            lambda conn: table_exists(conn, "session_pending_embeds"),
+        ):
+            with lease.transaction("manual:rebuild_pending_embeds") as tx:
+                rebuild_session_pending_embeds(tx)
+            changed = True
+        if changed:
+            lease.call(
+                "manual:post_release_checkpoint",
+                lambda conn: conn.execute("CHECKPOINT").fetchone(),
+            )
+
     def _open(self) -> duckdb.DuckDBPyConnection:
         assert self._owner is not None
         wal = Path(str(self.config.db_path) + ".wal")
@@ -438,6 +498,10 @@ class ManualRepair(RepairProtocol):
             self._admit(lease, version)
 
         try:
+            if self.config.db_path.is_file():
+                return connect_recovery_owned(
+                    self.config, lifetime=self._owner, admission=self._admit
+                )
             return connect_owned(
                 self.config,
                 lifetime=self._owner,

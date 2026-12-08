@@ -24,6 +24,7 @@ from recall.db.fts_sidecar_stage import Publication
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.mutations import execute_count
 from recall.db.pending_embeds import (
+    PendingReconcileState,
     recompute_session_pending_embeds,
     reconcile_pending_embeds_batch,
 )
@@ -230,7 +231,7 @@ class EmbedPhaseState:
 
     _config: AppConfig = field(repr=False)
     _idle_snapshot: _IdleEmbedSnapshot | None = field(default=None, repr=False)
-    _reconcile_cursor: str | None = field(default=None, repr=False)
+    _reconcile_cursor: PendingReconcileState | None = field(default=None, repr=False)
     _selection_cursors: dict[str, tuple[str, int, str]] = field(
         default_factory=dict, repr=False
     )  # required constructor argument
