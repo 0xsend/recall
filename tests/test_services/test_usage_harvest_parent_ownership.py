@@ -103,9 +103,13 @@ def persisted_verification(config: AppConfig) -> bool:
         return bool(row[0])
 
 
-@pytest.mark.parametrize("discard", [False, True], ids=["rollback", "reopen"])
+@pytest.mark.parametrize(
+    ("discard", "fail_reopen"),
+    [(False, False), (True, False), (True, True)],
+    ids=["rollback", "reopen", "reopen-enospc"],
+)
 def test_usage_commit_enospc_folds_verification_after_transaction_recovery(
-    monkeypatch: pytest.MonkeyPatch, discard: bool
+    monkeypatch: pytest.MonkeyPatch, discard: bool, fail_reopen: bool
 ) -> None:
     config = AppConfig.load()
     server = RpcServer(config)
@@ -125,12 +129,25 @@ def test_usage_commit_enospc_folds_verification_after_transaction_recovery(
     monkeypatch.setattr(usage_harvest, "commit_grok_usage_batch_on", commit_batch)
     if discard:
         recover = server._database.recover
-        monkeypatch.setattr(server._database, "recover", lambda **_: recover(discard=True))
+        opener = server._database._opener
+
+        def cannot_open() -> duckdb.DuckDBPyConnection:
+            monkeypatch.setattr(server._database, "_opener", opener)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def discard_parent(**_: bool) -> str:
+            path = recover(discard=True)
+            if fail_reopen:
+                monkeypatch.setattr(server._database, "_opener", cannot_open)
+            return path
+
+        monkeypatch.setattr(server._database, "recover", discard_parent)
 
     async def scenario() -> None:
         try:
             server._database.call("fixture", lambda conn: set_needs_index_verification(conn, False))
             assert await server._harvest_usage_once(None, None, "usage harvest") is None
+            assert not server._shutdown_event.is_set()
             assert await server._run_readonly(lambda conn: conn.execute("SELECT 1").fetchone()) == (
                 1,
             )
@@ -138,7 +155,9 @@ def test_usage_commit_enospc_folds_verification_after_transaction_recovery(
             await server.stop()
 
     asyncio.run(scenario())
-    assert persisted_verification(config)
+    marker = read_failure_marker(config.data_dir)
+    assert marker is not None and marker.needs_index_verification
+    assert persisted_verification(config) is not fail_reopen
 
 
 def test_usage_commit_oserror_folds_verification_after_writer_returns(
@@ -161,3 +180,43 @@ def test_usage_commit_oserror_folds_verification_after_writer_returns(
 
     asyncio.run(scenario())
     assert persisted_verification(config)
+
+
+def test_usage_capture_enospc_defers_flag_while_storage_maintenance_owns_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = AppConfig.load()
+    server = RpcServer(config)
+
+    def fail_capture(_lease: DbLease, _path: Path | None) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(usage_harvest, "read_grok_usage_batch_on", fail_capture)
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_maintenance_turn() -> None:
+            async with server._write_lock:
+                entered.set()
+                await release.wait()
+
+        server._database.call("fixture", lambda conn: set_needs_index_verification(conn, False))
+        maintenance = asyncio.create_task(hold_maintenance_turn())
+        server._storage_maintenance_task = maintenance
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert (
+                await asyncio.wait_for(server._harvest_usage_once(None, None, "usage harvest"), 5)
+                is None
+            )
+        finally:
+            release.set()
+            await maintenance
+            await server.stop()
+
+    asyncio.run(scenario())
+    marker = read_failure_marker(config.data_dir)
+    assert marker is not None and marker.needs_index_verification
+    assert not persisted_verification(config)

@@ -1524,10 +1524,10 @@ class RpcServer:
     async def _fail_soft_usage_harvest(self, err: Exception) -> None:
         if self._stop_on_fatal_db(err, "usage_harvest"):
             return
-        if self._note_disk_full(err, "usage_harvest"):
+        if self._note_disk_full(err, "usage_harvest") and not self._storage_maintenance_running():
             await self._write_lock.acquire(affects_enrichment=False)
             try:
-                if not self._shutdown_event.is_set():
+                if not self._shutdown_event.is_set() and not self._storage_maintenance_running():
                     await self._await_shared_conn_work(
                         self._jobs.start(
                             JobLane.WRITER,
