@@ -51,7 +51,9 @@ host may have no rows in the returned page. Failed selected endpoints, including
 the caller, produce `fleet: skip` warnings on stderr; list/search/live/usage
 succeed if any selected endpoint succeeds (even with an empty reply), while show
 keeps unique-hit/ambiguity/not-found rules. The census requires every endpoint.
-Structured consumers must retain stderr for partial-result diagnostics.
+Keep stderr for partial-result diagnostics with fleet `show`, `stats usage`,
+and the default `list` and `search` arrays. Fleet `live` and list/search with
+`--with-coverage` also report endpoint failures in `coverage`.
 `--host` on fleet list/live/show selects an endpoint before reads, using its
 inventory name, canonical caller name or declared self alias; it does not filter
 stored origins. Search and usage have no endpoint selector. Genuine stored
@@ -92,6 +94,37 @@ alone. Default `stats skills` still requires a nonempty configured inventory and
 complete coverage; `--local` selects a local-only census. Invalid inventory fails
 validation (exit 2) before primary or advisory reads. `fleet status` still succeeds
 with zero inventory hosts and an empty table.
+
+### Fleet query coverage
+
+Fleet `list` and `search` return arrays by default in JSON. Add
+`--with-coverage` to wrap the same rows in the v2 envelope used by fleet
+`live`. Use it with JSON, JSONL or TOON, including the non-TTY default.
+The equivalent parameter is `"with_coverage": true`.
+
+```bash
+recall list --fleet --limit 2 --with-coverage --json
+recall search "git status" --fleet --limit 2 --with-coverage --json
+```
+
+- `schema_version` is 2. `sessions` contains the list rows or search hits.
+  `watching` and `next_cursor` are null. `--fields` projects the rows.
+  `--cta` wraps the envelope under `data`.
+- `coverage.hosts` lists selected endpoints in resolved order. A successful
+  endpoint has `name` and `received`, including zero for an empty reply.
+  A failed endpoint has `name`, `coverage: null` and `error`.
+- `coverage.received` and `coverage.returned` count rows before and after
+  merging. `truncated` signals that the merge omitted received rows.
+  `hosts_ok` and `hosts_failed` count the endpoint outcomes.
+- `complete` requires all selected endpoints to answer, all received rows to
+  survive the merge, and each endpoint page to fall below its caps. With
+  `list --subagents`, those caps apply to trees and their linked children.
+  A full endpoint page can leave `complete` false with `truncated` false.
+  These counts cover accepted replies, including blank legacy replies
+  interpreted as empty.
+
+Text list and search report the count of received rows omitted by the merge
+on stderr when it is nonzero.
 
 ```toml
 # A self entry on the caller (either canonical name or this declaration)

@@ -9,11 +9,13 @@ from typer.main import get_group
 
 from recall.cli.fleet_help import (
     CENSUS_SCOPE_NOTE,
+    FLEET_COVERAGE_HELP,
     FLEET_SCOPE_NOTE,
     FLEET_TEXT_NOTE,
     INVENTORY_ONLY_HELP,
 )
 from recall.core.daemon_status import DaemonSchedulerStatus, ReconciliationStatus
+from recall.core.fleet_page import FLEET_PAGE_VERSION, FleetCoverage, FleetPage
 from recall.core.models import SessionSummary
 from recall.core.search_filters import VALID_SEARCH_ROLES
 from recall.core.types import SOURCE_ALIASES, SOURCE_CLI_NAMES
@@ -87,6 +89,40 @@ def _with_cta_envelope(output: dict[str, Any]) -> dict[str, Any]:
         },
     }
     return {**output, "cta_envelope": cta_envelope}
+
+
+def _fleet_query_output(fields: list[str]) -> dict[str, Any]:
+    rows = {"type": "array", "fields": fields}
+    return _with_cta_envelope(
+        {
+            **rows,
+            "coverage_envelope": {
+                "when": {"fleet": True, "with_coverage": True},
+                "type": "object",
+                "schema_version": FLEET_PAGE_VERSION,
+                "fields": list(FleetPage.__annotations__),
+                "projection_target": "sessions",
+                "projection_fields": fields,
+                "properties": {
+                    "watching": {"type": "null"},
+                    "sessions": rows,
+                    "next_cursor": {"type": "null"},
+                    "coverage": {
+                        "type": "object",
+                        "fields": list(FleetCoverage.__annotations__),
+                        "description": (
+                            "Selected endpoint reports in resolved order. An answering endpoint"
+                            " has name and received (zero for an empty reply). A failed endpoint"
+                            " has name, coverage=null and error. received and returned count"
+                            " rows before and after the fleet merge. truncated signals a known"
+                            " merge omission. complete also requires successful endpoints and"
+                            " pages below their endpoint caps."
+                        ),
+                    },
+                },
+            },
+        }
+    )
 
 
 COMMANDS: dict[str, dict[str, Any]] = {
@@ -471,6 +507,12 @@ COMMANDS: dict[str, dict[str, Any]] = {
             {"name": "limit", "type": "integer", "default": 20},
             {"name": "fleet", "type": "boolean", "default": False},
             {
+                "name": "with_coverage",
+                "type": "boolean",
+                "default": False,
+                "description": FLEET_COVERAGE_HELP,
+            },
+            {
                 "name": "fleet_inventory_only",
                 "type": "boolean",
                 "default": False,
@@ -484,32 +526,30 @@ COMMANDS: dict[str, dict[str, Any]] = {
             {"name": "cta", "type": "boolean", "default": False},
         ],
         "env": GLOBAL_ENV,
-        "output": _with_cta_envelope(
-            {
-                "type": "array",
-                "fields": [
-                    "kind",
-                    "session_id",
-                    "source",
-                    "source_path",
-                    "score",
-                    "message_id",
-                    "tool_call_id",
-                    "role",
-                    "content",
-                    "thinking",
-                    "timestamp",
-                    "tool_name",
-                    "bash_command",
-                    "lexical_match",
-                    "host",
-                    "snippet",
-                ],
-            }
+        "output": _fleet_query_output(
+            [
+                "kind",
+                "session_id",
+                "source",
+                "source_path",
+                "score",
+                "message_id",
+                "tool_call_id",
+                "role",
+                "content",
+                "thinking",
+                "timestamp",
+                "tool_name",
+                "bash_command",
+                "lexical_match",
+                "host",
+                "snippet",
+            ]
         ),
         "safety": {"mutates": False, "destructive": False, "idempotent": True},
         "examples": [
             "recall search git",
+            "recall search git --fleet --with-coverage --limit 2 --json",
             "recall search git --role user --project recall --since 7d --per-session 2",
             'recall search --params \'{"query":"git","limit":5}\'',
         ],
@@ -537,6 +577,12 @@ COMMANDS: dict[str, dict[str, Any]] = {
             {"name": "host", "type": "string"},
             {"name": "fleet", "type": "boolean", "default": False},
             {
+                "name": "with_coverage",
+                "type": "boolean",
+                "default": False,
+                "description": FLEET_COVERAGE_HELP,
+            },
+            {
                 "name": "fleet_inventory_only",
                 "type": "boolean",
                 "default": False,
@@ -560,17 +606,13 @@ COMMANDS: dict[str, dict[str, Any]] = {
             {"name": "cta", "type": "boolean", "default": False},
         ],
         "env": GLOBAL_ENV,
-        "output": _with_cta_envelope(
-            {
-                "type": "array",
-                "fields": _SESSION_SUMMARY_FIELDS,
-            }
-        ),
+        "output": _fleet_query_output(_SESSION_SUMMARY_FIELDS),
         "safety": {"mutates": False, "destructive": False, "idempotent": True},
         "examples": [
             "recall list --since 7d",
             "recall list --fields id,source,host --limit 10",
             "recall list --fleet --since 7d",
+            "recall list --fleet --with-coverage --limit 2 --json",
         ],
     },
     "live": {

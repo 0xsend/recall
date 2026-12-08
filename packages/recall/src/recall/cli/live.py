@@ -201,7 +201,7 @@ def command(
                 fleet_config=fleet_config,
                 fleet_inventory_only=fleet_inventory_only,
             )
-            sessions = cast(list[dict[str, Any]], result["sessions"])
+            sessions = result["sessions"]
         else:
             rpc_params: dict[str, object] = {"limit": limit, "all": all_sessions}
             if cursor is not None:

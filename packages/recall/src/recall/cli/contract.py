@@ -630,6 +630,7 @@ def emit_data_with_cta(
     include_cta: bool,
     fields: tuple[str, ...] | None = None,
     allowed_fields: set[str] | None = None,
+    projection_target: str | None = None,
 ) -> None:
     """Emit structured data, optionally wrapped in a CTA envelope.
 
@@ -638,14 +639,17 @@ def emit_data_with_cta(
 
     Field projection behavior with --cta:
     - If --fields contains envelope keys (data, cta), project the envelope.
-    - Otherwise, project the data payload inside the envelope.
+    - Otherwise, project the data payload or its named row collection.
     """
     serialized = serialize_data(data)
     project_envelope = fields is not None and _validate_projection_fields(
         fields, allowed_fields, include_cta=include_cta
     )
     if fields is not None and not project_envelope:
-        serialized = _project_fields(serialized, fields)
+        if projection_target is None:
+            serialized = _project_fields(serialized, fields)
+        else:
+            serialized[projection_target] = _project_fields(serialized[projection_target], fields)
     if include_cta:
         serialized = {
             "data": serialized,

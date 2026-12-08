@@ -15,6 +15,10 @@ FLEET_QUERY_HELP = (
     "exact short hostname for self aliases; undeclared aliases remain separate endpoints. "
     + FLEET_TEXT_NOTE
 )
+FLEET_COVERAGE_HELP = (
+    "Wrap structured fleet results in the live v2 envelope. "
+    "Requires --fleet and reports selected hosts, received and returned rows, and truncation."
+)
 INVENTORY_ONLY_HELP = (
     "With --fleet, select only inventory endpoints; "
     "an explicitly listed caller still uses local RPC."

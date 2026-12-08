@@ -14,9 +14,11 @@ import typer
 
 from recall.cli.contract import (
     CliError,
+    Cta,
     ErrorCode,
     OutputFormat,
     emit_data,
+    emit_data_with_cta,
     emit_error,
     resolve_output_format,
     resolve_output_format_early,
@@ -27,6 +29,7 @@ from recall.core.fleet import (
     default_fleet_path,
     load_fleet_config,
 )
+from recall.core.fleet_page import FLEET_PAGE_VERSION, FleetCoverage, FleetPage
 from recall.core.host_text import HostMessage, HostText, format_host
 from recall.core.types import Role, Source
 from recall.services.fleet_transport import fleet_status
@@ -211,6 +214,54 @@ def run_fleet_stats_skills(
     return result.payload
 
 
+def validate_coverage_output(*, fleet: bool, output_format: OutputFormat) -> None:
+    if not fleet:
+        raise ValueError("--with-coverage requires --fleet")
+    if output_format == OutputFormat.TEXT:
+        raise ValueError(
+            "--with-coverage requires structured output. Use --format json, jsonl, or toon"
+        )
+
+
+def _fleet_page(rows: list[dict[str, Any]], coverage: FleetCoverage) -> FleetPage:
+    return {
+        "schema_version": FLEET_PAGE_VERSION,
+        "watching": None,
+        "sessions": rows,
+        "next_cursor": None,
+        "coverage": coverage,
+    }
+
+
+def emit_query_rows(
+    rows: list[dict[str, Any]],
+    ctas: list[Cta],
+    *,
+    coverage: FleetCoverage | None,
+    output_format: OutputFormat,
+    include_cta: bool,
+    fields: tuple[str, ...] | None,
+    allowed_fields: set[str] | None,
+) -> None:
+    emit_data_with_cta(
+        _fleet_page(rows, coverage) if coverage is not None else rows,
+        ctas,
+        output_format=output_format,
+        include_cta=include_cta,
+        fields=fields,
+        allowed_fields=allowed_fields,
+        projection_target="sessions" if coverage is not None else None,
+    )
+
+
+def emit_omitted_rows(coverage: FleetCoverage | None) -> None:
+    if coverage is None or not coverage["truncated"]:
+        return
+    omitted = coverage["received"] - coverage["returned"]
+    noun = "row" if omitted == 1 else "rows"
+    typer.echo(f"note: fleet merge omitted {omitted} received {noun}", err=True)
+
+
 def run_fleet_list(
     *,
     since: str | None,
@@ -221,7 +272,7 @@ def run_fleet_list(
     fleet_config: str | None,
     fleet_inventory_only: bool = False,
     subagents: bool = False,
-) -> tuple[list[dict[str, object]], str | None]:
+) -> tuple[list[dict[str, Any]], str | None, FleetCoverage]:
     from recall.services.fleet_query import fleet_list
 
     executor = _query(fleet_config, inventory_only=fleet_inventory_only, host=host)
@@ -236,7 +287,7 @@ def run_fleet_list(
     _emit_skips(result.errors)
     _require_any_ok(result.hosts_ok, verb="list")
     top_endpoint = result.endpoints[0].raw() if result.endpoints else None
-    return result.rows, top_endpoint  # type: ignore[return-value]
+    return result.rows, top_endpoint, result.coverage
 
 
 def run_fleet_live(
@@ -248,7 +299,7 @@ def run_fleet_live(
     limit: int,
     fleet_config: str | None,
     fleet_inventory_only: bool = False,
-) -> dict[str, Any]:
+) -> FleetPage:
     from recall.services.fleet_query import fleet_live
 
     executor = _query(fleet_config, inventory_only=fleet_inventory_only, host=host)
@@ -261,13 +312,7 @@ def run_fleet_live(
     )
     _emit_skips(result.errors)
     _require_any_ok(result.hosts_ok, verb="live")
-    return {
-        "schema_version": 2,
-        "watching": None,
-        "sessions": result.rows,
-        "next_cursor": None,
-        "coverage": result.coverage,
-    }
+    return _fleet_page(result.rows, result.coverage)
 
 
 def run_fleet_search(
@@ -284,7 +329,7 @@ def run_fleet_search(
     limit: int,
     fleet_config: str | None,
     fleet_inventory_only: bool = False,
-) -> tuple[list[dict[str, object]], str | None]:
+) -> tuple[list[dict[str, Any]], str | None, FleetCoverage]:
     from recall.services.fleet_query import fleet_search
 
     executor = _query(fleet_config, inventory_only=fleet_inventory_only, host=host)
@@ -303,7 +348,7 @@ def run_fleet_search(
     _emit_skips(result.errors)
     _require_any_ok(result.hosts_ok, verb="search")
     top_endpoint = result.endpoints[0].raw() if result.endpoints else None
-    return result.rows, top_endpoint  # type: ignore[return-value]
+    return result.rows, top_endpoint, result.coverage
 
 
 def run_fleet_show(

@@ -331,6 +331,11 @@ def test_fleet_list_subagents_reads_a_host_that_predates_the_option(
 
     assert (result.hosts_ok, result.hosts_failed) == (2, 0)
     assert sorted(row["id"] for row in result.rows) == ["current-1", "older-1"]
+    assert result.coverage["complete"] is True
+    assert result.coverage["hosts"] == [
+        {"name": "current", "received": 1},
+        {"name": "older", "received": 1},
+    ]
     older = [argv for name, argv in calls if name == "older"]
     assert ["--subagents" in argv for argv in older] == [True, False]
 

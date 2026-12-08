@@ -88,7 +88,9 @@ host may have no rows in the returned page. Failed selected endpoints, including
 the caller, produce `fleet: skip` warnings on stderr; list/search/live/usage
 succeed if any selected endpoint succeeds (even with an empty reply), while show
 keeps unique-hit/ambiguity/not-found rules. The census requires every endpoint.
-Structured consumers must retain stderr for partial-result diagnostics.
+Keep stderr for partial-result diagnostics with fleet `show`, `stats usage`,
+and the default `list` and `search` arrays. Fleet `live` and list/search with
+`--with-coverage` also report endpoint failures in `coverage`.
 Fleet text `list`, `search`, and `live` rows and the `show` session header
 append `host=NAME` using the same `host` value as JSON, matching `stats usage`.
 Names containing only ASCII letters, digits, `.`, `_`, and `-` remain plain;
@@ -138,6 +140,17 @@ alone. Default `stats skills` still requires a nonempty configured inventory and
 complete coverage; `--local` selects a local-only census. Invalid inventory fails
 validation (exit 2) before primary or advisory reads. `fleet status` still succeeds
 with zero inventory hosts and an empty table.
+
+Fleet list and search return JSON arrays by default. Add `--with-coverage`
+to get the same v2 fleet envelope as live, with rows in `sessions` and selected
+endpoints, received and returned counts, and truncation in `coverage`.
+
+```bash
+recall list --fleet --limit 2 --with-coverage --json
+recall search "git status" --fleet --limit 2 --with-coverage --json
+```
+
+See the [fleet coverage contract](docs/multi-host.md#fleet-query-coverage).
 
 Time-bounded commands accept `--since` durations such as `30d` or `12h`. Every command has `--help`.
 

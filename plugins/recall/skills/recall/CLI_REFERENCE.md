@@ -116,6 +116,7 @@ recall search <query> [OPTIONS]
 | `--fleet` | Query calling daemon over local RPC plus distinct inventory remotes; merge results |
 | `--fleet-inventory-only` | With --fleet, select only inventory endpoints; listed self still uses local RPC |
 | `--fleet-config` | Alternate fleet inventory path |
+| `--with-coverage` | With `--fleet`, wrap structured results in the v2 fleet coverage envelope |
 | `--format` | Output format: `auto`, `text`, `json`, `jsonl`, `toon` |
 | `--json` | Output results as JSON |
 
@@ -159,6 +160,7 @@ recall list [OPTIONS]
 | `--fleet` | Query calling daemon over local RPC plus distinct inventory remotes; merge results |
 | `--fleet-inventory-only` | With --fleet, select only inventory endpoints; listed self still uses local RPC |
 | `--fleet-config` | Alternate fleet inventory path |
+| `--with-coverage` | With `--fleet`, wrap structured results in the v2 fleet coverage envelope |
 | `--json` | Output results as JSON |
 
 Each session includes `id`, `source_session_id`, and `host`; all are projectable
@@ -598,7 +600,15 @@ host may have no rows in the returned page. Failed selected endpoints, including
 the caller, produce `fleet: skip` warnings on stderr; list/search/live/usage
 succeed if any selected endpoint succeeds (even with an empty reply), while show
 keeps unique-hit/ambiguity/not-found rules. The census requires every endpoint.
-Structured consumers must retain stderr for partial-result diagnostics.
+Keep stderr for partial-result diagnostics with fleet `show`, `stats usage`,
+and the default `list` and `search` arrays. Fleet `live` and list/search with
+`--with-coverage` also report endpoint failures in `coverage`.
+Fleet list and search return JSON arrays by default. Use
+`--fleet --with-coverage --json` for the v2 envelope with `sessions` for rows,
+`coverage` for endpoint accounting and truncation, and null `watching` and
+`next_cursor`. `coverage.hosts` records `received` for answering endpoints,
+including zero, or `error` on failure. The flag also supports JSONL and TOON.
+Fleet text list and search report received rows omitted by merging on stderr.
 Fleet text `list`, `search`, and `live` rows and the `show` session header
 append `host=NAME` using the same `host` value as JSON, matching `stats usage`.
 Names containing only ASCII letters, digits, `.`, `_`, and `-` remain plain;
