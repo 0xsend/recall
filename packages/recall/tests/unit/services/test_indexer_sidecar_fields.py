@@ -8,6 +8,7 @@ from recall import _native
 from recall.core.models import Message
 from recall.core.types import Role
 from recall.db.fts_sidecar import open_sidecar, search_messages_fts
+from recall.db.pending_embeds import SESSION_PENDING_EMBEDS_DDL
 from recall.services.indexer import _insert_messages
 
 from tests.keyword_turns import staged
@@ -61,6 +62,7 @@ def _create_message_tables(conn: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
+    conn.execute(SESSION_PENDING_EMBEDS_DDL)
 
 
 def _message_ids(conn: sqlite3.Connection, query: str, fields: list[str]) -> list[str]:

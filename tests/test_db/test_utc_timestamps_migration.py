@@ -158,7 +158,7 @@ def test_migration_0043_converts_operational_tables_records_undo_and_reverses_un
         ensure_schema(conn)
         after_utc = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=5)
 
-        assert get_schema_version(conn) == SCHEMA_VERSION == 44
+        assert get_schema_version(conn) == SCHEMA_VERSION == 45
         assert INDEX_MIGRATION_VERSION == 2
         assert applied_version(conn) == 1
         assert is_eligible(conn) is True
@@ -373,7 +373,7 @@ def test_migration_0043_is_zero_row_noop_on_utc_host(
     with duckdb.connect(str(path)) as conn:
         conn.execute("SET TimeZone = 'UTC'")
         ensure_schema(conn)
-        assert get_schema_version(conn) == SCHEMA_VERSION == 44
+        assert get_schema_version(conn) == SCHEMA_VERSION == 45
         assert conn.execute(
             "SELECT COUNT(*) FROM schema_migration_undo WHERE migration_id = '0043_utc_timestamps'"
         ).fetchone() == (0,)

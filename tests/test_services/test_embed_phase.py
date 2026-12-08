@@ -22,6 +22,12 @@ from recall.core.models import Message, Session, TailFacts, ToolCall
 from recall.core.types import DaemonMode, Role, Source
 from recall.db.fts_sidecar import ensure_sidecar, open_sidecar
 from recall.db.lease import DbLease, StandaloneLifetime
+from recall.db.queries import (
+    delete_message_embeddings,
+    delete_session,
+    insert_message_embeddings,
+    insert_tool_call_embeddings,
+)
 from recall.db.schema import ensure_schema
 from recall.services.embed_phase import (
     EmbedPhaseState,
@@ -105,14 +111,26 @@ class TestFindPendingEmbeds:
                     )
                 ]
                 _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
-            conn.execute(
-                "INSERT INTO message_embeddings(message_id) VALUES "
-                "('beta-m0'), ('processed-m0'), ('orphan-marker')"
-            )
-            conn.execute(
-                "INSERT INTO tool_call_embeddings(tool_call_id) VALUES "
-                "('alpha-t0'), ('processed-t0'), ('orphan-marker')"
-            )
+            with (
+                StandaloneLifetime().lease(conn) as lease,
+                lease.transaction("test:embed_phase_seed_markers") as tx,
+            ):
+                insert_message_embeddings(
+                    tx,
+                    [
+                        ("beta-m0", None, None),
+                        ("processed-m0", None, None),
+                        ("orphan-marker", None, None),
+                    ],
+                )
+                insert_tool_call_embeddings(
+                    tx,
+                    [
+                        ("alpha-t0", None),
+                        ("processed-t0", None),
+                        ("orphan-marker", None),
+                    ],
+                )
 
             pending = find_pending_embeds(conn, 500, max_sessions=max_sessions, now=1000)
 
@@ -120,12 +138,18 @@ class TestFindPendingEmbeds:
             assert pending.tool_call_count == 1
             assert pending.session_ids == ["alpha", "beta"][:max_sessions]
             assert find_pending_embeds(conn, 1000, max_sessions=max_sessions, now=1000).total == 0
-            conn.execute(
-                "INSERT OR IGNORE INTO message_embeddings(message_id) SELECT id FROM messages"
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO tool_call_embeddings(tool_call_id) SELECT id FROM tool_calls"
-            )
+            all_msg_ids = [
+                str(row[0]) for row in conn.execute("SELECT id FROM messages").fetchall()
+            ]
+            all_tc_ids = [
+                str(row[0]) for row in conn.execute("SELECT id FROM tool_calls").fetchall()
+            ]
+            with (
+                StandaloneLifetime().lease(conn) as lease,
+                lease.transaction("test:embed_phase_mark_all") as tx,
+            ):
+                insert_message_embeddings(tx, [(mid, None, None) for mid in all_msg_ids])
+                insert_tool_call_embeddings(tx, [(tid, None) for tid in all_tc_ids])
             assert find_pending_embeds(conn, 0, max_sessions=max_sessions, now=1000).total == 0
 
     def test_split_counts_agree_with_the_selection_query_as_work_changes(self) -> None:
@@ -187,30 +211,41 @@ class TestFindPendingEmbeds:
             assert_split(eligible=5, held=4)
 
             # A processed marker with NULL vectors is processed work.
-            conn.execute("INSERT INTO message_embeddings(message_id) VALUES ('old-m0')")
-            conn.execute("INSERT INTO tool_call_embeddings(tool_call_id) VALUES ('live-t0')")
+            with (
+                StandaloneLifetime().lease(conn) as lease,
+                lease.transaction("test:split_counts_embed") as tx,
+            ):
+                insert_message_embeddings(tx, [("old-m0", None, None)])
+                insert_tool_call_embeddings(tx, [("live-t0", None)])
             assert_split(eligible=4, held=3)
 
             write("appended", now, messages=3, tools=0)
             assert_split(eligible=4, held=6)
 
-            # A rewrite re-inserts rows under new ids: the old markers become
-            # orphans that count for nothing, and the new rows are pending.
-            for table in ("messages", "tool_calls"):
-                conn.execute(f"DELETE FROM {table} WHERE session_id = 'old'")
+            # A rewrite re-inserts rows under new ids: the old rows are removed
+            # and the new rows are pending.
             write("old", 100.0, messages=3, tools=0, prefix="r")
             assert_split(eligible=5, held=6)
 
-            for table in ("messages", "tool_calls", "session_state"):
-                conn.execute(f"DELETE FROM {table} WHERE session_id = 'live'")
+            with (
+                StandaloneLifetime().lease(conn) as lease,
+                lease.transaction("test:split_counts_delete_live") as tx,
+            ):
+                delete_session(tx, "live")
             assert_split(eligible=5, held=5)
 
-            conn.execute(
-                "INSERT OR IGNORE INTO message_embeddings(message_id) SELECT id FROM messages"
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO tool_call_embeddings(tool_call_id) SELECT id FROM tool_calls"
-            )
+            all_msg_ids = [
+                str(row[0]) for row in conn.execute("SELECT id FROM messages").fetchall()
+            ]
+            all_tc_ids = [
+                str(row[0]) for row in conn.execute("SELECT id FROM tool_calls").fetchall()
+            ]
+            with (
+                StandaloneLifetime().lease(conn) as lease,
+                lease.transaction("test:split_counts_mark_all") as tx,
+            ):
+                insert_message_embeddings(tx, [(mid, None, None) for mid in all_msg_ids])
+                insert_tool_call_embeddings(tx, [(tid, None) for tid in all_tc_ids])
             assert_split(eligible=0, held=0)
 
     def test_respects_idle_threshold(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1073,9 +1108,12 @@ def test_pending_enrichment_preserves_processed_messages_and_tools(
     ]
     _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
     vector = [0.25] * 384
-    conn.execute("INSERT INTO message_embeddings VALUES ('stored', ?, NULL)", [vector])
-    conn.execute("INSERT INTO message_embeddings VALUES ('empty', NULL, NULL)")
-    conn.execute("INSERT INTO tool_call_embeddings VALUES ('stored-tool', ?)", [vector])
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:pending_enrichment_seed") as tx,
+    ):
+        insert_message_embeddings(tx, [("stored", vector, None), ("empty", None, None)])
+        insert_tool_call_embeddings(tx, [("stored-tool", vector)])
     backend = RecordingBackend()
     state = EmbedPhaseState(_config=config)
     _allow_embedding(monkeypatch, state, backend)
@@ -1208,11 +1246,11 @@ def test_oversized_inputs_do_not_starve_admissible_targets(
     assert commit_prepared_embed_cycle(prepared, conn=conn) == 1
     assert find_pending_embeds(conn, 0).total == 128
     conn.execute("UPDATE message_state SET content='too large' WHERE message_id='big-0'")
-    conn.execute("DELETE FROM message_embeddings WHERE message_id='big-0'")
-
-    # Requested work drains the healthy portion, then reports the retained
-    # oversized inputs rather than claiming the complete request succeeded.
-    conn.execute("DELETE FROM message_embeddings WHERE message_id='healthy'")
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:oversized_delete_embeds") as tx,
+    ):
+        delete_message_embeddings(tx, ["big-0", "healthy"])
     server = RpcServer(config)
     server._database._connection = conn
     server._embed_state = state
@@ -1255,9 +1293,11 @@ def test_explicit_recompute_replaces_vectors_when_context_is_identical(
     ensure_schema(conn)
     session = _idle_session("recompute", "body")
     _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
-    conn.execute(
-        "INSERT INTO message_embeddings VALUES (?, ?, NULL)", ["recompute-m0", stored_vector]
-    )
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:recompute_seed") as tx,
+    ):
+        insert_message_embeddings(tx, [("recompute-m0", stored_vector, None)])
     state = EmbedPhaseState(_config=config)
     backend = RecordingBackend(value=0.5)
     _allow_embedding(monkeypatch, state, backend)
@@ -1296,7 +1336,11 @@ def test_llm_dependencies_do_not_become_embedding_targets(
         ),
     )
     _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
-    conn.execute("INSERT INTO message_embeddings VALUES ('history', ?, NULL)", [[0.25] * 384])
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:llm_dep_seed") as tx,
+    ):
+        insert_message_embeddings(tx, [("history", [0.25] * 384, None)])
     observed = []
 
     class ContextBackend:
@@ -1345,7 +1389,11 @@ def test_context_capacity_preserves_history_and_pending_work(
         Message(id="dependency", session_id=session.id, idx=-1, role=Role.USER, content="history"),
     )
     _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
-    conn.execute("INSERT INTO message_embeddings VALUES ('dependency', ?, NULL)", [[0.25] * 384])
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:context_capacity_seed") as tx,
+    ):
+        insert_message_embeddings(tx, [("dependency", [0.25] * 384, None)])
     monkeypatch.setattr(enrichment_inputs, capacity, 1)
     state = EmbedPhaseState(_config=config)
     prepared = prepare_embed_cycle(config, state, conn=conn)

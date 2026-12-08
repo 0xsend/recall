@@ -262,6 +262,15 @@ CREATE TABLE IF NOT EXISTS tool_call_embeddings (
     bash_embedding FLOAT[__EMBED_DIM__]
 );
 
+-- Durable per-session count of unembedded messages and tool calls (REQ-MIG-013).
+-- Sparse: a row exists iff pending_messages > 0 or pending_tool_calls > 0.
+CREATE TABLE IF NOT EXISTS session_pending_embeds (
+    session_id TEXT PRIMARY KEY,
+    pending_messages BIGINT NOT NULL CHECK (pending_messages >= 0),
+    pending_tool_calls BIGINT NOT NULL CHECK (pending_tool_calls >= 0),
+    CHECK (pending_messages > 0 OR pending_tool_calls > 0)
+);
+
 CREATE TABLE IF NOT EXISTS embedding_cache (
     cache_key TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('content', 'thinking', 'bash')),

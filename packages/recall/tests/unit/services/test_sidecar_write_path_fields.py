@@ -679,10 +679,16 @@ def test_index_single_session_rollback_leaves_sidecar_and_intents_untouched(
         message_count=0,
         messages=[],
     )
+    from recall.db.lease import StandaloneLifetime
+
     conn = connect(config)
     try:
-        insert_session(conn, original_session)
-        insert_messages(conn, original_session.messages)
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:sidecar_watch_rollback") as tx,
+        ):
+            insert_session(conn, original_session)
+            insert_messages(tx, original_session.messages)
     finally:
         conn.close()
 

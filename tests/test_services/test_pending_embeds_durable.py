@@ -1,0 +1,635 @@
+"""Durable `session_pending_embeds` parity, Scenario 4 16MB regression,
+bidirectional self-healing, and concurrent status-snapshot coherence."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
+from recall import _native
+from recall.cli.db import _rebuild_payload
+from recall.core.config import (
+    AppConfig,
+    CliConfig,
+    ContextConfig,
+    DaemonConfig,
+    EmbeddingConfig,
+    FtsConfig,
+    SourceConfig,
+)
+from recall.core.models import Message, Session, TailFacts, ToolCall
+from recall.core.types import DaemonMode, Role, Source
+from recall.db.lease import StandaloneLifetime
+from recall.db.maintenance import rebuild_indexes
+from recall.db.pending_embeds import reconcile_pending_embeds_batch
+from recall.db.queries import delete_session, insert_message_embeddings
+from recall.db.schema import (
+    ensure_schema,
+    recreate_embedding_tables,
+    recreate_embedding_tables_in,
+)
+from recall.services.compaction import compact
+from recall.services.daemon import daemon_status
+from recall.services.embed_phase import (
+    EmbedPhaseState,
+    PendingSplit,
+    commit_prepared_embed_cycle,
+    count_pending_split,
+    generate_prepared_embed_cycle,
+    prepare_embed_cycle,
+)
+from recall.services.indexer import _write_session, recompute_context_for_rows
+from recall.services.moves import MovedDuplicate, supersede_moved_duplicate
+from recall.services.rpc_server import RpcServer
+from recall.services.system_state import EmbedPreconditionResult
+
+from tests.keyword_turns import without_keyword_index
+
+
+def _app_config(tmp_path: Path, *, embed_dim: int = 8) -> AppConfig:
+    data_dir = tmp_path / ".local" / "share" / "recall"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return AppConfig(
+        data_dir=data_dir,
+        db_path=data_dir / "recall.duckdb",
+        lock_path=data_dir / "recall.lock",
+        config_path=tmp_path / ".config" / "recall" / "config.toml",
+        fts=FtsConfig(),
+        embedding=EmbeddingConfig(dimensions=embed_dim),
+        daemon=DaemonConfig(mode=DaemonMode.POLL, embed_idle_session=0),
+        cli=CliConfig(),
+    )
+
+
+class _DeterministicBackend:
+    def __init__(self, dimensions: int = 8) -> None:
+        self.dimensions = dimensions
+        self.model_id = "test-durable-pending"
+        self.query_prefix = ""
+        self.calls: list[list[str]] = []
+
+    def is_available(self) -> bool:
+        return True
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        return [[0.25] * self.dimensions for _ in texts]
+
+    def unload(self) -> None:
+        return None
+
+
+def _independent_oracle(conn: duckdb.DuckDBPyConnection) -> dict[str, tuple[int, int]]:
+    rows = conn.execute(
+        """
+        WITH msg_p AS (
+            SELECT m.session_id, COUNT(*) AS cnt
+            FROM messages m
+            ANTI JOIN message_embeddings me ON me.message_id = m.id
+            GROUP BY m.session_id
+        ),
+        tc_p AS (
+            SELECT tc.session_id, COUNT(*) AS cnt
+            FROM tool_calls tc
+            ANTI JOIN tool_call_embeddings tce ON tce.tool_call_id = tc.id
+            GROUP BY tc.session_id
+        )
+        SELECT COALESCE(msg_p.session_id, tc_p.session_id) AS sid,
+               COALESCE(msg_p.cnt, 0) AS m,
+               COALESCE(tc_p.cnt, 0) AS tc
+        FROM msg_p
+        FULL OUTER JOIN tc_p ON msg_p.session_id = tc_p.session_id
+        WHERE COALESCE(msg_p.cnt, 0) > 0 OR COALESCE(tc_p.cnt, 0) > 0
+        ORDER BY sid
+        """
+    ).fetchall()
+    return {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+
+
+def _stored_pending(conn: duckdb.DuckDBPyConnection) -> dict[str, tuple[int, int]]:
+    rows = conn.execute(
+        "SELECT session_id, pending_messages, pending_tool_calls "
+        "FROM session_pending_embeds ORDER BY session_id"
+    ).fetchall()
+    return {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+
+
+def _assert_parity(conn: duckdb.DuckDBPyConnection) -> None:
+    assert _stored_pending(conn) == _independent_oracle(conn)
+
+
+def _make_session(
+    session_id: str,
+    *,
+    num_messages: int = 2,
+    num_tools: int = 1,
+    mtime: float = 100.0,
+    content_prefix: str = "body",
+    msg_id_prefix: str = "m",
+    source_path: str | None = None,
+) -> Session:
+    messages = [
+        Message(
+            id=f"{session_id}-{msg_id_prefix}{i}",
+            session_id=session_id,
+            idx=i,
+            role=Role.USER if i % 2 == 0 else Role.ASSISTANT,
+            content=f"{content_prefix} {i}",
+        )
+        for i in range(num_messages)
+    ]
+    orphan_tools = [
+        ToolCall(
+            id=f"{session_id}-t{i}",
+            session_id=session_id,
+            message_id=None,
+            idx=i,
+            tool_name="Bash",
+            bash_command=f"echo {content_prefix} {i}",
+        )
+        for i in range(num_tools)
+    ]
+    return Session(
+        id=session_id,
+        source=Source.CODEX,
+        source_path=source_path or f"/tmp/{session_id}.jsonl",
+        file_mtime=mtime,
+        file_size=100,
+        message_count=len(messages),
+        tool_count=len(orphan_tools),
+        messages=messages,
+        orphan_tool_calls=orphan_tools,
+    )
+
+
+def test_scenario_4_status_pending_counts_succeed_under_16mb_limit(tmp_path: Path) -> None:
+    """Scenario 4 regression: under a tight 16MB DuckDB memory_limit on a populated
+    schema-45 DB, `count_pending_split` and read-only `daemon_status` succeed with exact
+    counts and leave the snapshot transaction intact (no OOM / #231 abort)."""
+    config = _app_config(tmp_path, embed_dim=384)
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=384)
+        # 60,000 messages across 200 sessions, 45,000 embedded -> 15,000 pending.
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) "
+            "SELECT 's-' || lpad(CAST(i AS VARCHAR), 4, '0'), 'codex', '/tmp/s-' || i "
+            "FROM range(200) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO session_state "
+            "(session_id, file_mtime, file_size, message_count, tool_count) "
+            "SELECT 's-' || lpad(CAST(i AS VARCHAR), 4, '0'), "
+            "CASE WHEN i < 150 THEN 100.0 ELSE 9999999999.0 END, 100, 300, 0 "
+            "FROM range(200) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'm-' || lpad(CAST(i AS VARCHAR), 8, '0'), "
+            "'s-' || lpad(CAST(i % 200 AS VARCHAR), 4, '0'), i // 200 "
+            "FROM range(60000) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO message_embeddings (message_id, content_embedding) "
+            "SELECT id, array_value(" + ", ".join(["0.1::FLOAT"] * 384) + ") "
+            "FROM messages WHERE idx < 225"
+        )
+        from recall.db.pending_embeds import rebuild_session_pending_embeds
+
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:scenario4_rebuild") as tx,
+        ):
+            rebuild_session_pending_embeds(tx)
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+
+    spill = tmp_path / "spill_s4"
+    spill.mkdir(parents=True, exist_ok=True)
+    ro = _native.duckdb_connect(str(config.db_path), read_only=True)
+    try:
+        ro.execute(f"SET temp_directory = '{str(spill).replace(chr(39), chr(39) * 2)}'")
+        ro.execute("SET memory_limit = '16MB'")
+        ro.execute("SET threads = 2")
+
+        split = count_pending_split(ro, 600, now=10_000.0)
+        assert split == PendingSplit(eligible=150 * 75, held=50 * 75, measured_at=10_000.0)
+
+        ro.execute("BEGIN TRANSACTION READ ONLY")
+        try:
+            status = daemon_status(
+                replace(config, daemon=replace(config.daemon, embed_idle_session=600)),
+                conn=ro,
+            )
+            # Transaction must stay healthy (not aborted by OOM / #231).
+            assert ro.execute("SELECT COUNT(*) FROM sessions").fetchone() == (200,)
+        finally:
+            ro.execute("ROLLBACK")
+
+        assert status.embed_pending_eligible == 150 * 75
+        assert status.embed_pending_held == 50 * 75
+        assert status.embed_pending_measured_at is not None
+    finally:
+        ro.close()
+
+
+def test_write_paths_maintain_exact_parity_with_anti_join_oracle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every write path keeps `session_pending_embeds` equal to the independent oracle:
+    insert, incremental append, rewrite/delete, embed commit, recompute_context_for_rows,
+    delete_session, supersede_moved_duplicate, recreate_embedding_tables + rollback,
+    compact, and rebuild_indexes (with unchanged JSON payload)."""
+    config = _app_config(tmp_path, embed_dim=8)
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=8)
+
+        # 1) _insert_new_session
+        s1 = _make_session("s1", num_messages=3, num_tools=2, mtime=100.0)
+        _write_session(conn, s1, tail_facts=TailFacts(), turn=without_keyword_index())
+        _assert_parity(conn)
+        assert _stored_pending(conn) == {"s1": (3, 2)}
+
+        # 2) _incremental_write_session (append 2 messages + 1 tool call)
+        s1_appended = _make_session("s1", num_messages=5, num_tools=3, mtime=110.0)
+        _write_session(conn, s1_appended, tail_facts=TailFacts(), turn=without_keyword_index())
+        _assert_parity(conn)
+        assert _stored_pending(conn) == {"s1": (5, 3)}
+
+        # 3) commit_prepared_embed_cycle -> drains s1 completely (sparse row deleted)
+        backend = _DeterministicBackend(dimensions=8)
+        state = EmbedPhaseState(_config=config, backend=backend)
+        prepared = prepare_embed_cycle(config, state, conn=conn)
+        generate_prepared_embed_cycle(config, state, prepared)
+        assert commit_prepared_embed_cycle(prepared, conn=conn) == 8
+        _assert_parity(conn)
+        assert _stored_pending(conn) == {}
+
+        # 4) _sync_existing_session: rewrite s1 changing content of m0, dropping m4 & t2, adding t3
+        s1_rewritten = _make_session("s1", num_messages=4, num_tools=2, mtime=120.0)
+        s1_rewritten.messages[0].content = "changed content 0"
+        s1_rewritten.orphan_tool_calls.append(
+            ToolCall(
+                id="s1-t3",
+                session_id="s1",
+                message_id=None,
+                idx=3,
+                tool_name="Bash",
+                bash_command="echo new",
+            )
+        )
+        _write_session(conn, s1_rewritten, tail_facts=TailFacts(), turn=without_keyword_index())
+        _assert_parity(conn)
+        assert _stored_pending(conn) == {"s1": (1, 1)}
+
+        # 5) recompute_context_for_rows: template context change without embed invalidates
+        # existing embeddings -> pending rises; then with embed=True restores them!
+        ctx_cfg = replace(
+            config,
+            embedding=replace(
+                config.embedding,
+                context=ContextConfig(mode="template", min_chars=0),
+            ),
+        )
+        recompute_context_for_rows(
+            config=ctx_cfg,
+            embed=False,
+            persist_runtime_state=False,
+            conn=conn,
+        )
+        _assert_parity(conn)
+        assert _stored_pending(conn)["s1"][0] >= 3
+
+        recompute_context_for_rows(
+            config=ctx_cfg,
+            embed=True,
+            get_backend=lambda _ec: backend,
+            persist_runtime_state=False,
+            conn=conn,
+        )
+        _assert_parity(conn)
+        assert _stored_pending(conn)["s1"][0] == 0
+
+        # 6) supersede_moved_duplicate: successor replaces predecessor, carrying over embeddings
+        pred = _make_session(
+            "pred", num_messages=2, num_tools=1, mtime=100.0, source_path="/a/p.jsonl"
+        )
+        succ = _make_session(
+            "succ", num_messages=3, num_tools=1, mtime=105.0, source_path="/b/p.jsonl"
+        )
+        _write_session(conn, pred, tail_facts=TailFacts(), turn=without_keyword_index())
+        _write_session(conn, succ, tail_facts=TailFacts(), turn=without_keyword_index())
+        # Embed pred's m0 and m1
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:embed_pred") as tx,
+        ):
+            insert_message_embeddings(
+                tx, [("pred-m0", [0.1] * 8, None), ("pred-m1", [0.1] * 8, None)]
+            )
+        _assert_parity(conn)
+        plan = MovedDuplicate(
+            predecessor_id="pred",
+            successor_id="succ",
+            predecessor_path="/a/p.jsonl",
+            successor_path="/b/p.jsonl",
+        )
+        supersede_moved_duplicate(conn, plan, queue_sidecar_deletes=False)
+        _assert_parity(conn)
+        assert "succ" not in _stored_pending(conn)
+
+        # 7) delete_session removes pending row cleanly
+        s_del = _make_session("s-del", num_messages=2, num_tools=1, mtime=100.0)
+        _write_session(conn, s_del, tail_facts=TailFacts(), turn=without_keyword_index())
+        assert "s-del" in _stored_pending(conn)
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:delete_s_del") as tx,
+        ):
+            delete_session(tx, "s-del")
+        _assert_parity(conn)
+        assert "s-del" not in _stored_pending(conn)
+
+        # 8) recreate_embedding_tables rollback preserves prior counts; commit rebuilds all
+        before_reset = _stored_pending(conn)
+        with (
+            pytest.raises(RuntimeError, match="abort reset"),
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:reset_rollback") as tx,
+        ):
+            recreate_embedding_tables_in(tx, embed_dim=16)
+            raise RuntimeError("abort reset")
+        assert _stored_pending(conn) == before_reset
+        _assert_parity(conn)
+
+        recreate_embedding_tables(conn, embed_dim=8)
+        _assert_parity(conn)
+
+        # 9) rebuild_indexes repairs injected drift while keeping CLI JSON schema unchanged
+        conn.execute(
+            "UPDATE session_pending_embeds SET pending_messages = 999 WHERE session_id = 's1'"
+        )
+        assert _stored_pending(conn) != _independent_oracle(conn)
+        result = rebuild_indexes(conn)
+        _assert_parity(conn)
+        payload = _rebuild_payload(result)
+        assert set(payload.keys()) == {"dropped", "created", "healed", "elapsed_seconds"}
+
+        expected_before_compact = _stored_pending(conn)
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+
+    # 10) recall compact preserves session_pending_embeds rows and CHECK constraints
+    compact(config)
+    conn2 = _native.duckdb_connect(str(config.db_path))
+    try:
+        assert _stored_pending(conn2) == expected_before_compact
+        _assert_parity(conn2)
+        with pytest.raises(duckdb.ConstraintException):
+            conn2.execute("INSERT INTO session_pending_embeds VALUES ('bad-zero', 0, 0)")
+        with pytest.raises(duckdb.ConstraintException):
+            conn2.execute("INSERT INTO session_pending_embeds VALUES ('bad-neg', -1, 1)")
+    finally:
+        conn2.close()
+
+
+def test_bidirectional_self_healing_snapshot_overcount_and_timer_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: `_run_owned_embed_batch` (max_sessions=1) repairs an injected overcount on the
+    oldest session and immediately embeds the next session in the same cycle.
+    B2: round-robin timer sweep repairs BOTH an injected overcount AND an injected undercount,
+    invalidating `_idle_snapshot` and driving `enrichment_ready` back to `false` until embedded."""
+    config = _app_config(tmp_path, embed_dim=8)
+    config = replace(config, daemon=replace(config.daemon, embed_idle_session=0))
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=8)
+        s_oldest = _make_session("a-oldest", num_messages=1, num_tools=0, mtime=100.0)
+        s_next = _make_session("b-next", num_messages=1, num_tools=0, mtime=200.0)
+        _write_session(conn, s_oldest, tail_facts=TailFacts(), turn=without_keyword_index())
+        _write_session(conn, s_next, tail_facts=TailFacts(), turn=without_keyword_index())
+        # Embed a-oldest completely, then inject a stale overcount for it.
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:embed_oldest") as tx,
+        ):
+            insert_message_embeddings(tx, [("a-oldest-m0", [0.25] * 8, None)])
+        conn.execute("INSERT INTO session_pending_embeds VALUES ('a-oldest', 3, 0)")
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+
+    # Part A (B1): RpcServer._run_owned_embed_batch uses max_sessions=1
+    server = RpcServer(config)
+    backend = _DeterministicBackend(dimensions=8)
+    state = EmbedPhaseState(_config=config, backend=backend)
+    server._embed_state = state
+    monkeypatch.setattr(server, "_get_embed_backend", lambda: backend)
+    monkeypatch.setattr(state, "load_backend", lambda: backend)
+    monkeypatch.setattr("recall.services.coordinator.is_paused", lambda _cfg: False)
+    monkeypatch.setattr(
+        "recall.services.system_state.check_load",
+        lambda _t: EmbedPreconditionResult(ok=True),
+    )
+    # Pause round-robin sweep on Part A so we isolate B1's snapshot-path stale repair!
+    monkeypatch.setattr(
+        "recall.services.embed_phase.reconcile_pending_embeds_batch",
+        lambda _lease, *, cursor, **_kw: (cursor, 0),
+    )
+
+    conn_s1 = _native.duckdb_connect(str(config.db_path))
+    try:
+        server._database._connection = conn_s1
+        result = asyncio.run(server._run_owned_embed_batch(config, state))
+        assert result.drained == 1
+        assert server._database.call("check_pending", _stored_pending) == {}
+        assert server._database.call("check_oracle", _independent_oracle) == {}
+    finally:
+        server._database._connection = None
+        conn_s1.close()
+
+    # Part B (B2): Re-enable round-robin sweep, seed clean + overcount + undercount,
+    # prime _idle_snapshot on an RpcServer, and verify BOTH drifts are repaired &
+    # reconciliation.enrichment_ready flips True -> False -> True!
+    monkeypatch.setattr(
+        "recall.services.embed_phase.reconcile_pending_embeds_batch",
+        reconcile_pending_embeds_batch,
+    )
+    held_cfg = replace(
+        config,
+        daemon=replace(config.daemon, embed_idle_session=600, embed=True),
+        sources={source.value: SourceConfig(roots=()) for source in Source},
+    )
+    conn2 = _native.duckdb_connect(str(config.db_path))
+    try:
+        s_under = _make_session("c-under", num_messages=2, num_tools=0, mtime=time.time() + 3600.0)
+        _write_session(conn2, s_under, tail_facts=TailFacts(), turn=without_keyword_index())
+        # Delete c-under's pending row so DB looks completely drained.
+        conn2.execute("DELETE FROM session_pending_embeds WHERE session_id = 'c-under'")
+        conn2.execute("CHECKPOINT")
+    finally:
+        conn2.close()
+
+    server2 = RpcServer(held_cfg)
+    state2 = EmbedPhaseState(_config=held_cfg, backend=backend)
+    server2._embed_state = state2
+    server2._inventory_complete = True
+    monkeypatch.setattr(server2, "_get_embed_backend", lambda: backend)
+    monkeypatch.setattr(state2, "load_backend", lambda: backend)
+    conn_s2 = _native.duckdb_connect(str(config.db_path))
+    try:
+        server2._database._connection = conn_s2
+        # Prime _idle_snapshot while DB appears idle (cursor past c-under so first tick wraps).
+        state2._reconcile_cursor = "c-under"
+        first = asyncio.run(server2._run_owned_embed_batch(held_cfg, state2))
+        assert first.drained == 0
+        assert state2._idle_snapshot is not None
+        assert state2._reconcile_cursor is None
+
+        # Before repair: undercount hides c-under so enrichment_ready falsely reads True.
+        st_before = asyncio.run(server2._handle_daemon_status({}, None))
+        assert st_before["embed_pending_held"] == 0
+        assert st_before["reconciliation"]["enrichment_ready"] is True
+
+        # Inject overcount on a-oldest while c-under remains undercounted.
+        server2._database.call(
+            "inject_overcount",
+            lambda c: c.execute(
+                "INSERT INTO session_pending_embeds VALUES ('a-oldest', 5, 0)"
+            ).fetchone(),
+        )
+
+        # Next timer tick runs round-robin sweep BEFORE _idle_snapshot short-circuit!
+        repaired_tick = asyncio.run(server2._run_owned_embed_batch(held_cfg, state2))
+        assert repaired_tick.drained == 0  # c-under is held (future mtime)
+
+        # Both drifts repaired: a-oldest overcount gone, c-under undercount restored!
+        assert server2._database.call("check_repaired", _stored_pending) == {"c-under": (2, 0)}
+        assert server2._database.call("check_oracle", _independent_oracle) == {"c-under": (2, 0)}
+
+        # Status now sees held == 2 and reconciliation.enrichment_ready flips back to False!
+        st_repaired = asyncio.run(server2._handle_daemon_status({}, None))
+        assert st_repaired["embed_pending_eligible"] == 0
+        assert st_repaired["embed_pending_held"] == 2
+        assert st_repaired["reconciliation"]["enrichment_ready"] is False
+
+        # Once c-under ages past idle threshold (via a tracked write that bumps
+        # enrichment_generation, matching real indexer/session writes), the next
+        # embed batch embeds it and enrichment_ready returns to True.
+        asyncio.run(
+            server2._writer_call(
+                lambda: server2._database.call(
+                    "age_c_under",
+                    lambda c: c.execute(
+                        "UPDATE session_state SET file_mtime = 100.0 WHERE session_id = 'c-under'"
+                    ).fetchone(),
+                ),
+                "age c-under",
+                affects_enrichment=True,
+            )
+        )
+        drained_tick = asyncio.run(server2._run_owned_embed_batch(held_cfg, state2))
+        assert drained_tick.drained == 2
+        assert server2._database.call("check_done", _stored_pending) == {}
+        st_done = asyncio.run(server2._handle_daemon_status({}, None))
+        assert st_done["embed_pending_eligible"] == 0
+        assert st_done["embed_pending_held"] == 0
+        assert st_done["reconciliation"]["enrichment_ready"] is True
+
+        # Healthy tick performs zero repairs.
+        repaired_count = server2._database.run(
+            "healthy_reconcile",
+            lambda lease: reconcile_pending_embeds_batch(lease, cursor=None)[1],
+        )
+        assert repaired_count == 0
+    finally:
+        server2._database._connection = None
+        conn_s2.close()
+
+
+def test_status_snapshot_mvcc_coherence_under_concurrent_commit(tmp_path: Path) -> None:
+    """Deterministic barrier interleaving between a read-only status snapshot and a
+    concurrent commit verifies coherent MVCC counts (`REQ-ADAPT-022`, `REQ-RPC-025`)."""
+    config = _app_config(tmp_path, embed_dim=8)
+    writer = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(writer, embed_dim=8)
+        s1 = _make_session("s1", num_messages=3, num_tools=1, mtime=100.0)
+        _write_session(writer, s1, tail_facts=TailFacts(), turn=without_keyword_index())
+        writer.execute("CHECKPOINT")
+
+        # Open a second connection on the same in-process database (same MVCC catalog).
+        reader = writer.cursor()
+        snapshot_started = threading.Event()
+        commit_done = threading.Event()
+        observed: dict[str, Any] = {}
+
+        def reader_thread() -> None:
+            reader.execute("BEGIN TRANSACTION READ ONLY")
+            try:
+                # Materialize snapshot before writer commits.
+                msg_count = reader.execute("SELECT COUNT(*) FROM messages").fetchone()
+                emb_count = reader.execute("SELECT COUNT(*) FROM message_embeddings").fetchone()
+                snapshot_started.set()
+                assert commit_done.wait(timeout=10), "writer did not commit in time"
+                # Read pending counts inside the SAME snapshot AFTER writer committed!
+                split = count_pending_split(reader, 0)
+                status = daemon_status(config, conn=reader)
+                observed["msg_count"] = int(msg_count[0]) if msg_count else -1
+                observed["emb_count"] = int(emb_count[0]) if emb_count else -1
+                observed["split"] = split
+                observed["eligible"] = status.embed_pending_eligible
+                observed["held"] = status.embed_pending_held
+                observed["measured_at"] = status.embed_pending_measured_at
+            finally:
+                reader.execute("ROLLBACK")
+                reader.close()
+
+        thread = threading.Thread(target=reader_thread)
+        thread.start()
+        try:
+            assert snapshot_started.wait(timeout=10)
+            # Commit a count-changing transaction (embed all 3 messages of s1)
+            # while the reader holds its snapshot open.
+            with (
+                StandaloneLifetime().lease(writer) as lease,
+                lease.transaction("test:concurrent_embed") as tx,
+            ):
+                insert_message_embeddings(
+                    tx,
+                    [
+                        ("s1-m0", [0.1] * 8, None),
+                        ("s1-m1", [0.1] * 8, None),
+                        ("s1-m2", [0.1] * 8, None),
+                    ],
+                )
+            commit_done.set()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        finally:
+            commit_done.set()
+
+        # The in-flight snapshot saw the pre-commit state consistently: 3 messages, 0 embedded,
+        # 4 pending total (3 messages + 1 tool call).
+        assert observed["msg_count"] == 3
+        assert observed["emb_count"] == 0
+        assert observed["eligible"] == 4
+        assert observed["held"] == 0
+        assert observed["measured_at"] is not None
+
+        # Fresh snapshot after commit observes the updated count (only 1 tool call pending).
+        after = daemon_status(config, conn=writer)
+        assert after.embed_pending_eligible == 1
+        assert after.embed_pending_held == 0
+    finally:
+        writer.close()

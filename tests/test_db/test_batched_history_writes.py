@@ -13,6 +13,7 @@ from recall import _native
 from recall.core.models import Message, StopMarker, ToolCall
 from recall.core.types import Role
 from recall.db.connection import wal_size_bytes
+from recall.db.lease import StandaloneLifetime
 from recall.db.queries import (
     fetch_tool_use_ids,
     insert_messages,
@@ -28,16 +29,36 @@ from recall.db.schema import ensure_schema
 def test_bounded_identity_lookups_preserve_session_scope_and_literal_ids() -> None:
     with _native.duckdb_connect(":memory:") as conn:
         ensure_schema(conn, embed_dim=2)
-        insert_tool_calls(
-            conn,
-            [
-                ToolCall(id="first", session_id="local", message_id=None, idx=0, tool_name="Bash"),
-                ToolCall(id="last'λ", session_id="local", message_id=None, idx=1, tool_name="Bash"),
-                ToolCall(
-                    id="foreign", session_id="remote", message_id=None, idx=0, tool_name="Bash"
-                ),
-            ],
-        )
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:bounded_identity_lookups") as tx,
+        ):
+            insert_tool_calls(
+                tx,
+                [
+                    ToolCall(
+                        id="first",
+                        session_id="local",
+                        message_id=None,
+                        idx=0,
+                        tool_name="Bash",
+                    ),
+                    ToolCall(
+                        id="last'λ",
+                        session_id="local",
+                        message_id=None,
+                        idx=1,
+                        tool_name="Bash",
+                    ),
+                    ToolCall(
+                        id="foreign",
+                        session_id="remote",
+                        message_id=None,
+                        idx=0,
+                        tool_name="Bash",
+                    ),
+                ],
+            )
         insert_tool_use_ids(
             conn,
             [
@@ -63,23 +84,33 @@ def test_bounded_identity_lookups_preserve_session_scope_and_literal_ids() -> No
 def test_explicit_common_context_overrides_message_context() -> None:
     with _native.duckdb_connect(":memory:") as conn:
         ensure_schema(conn, embed_dim=2)
-        insert_messages(
-            conn,
-            [
-                Message(
-                    id="a",
-                    session_id="s",
-                    idx=0,
-                    role=Role.USER,
-                    content="λ",
-                    context_text="model-specific ",
-                    context_mode="llm-local",
-                ),
-                Message(id="b", session_id="s", idx=1, role=Role.ASSISTANT, thinking="thought"),
-            ],
-            context_text="shared ",
-            context_mode="template",
-        )
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:explicit_common_context") as tx,
+        ):
+            insert_messages(
+                tx,
+                [
+                    Message(
+                        id="a",
+                        session_id="s",
+                        idx=0,
+                        role=Role.USER,
+                        content="λ",
+                        context_text="model-specific ",
+                        context_mode="llm-local",
+                    ),
+                    Message(
+                        id="b",
+                        session_id="s",
+                        idx=1,
+                        role=Role.ASSISTANT,
+                        thinking="thought",
+                    ),
+                ],
+                context_text="shared ",
+                context_mode="template",
+            )
         assert conn.execute(
             "SELECT context_text, context_mode, fts_content, fts_thinking "
             "FROM message_state ORDER BY message_id"
@@ -242,12 +273,14 @@ def test_large_tool_batches_preserve_fields_fact_ownership_and_atomic_rollback()
         results.insert(1, ("t0", "ignored", True, None))
         markers = [StopMarker(idx=i, reason="stop", ends_turn=True) for i in range(514)]
         markers.insert(1, StopMarker(idx=0, reason="latest", ends_turn=False))
-        conn.execute("BEGIN")
-        insert_tool_calls(conn, calls)
-        insert_tool_use_ids(conn, iter(use_ids))
-        insert_tool_results(conn, iter(results))
-        upsert_stop_markers(conn, "s", iter(markers))
-        conn.execute("COMMIT")
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:large_tool_batches") as tx,
+        ):
+            insert_tool_calls(tx, calls)
+            insert_tool_use_ids(conn, iter(use_ids))
+            insert_tool_results(conn, iter(results))
+            upsert_stop_markers(conn, "s", iter(markers))
         row = conn.execute("SELECT * FROM tool_calls WHERE id = 't513'").fetchone()
         assert row == (
             "t513",
@@ -296,10 +329,13 @@ def test_large_tool_batches_preserve_fields_fact_ownership_and_atomic_rollback()
         # A duplicate at the end of a multi-batch insert aborts the enclosing
         # transaction, leaving no partial identities or changes to other rows.
         fresh = [call.model_copy(update={"id": f"new{call.idx}"}) for call in calls]
-        conn.execute("BEGIN")
-        with pytest.raises(duckdb.ConstraintException):
-            insert_tool_calls(conn, [*fresh, calls[0]])
-        conn.execute("ROLLBACK")
-        assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone() == (514,)
-        insert_tool_calls(conn, [fresh[0]])
+        with StandaloneLifetime().lease(conn) as lease:
+            with (
+                pytest.raises(duckdb.ConstraintException),
+                lease.transaction("test:large_tool_batches_dup") as tx,
+            ):
+                insert_tool_calls(tx, [*fresh, calls[0]])
+            assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone() == (514,)
+            with lease.transaction("test:large_tool_batches_fresh") as tx:
+                insert_tool_calls(tx, [fresh[0]])
         assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone() == (515,)

@@ -53,6 +53,7 @@ def test_source_path_migration_preserves_rows_and_source_uniqueness_after_restar
             ("0042_claude_response_usage",),
             ("0043_utc_timestamps",),
             ("0044_session_lineage",),
+            ("0045_session_pending_embeds",),
         ]
     with _native.duckdb_connect(str(path)) as reopened:
         reopened.execute(

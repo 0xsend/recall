@@ -27,6 +27,11 @@ from recall.core.source_io import open_source
 from recall.core.time import to_naive_utc, to_utc, utcnow_naive
 from recall.core.transcripts import transcript_file, transcript_identity
 from recall.core.types import UNATTRIBUTED_HOST
+from recall.db.lease import StandaloneLifetime, TransactionCapability
+from recall.db.pending_embeds import (
+    delete_session_pending_embeds,
+    recompute_session_pending_embeds,
+)
 from recall.db.queries import delete_session, enqueue_session_sidecar_deletes
 
 __all__ = [
@@ -502,7 +507,7 @@ def _survivor_proof(survivor: _Row, predecessor: _Row) -> tuple[ProofClass, ...]
 
 
 def supersede(
-    conn: duckdb.DuckDBPyConnection,
+    transaction: TransactionCapability,
     *,
     predecessor_ids: tuple[str, ...],
     successor_id: str,
@@ -517,17 +522,21 @@ def supersede(
     daemon's startup reconciliation removes rows whose ids are gone.
     """
     for predecessor_id in predecessor_ids:
-        if queue_sidecar_deletes:
-            enqueue_session_sidecar_deletes(conn, predecessor_id)
-        conn.execute(
-            "UPDATE usage_events SET session_id = ? WHERE session_id = ?",
-            [successor_id, predecessor_id],
-        )
-        conn.execute(
-            "UPDATE source_files SET session_id = NULL WHERE session_id = ?",
-            [predecessor_id],
-        )
-        delete_session(conn, predecessor_id)
+
+        def relink(conn: duckdb.DuckDBPyConnection, pid: str = predecessor_id) -> None:
+            if queue_sidecar_deletes:
+                enqueue_session_sidecar_deletes(conn, pid)
+            conn.execute(
+                "UPDATE usage_events SET session_id = ? WHERE session_id = ?",
+                [successor_id, pid],
+            )
+            conn.execute(
+                "UPDATE source_files SET session_id = NULL WHERE session_id = ?",
+                [pid],
+            )
+
+        transaction.call("moves:supersede_relink", relink)
+        delete_session(transaction, predecessor_id)
 
 
 def _is_proven_move(row: _Row, *, successor_path: str) -> bool:
@@ -661,122 +670,135 @@ def supersede_moved_duplicate(
     keeps its identity; the separately allocated copy id retires without an
     alias. All scalar state, vectors and tail facts move with their owner.
     """
-    conn.execute("BEGIN")
-    try:
-        _carry_stored_contexts(
-            conn, predecessor_id=plan.predecessor_id, successor_id=plan.successor_id
-        )
-        _carry_stored_vectors(
-            conn, predecessor_id=plan.predecessor_id, successor_id=plan.successor_id
-        )
-        # Claude owns absolute nullable totals through the adopted content's
-        # scope. Other sources retain predecessor usage when the copy omits it,
-        # including Grok's harvested totals (REQ-USAGE-014).
-        conn.execute(
-            """UPDATE session_state AS s SET
-                   input_tokens = COALESCE(s.input_tokens, p.input_tokens),
-                   output_tokens = COALESCE(s.output_tokens, p.output_tokens),
-                   cached_input_tokens = COALESCE(s.cached_input_tokens, p.cached_input_tokens)
-               FROM session_state AS p
-               WHERE s.session_id = ? AND p.session_id = ?
-                 AND EXISTS (SELECT 1 FROM sessions
-                             WHERE id = s.session_id AND source != 'claude_code')""",
-            [plan.successor_id, plan.predecessor_id],
-        )
-        if queue_sidecar_deletes:
-            enqueue_session_sidecar_deletes(conn, plan.successor_id)
-        messages = [
-            {"old_id": str(old), "id": message_id(plan.predecessor_id, int(idx))}
-            for old, idx in conn.execute(
-                "SELECT id, idx FROM messages WHERE session_id = ?", [plan.successor_id]
-            ).fetchall()
-        ]
-        mapped_messages = {row["old_id"]: row["id"] for row in messages}
-        tools = [
-            {
-                "old_id": str(old),
-                "id": tool_call_id(
-                    mapped_messages[str(parent)] if parent is not None else None,
-                    int(idx),
-                    plan.predecessor_id,
-                ),
-            }
-            for old, parent, idx in conn.execute(
-                "SELECT id, message_id, idx FROM tool_calls WHERE session_id = ?",
-                [plan.successor_id],
-            ).fetchall()
-        ]
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("moves:supersede_moved_duplicate") as transaction,
+    ):
+
+        def carry_and_prepare(
+            active: duckdb.DuckDBPyConnection,
+        ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+            _carry_stored_contexts(
+                active, predecessor_id=plan.predecessor_id, successor_id=plan.successor_id
+            )
+            _carry_stored_vectors(
+                active, predecessor_id=plan.predecessor_id, successor_id=plan.successor_id
+            )
+            # Claude owns absolute nullable totals through the adopted content's
+            # scope. Other sources retain predecessor usage when the copy omits it,
+            # including Grok's harvested totals (REQ-USAGE-014).
+            active.execute(
+                """UPDATE session_state AS s SET
+                       input_tokens = COALESCE(s.input_tokens, p.input_tokens),
+                       output_tokens = COALESCE(s.output_tokens, p.output_tokens),
+                       cached_input_tokens = COALESCE(s.cached_input_tokens, p.cached_input_tokens)
+                   FROM session_state AS p
+                   WHERE s.session_id = ? AND p.session_id = ?
+                     AND EXISTS (SELECT 1 FROM sessions
+                                 WHERE id = s.session_id AND source != 'claude_code')""",
+                [plan.successor_id, plan.predecessor_id],
+            )
+            if queue_sidecar_deletes:
+                enqueue_session_sidecar_deletes(active, plan.successor_id)
+            messages = [
+                {"old_id": str(old), "id": message_id(plan.predecessor_id, int(idx))}
+                for old, idx in active.execute(
+                    "SELECT id, idx FROM messages WHERE session_id = ?", [plan.successor_id]
+                ).fetchall()
+            ]
+            mapped_messages = {row["old_id"]: row["id"] for row in messages}
+            tools = [
+                {
+                    "old_id": str(old),
+                    "id": tool_call_id(
+                        mapped_messages[str(parent)] if parent is not None else None,
+                        int(idx),
+                        plan.predecessor_id,
+                    ),
+                }
+                for old, parent, idx in active.execute(
+                    "SELECT id, message_id, idx FROM tool_calls WHERE session_id = ?",
+                    [plan.successor_id],
+                ).fetchall()
+            ]
+            return messages, tools
+
+        messages, tools = transaction.call("moves:carry_and_prepare", carry_and_prepare)
         supersede(
-            conn,
+            transaction,
             predecessor_ids=(plan.predecessor_id,),
             successor_id=plan.successor_id,
             queue_sidecar_deletes=queue_sidecar_deletes,
         )
-        for kind, mappings, companions, owner in (
-            ("message", messages, ("message_state", "message_embeddings"), "message_id"),
-            (
-                "tool",
-                tools,
-                ("tool_results", "tool_use_ids", "tool_call_embeddings"),
-                "tool_call_id",
-            ),
-        ):
-            conn.execute(
-                "CREATE OR REPLACE TEMP TABLE move_ids AS SELECT unnest("
-                'json_transform_strict(?, \'[{"old_id":"VARCHAR","id":"VARCHAR"}]\'),'
-                " recursive := true)",
-                [json.dumps(mappings)],
+
+        def adopt_identity(active: duckdb.DuckDBPyConnection) -> None:
+            for kind, mappings, companions, owner in (
+                ("message", messages, ("message_state", "message_embeddings"), "message_id"),
+                (
+                    "tool",
+                    tools,
+                    ("tool_results", "tool_use_ids", "tool_call_embeddings"),
+                    "tool_call_id",
+                ),
+            ):
+                active.execute(
+                    "CREATE OR REPLACE TEMP TABLE move_ids AS SELECT unnest("
+                    'json_transform_strict(?, \'[{"old_id":"VARCHAR","id":"VARCHAR"}]\'),'
+                    " recursive := true)",
+                    [json.dumps(mappings)],
+                )
+                for table in companions:
+                    active.execute(
+                        f"UPDATE {table} SET {owner} = m.id "
+                        f"FROM move_ids m WHERE {owner} = m.old_id"
+                    )
+                if kind == "message":
+                    active.execute(
+                        "UPDATE tool_calls SET message_id = m.id FROM move_ids m"
+                        " WHERE message_id = m.old_id"
+                    )
+                    active.execute(
+                        "UPDATE messages SET id = m.id FROM move_ids m WHERE messages.id = m.old_id"
+                    )
+                else:
+                    active.execute(
+                        "UPDATE tool_calls SET id = m.id "
+                        "FROM move_ids m WHERE tool_calls.id = m.old_id"
+                    )
+            active.execute("DROP TABLE move_ids")
+            for table in (
+                "messages",
+                "tool_calls",
+                "tool_use_ids",
+                "session_stop_markers",
+                "session_state",
+                "claude_usage_scopes",
+                "usage_events",
+                "source_files",
+            ):
+                active.execute(
+                    f"UPDATE {table} SET session_id = ? WHERE session_id = ?",
+                    [plan.predecessor_id, plan.successor_id],
+                )
+            active.execute(
+                "UPDATE sessions SET id = ? WHERE id = ?", [plan.predecessor_id, plan.successor_id]
             )
-            for table in companions:
-                conn.execute(
-                    f"UPDATE {table} SET {owner} = m.id FROM move_ids m WHERE {owner} = m.old_id"
-                )
-            if kind == "message":
-                conn.execute(
-                    "UPDATE tool_calls SET message_id = m.id FROM move_ids m"
-                    " WHERE message_id = m.old_id"
-                )
-                conn.execute(
-                    "UPDATE messages SET id = m.id FROM move_ids m WHERE messages.id = m.old_id"
-                )
-            else:
-                conn.execute(
-                    "UPDATE tool_calls SET id = m.id FROM move_ids m WHERE tool_calls.id = m.old_id"
-                )
-        conn.execute("DROP TABLE move_ids")
-        for table in (
-            "messages",
-            "tool_calls",
-            "tool_use_ids",
-            "session_stop_markers",
-            "session_state",
-            "claude_usage_scopes",
-            "usage_events",
-            "source_files",
-        ):
-            conn.execute(
-                f"UPDATE {table} SET session_id = ? WHERE session_id = ?",
-                [plan.predecessor_id, plan.successor_id],
+            active.execute(
+                "UPDATE source_files SET session_id = ? WHERE source_path = ? "
+                "AND source = (SELECT source FROM sessions WHERE id = ?)",
+                [plan.predecessor_id, plan.successor_path, plan.predecessor_id],
             )
-        conn.execute(
-            "UPDATE sessions SET id = ? WHERE id = ?", [plan.predecessor_id, plan.successor_id]
-        )
-        conn.execute(
-            "UPDATE source_files SET session_id = ? WHERE source_path = ? "
-            "AND source = (SELECT source FROM sessions WHERE id = ?)",
-            [plan.predecessor_id, plan.successor_path, plan.predecessor_id],
-        )
-        queued_at = utcnow_naive()
-        for kind, table in (("message", "messages"), ("tool_call", "tool_calls")):
-            conn.execute(
-                f"INSERT INTO fts_sidecar_pending(kind, id, op, queued_at)"
-                f" SELECT '{kind}', id, 'upsert', ? FROM {table} WHERE session_id = ?",
-                [queued_at, plan.predecessor_id],
-            )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+            queued_at = utcnow_naive()
+            for kind, table in (("message", "messages"), ("tool_call", "tool_calls")):
+                active.execute(
+                    f"INSERT INTO fts_sidecar_pending(kind, id, op, queued_at)"
+                    f" SELECT '{kind}', id, 'upsert', ? FROM {table} WHERE session_id = ?",
+                    [queued_at, plan.predecessor_id],
+                )
+
+        transaction.call("moves:adopt_identity", adopt_identity)
+        delete_session_pending_embeds(transaction, plan.successor_id)
+        recompute_session_pending_embeds(transaction, plan.predecessor_id)
 
 
 CARRIED_CONTEXTS_SELECT: Final = """

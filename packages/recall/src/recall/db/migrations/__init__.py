@@ -163,7 +163,10 @@ def run_pending_migrations(conn: duckdb.DuckDBPyConnection, current_version: int
         run_pending_migrations_on(lease, current_version)
 
 
-def run_pending_migrations_on(lease: DbLease, current_version: int) -> None:
+def run_pending_migrations_on(lease: DbLease, current_version: int) -> BaseException | None:
+    from recall.db.pending_embeds import PendingBackfillBudgetError
+
+    last_error: BaseException | None = None
     for m in get_pending_migrations_on(lease, current_version):
         logger.info("Applying migration %s (target version %d)", m.id, m.target_version)
         try:
@@ -172,8 +175,13 @@ def run_pending_migrations_on(lease: DbLease, current_version: int) -> None:
             # A transaction whose rollback also failed may still be open on this
             # connection: a soft failure here would let later work commit it.
             raise
-        except Exception:
+        except PendingBackfillBudgetError:
+            # Surface actionable memory-limit guidance directly instead of
+            # masking it behind a generic schema-version mismatch message.
+            raise
+        except Exception as err:
             logger.exception("Migration %s failed with exception", m.id)
+            last_error = err
             success = False
 
         if isinstance(success, AlreadyAudited):
@@ -195,6 +203,7 @@ def run_pending_migrations_on(lease: DbLease, current_version: int) -> None:
                 m.id,
             )
             break
+    return last_error
 
 
 # Public list for introspection / tests (populated by discovery + register calls).

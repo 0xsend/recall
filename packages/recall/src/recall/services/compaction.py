@@ -59,6 +59,7 @@ DATA_TABLES = (
     "usage_log_cursors",
     "message_embeddings",
     "tool_call_embeddings",
+    "session_pending_embeds",
     "embedding_cache",
     "index_migration_scope",
 )

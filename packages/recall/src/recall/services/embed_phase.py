@@ -23,6 +23,10 @@ from recall.core.telemetry import Counter, Gauge, Stage, count, gauge, measured
 from recall.db.fts_sidecar_stage import Publication
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.mutations import execute_count
+from recall.db.pending_embeds import (
+    recompute_session_pending_embeds,
+    reconcile_pending_embeds_batch,
+)
 from recall.services.enrichment_inputs import (
     TARGET_ROWS_MAX,
     EnrichmentCapacityError,
@@ -46,6 +50,9 @@ SESSION_COOLDOWN_LIMIT = 64
 # Bound on sessions carrying a rejection count; a full map evicts the
 # least-rejected entry, which is the one furthest from deprioritization.
 SESSION_REJECTION_LIMIT = 64
+# Bound on stale-overcount repairs inside one snapshot turn so one call cannot
+# loop unboundedly if many sessions carry stale rows in a row.
+MAX_STALE_REPAIRS_PER_CYCLE = 4
 
 
 @dataclass(frozen=True)
@@ -89,23 +96,16 @@ class _IdleEmbedSnapshot:
 
 # Every unembedded message and tool call with its session's mtime: the one
 # definition of pending work that the embed loop's roster and the status counts
-# share. A companion embedding row is the processed marker, NULL vectors
-# included; only an absent companion is pending. Count targets per session
-# before materializing them, keeping target rows out of the session join.
+# share. `session_pending_embeds` is maintained atomically inside every write
+# transaction; joining `session_state` keeps REQ-ADAPT-022's exact visibility
+# rule (only sessions with a `session_state` row are counted) and live mtime.
 _PENDING_TARGETS = """
-    missing AS MATERIALIZED (
-        SELECT m.session_id, COUNT(*) AS messages, 0 AS tools
-        FROM messages m
-        ANTI JOIN message_embeddings me ON me.message_id = m.id
-        GROUP BY m.session_id
-        UNION ALL
-        SELECT tc.session_id, 0, COUNT(*)
-        FROM tool_calls tc
-        ANTI JOIN tool_call_embeddings tce ON tce.tool_call_id = tc.id
-        GROUP BY tc.session_id
-    ), pending AS (
-        SELECT p.session_id, ss.file_mtime, p.messages, p.tools
-        FROM missing p JOIN session_state ss ON ss.session_id = p.session_id
+    pending AS (
+        SELECT p.session_id, ss.file_mtime,
+               p.pending_messages AS messages,
+               p.pending_tool_calls AS tools
+        FROM session_pending_embeds p
+        JOIN session_state ss ON ss.session_id = p.session_id
     )
 """
 
@@ -132,14 +132,11 @@ def find_pending_embeds(
     # carries the whole eligible backlog.
     rows = conn.execute(
         f"""
-        WITH {_PENDING_TARGETS}, by_session AS (
-            SELECT session_id, file_mtime, SUM(messages) AS messages, SUM(tools) AS tools
-            FROM pending WHERE file_mtime < ?
-            GROUP BY session_id, file_mtime
-        ), roster AS (
+        WITH {_PENDING_TARGETS}, roster AS (
             SELECT session_id, file_mtime,
                    SUM(messages) OVER () AS messages, SUM(tools) OVER () AS tools
-            FROM by_session ORDER BY file_mtime, session_id LIMIT ?
+            FROM pending WHERE file_mtime < ?
+            ORDER BY file_mtime, session_id LIMIT ?
         ), held AS (
             SELECT MIN(file_mtime) AS file_mtime FROM pending WHERE file_mtime >= ?
         )
@@ -233,6 +230,7 @@ class EmbedPhaseState:
 
     _config: AppConfig = field(repr=False)
     _idle_snapshot: _IdleEmbedSnapshot | None = field(default=None, repr=False)
+    _reconcile_cursor: str | None = field(default=None, repr=False)
     _selection_cursors: dict[str, tuple[str, int, str]] = field(
         default_factory=dict, repr=False
     )  # required constructor argument
@@ -673,6 +671,15 @@ def _prepare_embed_cycle(
     if max_sessions <= 0:
         raise ValueError("max_sessions must be positive")
     now_epoch = time.time() if now is None else now
+    # Bounded level-triggered sweep runs before the idle short-circuit so an
+    # undercount cannot hide permanently behind an empty idle snapshot.
+    if work_generation is not None:
+        next_cursor, repaired = reconcile_pending_embeds_batch(
+            lease, cursor=state._reconcile_cursor
+        )
+        state._reconcile_cursor = next_cursor
+        if repaired > 0:
+            state._idle_snapshot = None
     # Only a caller holding the generation's writer lock may reuse an empty
     # observation. Callers without that ownership always scan.
     idle = state._idle_snapshot
@@ -683,39 +690,62 @@ def _prepare_embed_cycle(
         state.record_pending(pending)
         return PreparedEmbedCycle(pending=pending, sessions=[])
     state._idle_snapshot = None
-    pending = find_eligible_pending_embeds(
-        conn,
-        config.daemon.embed_idle_session,
-        max_sessions=max_sessions,
-        cooled=state.cooled_session_ids(),
-        now=now_epoch,
-    )
+    repairs = 0
+    while True:
+        pending = find_eligible_pending_embeds(
+            conn,
+            config.daemon.embed_idle_session,
+            max_sessions=max_sessions,
+            cooled=state.cooled_session_ids(),
+            now=now_epoch,
+        )
+        prepared: list[PreparedEmbedSession] = []
+        scanning = False
+        repaired_any = False
+        for session_id in pending.session_ids:
+            if should_stop is not None and should_stop():
+                break
+            try:
+                page = select_pending_targets(conn, session_id, state.selection_cursor(session_id))
+                state.advance_selection(session_id, page.cursor)
+                if page.scanning:
+                    scanning = True
+                    continue
+                selected = page.targets
+                if selected.count == 0:
+                    # `session_pending_embeds` overstated work for this session;
+                    # repair it in-place on the writer snapshot path so a stale
+                    # row cannot wedge the roster (even at max_sessions=1).
+                    with lease.transaction("embed_snapshot:repair_stale_pending") as tx:
+                        actual = recompute_session_pending_embeds(tx, session_id)
+                    logger.warning(
+                        "repaired stale session_pending_embeds row during embed snapshot "
+                        "session_id=%s actual=%s",
+                        session_id,
+                        actual,
+                    )
+                    repairs += 1
+                    repaired_any = True
+                    if repairs <= MAX_STALE_REPAIRS_PER_CYCLE:
+                        break
+                    continue
+                item = prepare_target_enrichment_on(lease, config, session_id, selected)
+            except EnrichmentCapacityError as err:
+                if lease.observe(err, "embed_snapshot:capacity"):
+                    raise
+                state.advance_selection(session_id, None)
+                state.defer_capacity(session_id, float(config.daemon.embed_backoff))
+                state.record_pending(pending)
+                return PreparedEmbedCycle(pending=pending, sessions=[], error=str(err))
+            prepared.append(item)
+        if repaired_any and repairs <= MAX_STALE_REPAIRS_PER_CYCLE and not prepared:
+            continue
+        break
     if pending.total == 0 and work_generation is not None:
         state._idle_snapshot = _IdleEmbedSnapshot(
             lease.connection_epoch, config, work_generation, pending.eligible_after
         )
     state.record_pending(pending)
-    prepared: list[PreparedEmbedSession] = []
-    scanning = False
-    for session_id in pending.session_ids:
-        if should_stop is not None and should_stop():
-            break
-        try:
-            page = select_pending_targets(conn, session_id, state.selection_cursor(session_id))
-            state.advance_selection(session_id, page.cursor)
-            if page.scanning:
-                scanning = True
-                continue
-            selected = page.targets
-            item = prepare_target_enrichment_on(lease, config, session_id, selected)
-        except EnrichmentCapacityError as err:
-            if lease.observe(err, "embed_snapshot:capacity"):
-                raise
-            state.advance_selection(session_id, None)
-            state.defer_capacity(session_id, float(config.daemon.embed_backoff))
-            return PreparedEmbedCycle(pending=pending, sessions=[], error=str(err))
-        if selected.count:
-            prepared.append(item)
     if prepared:
         gauge(Gauge.SELECTED_IDLE, max(time.time() - item.session.file_mtime for item in prepared))
     return PreparedEmbedCycle(pending=pending, sessions=prepared, selection_scanning=scanning)
@@ -1073,7 +1103,7 @@ def _commit_prepared_embed_cycle(
     should_stop: Callable[[], bool] | None = None,
 ) -> int:
     """Publish only model work whose complete raw/context input still matches."""
-    from recall.db.queries import enqueue_sidecar_pending
+    from recall.db.queries import delete_message_embeddings, enqueue_sidecar_pending
     from recall.services.indexer import _insert_session_embeddings
 
     prepared.searchable_changed = False
@@ -1137,14 +1167,13 @@ def _commit_prepared_embed_cycle(
                 else context_changed_ids
             )
             if invalidated:
-                conn.execute(
-                    "DELETE FROM message_embeddings WHERE message_id IN (SELECT UNNEST(?::TEXT[]))",
-                    [invalidated],
-                )
+                delete_message_embeddings(transaction, invalidated)
             enqueue_sidecar_pending(conn, "message", refreshed, "upsert")
             tools = list(_collect_tool_calls(result.session))
             if prepared.embed:
-                _insert_session_embeddings(conn, result.session.messages, tools, mark_all=True)
+                _insert_session_embeddings(
+                    transaction, result.session.messages, tools, mark_all=True
+                )
         prepared.searchable_changed = prepared.searchable_changed or bool(refreshed)
         prepared.committed_session_ids.add(item.session.id)
         published = (

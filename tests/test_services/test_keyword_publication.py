@@ -682,10 +682,14 @@ def _changed_context_cycle(
             ],
             message_count=count,
         )
-        conn.execute("BEGIN")
-        insert_session(conn, session)
-        insert_messages(conn, session.messages)
-        conn.execute("COMMIT")
+        from recall.db.lease import StandaloneLifetime
+
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:keyword_publication_seed") as tx,
+        ):
+            insert_session(conn, session)
+            insert_messages(tx, session.messages)
     state = EmbedPhaseState(_config=config)
     _allow_embedding(monkeypatch, state, RecordingBackend())
     monkeypatch.setattr(

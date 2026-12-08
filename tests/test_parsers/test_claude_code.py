@@ -349,9 +349,15 @@ def test_load_session_returns_subagent_data(tmp_path) -> None:
             session.tool_count,
         ],
     )
-    insert_messages(conn, session.messages)
-    all_tool_calls = [tc for m in session.messages for tc in m.tool_calls]
-    insert_tool_calls(conn, all_tool_calls)
+    from recall.db.lease import StandaloneLifetime
+
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:claude_code_subagent_roundtrip") as tx,
+    ):
+        insert_messages(tx, session.messages)
+        all_tool_calls = [tc for m in session.messages for tc in m.tool_calls]
+        insert_tool_calls(tx, all_tool_calls)
 
     # Load via the read path
     loaded = load_session(session.id, include_tools=True, conn=conn)

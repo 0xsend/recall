@@ -13,6 +13,7 @@ from pathlib import Path
 
 import duckdb
 from recall import _native
+from recall.db.lease import StandaloneLifetime
 from recall.db.queries import insert_tool_call_embeddings
 from recall.db.schema import ensure_schema
 
@@ -38,14 +39,17 @@ def test_identical_reinserts_do_not_churn_row_versions(tmp_path: Path) -> None:
     ensure_schema(conn, embed_dim=8)
     rows: list[tuple[str, list[float] | None]] = [(f"tc{i}", [float(i)] * 8) for i in range(300)]
 
-    insert_tool_call_embeddings(conn, rows)
-    conn.execute("CHECKPOINT")
-    baseline = _physical_row_versions(conn, "tool_call_embeddings")
-
-    # Re-present the same embeddings the way repeated re-index cycles do.
-    for _ in range(20):
-        insert_tool_call_embeddings(conn, rows)
+    with StandaloneLifetime().lease(conn) as lease:
+        with lease.transaction("test:tool_call_embedding_churn_initial") as tx:
+            insert_tool_call_embeddings(tx, rows)
         conn.execute("CHECKPOINT")
+        baseline = _physical_row_versions(conn, "tool_call_embeddings")
+
+        # Re-present the same embeddings the way repeated re-index cycles do.
+        for _ in range(20):
+            with lease.transaction("test:tool_call_embedding_churn_reinsert") as tx:
+                insert_tool_call_embeddings(tx, rows)
+            conn.execute("CHECKPOINT")
     after = _physical_row_versions(conn, "tool_call_embeddings")
 
     count_row = conn.execute("SELECT count(*) FROM tool_call_embeddings").fetchone()
@@ -62,8 +66,11 @@ def test_changed_vector_is_written(tmp_path: Path) -> None:
     conn = _native.duckdb_connect(str(db))
     ensure_schema(conn, embed_dim=8)
 
-    insert_tool_call_embeddings(conn, [("tc1", [1.0] * 8)])
-    insert_tool_call_embeddings(conn, [("tc1", [2.0] * 8)])  # changed -> must update
+    with StandaloneLifetime().lease(conn) as lease:
+        with lease.transaction("test:tool_call_embedding_update_1") as tx:
+            insert_tool_call_embeddings(tx, [("tc1", [1.0] * 8)])
+        with lease.transaction("test:tool_call_embedding_update_2") as tx:
+            insert_tool_call_embeddings(tx, [("tc1", [2.0] * 8)])  # changed -> must update
 
     stored_row = conn.execute(
         "SELECT bash_embedding FROM tool_call_embeddings WHERE tool_call_id = 'tc1'"
@@ -78,8 +85,11 @@ def test_new_rows_are_inserted(tmp_path: Path) -> None:
     conn = _native.duckdb_connect(str(db))
     ensure_schema(conn, embed_dim=8)
 
-    insert_tool_call_embeddings(conn, [("tc1", [1.0] * 8)])
-    insert_tool_call_embeddings(conn, [("tc1", [1.0] * 8), ("tc2", [3.0] * 8)])
+    with StandaloneLifetime().lease(conn) as lease:
+        with lease.transaction("test:tool_call_embedding_new_1") as tx:
+            insert_tool_call_embeddings(tx, [("tc1", [1.0] * 8)])
+        with lease.transaction("test:tool_call_embedding_new_2") as tx:
+            insert_tool_call_embeddings(tx, [("tc1", [1.0] * 8), ("tc2", [3.0] * 8)])
 
     stored = {
         cid: list(vec)

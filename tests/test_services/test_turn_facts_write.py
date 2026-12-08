@@ -166,9 +166,14 @@ def test_deleting_a_session_takes_its_stop_markers(
 
     write_conn = _native.duckdb_connect(str(_app_config(tmp_path).db_path))
     try:
+        from recall.db.lease import StandaloneLifetime
         from recall.db.queries import delete_session
 
-        delete_session(write_conn, _session_id(write_conn))
+        with (
+            StandaloneLifetime().lease(write_conn) as lease,
+            lease.transaction("test:turn_facts_delete_session") as tx,
+        ):
+            delete_session(tx, _session_id(write_conn))
         assert write_conn.execute("SELECT COUNT(*) FROM session_stop_markers").fetchone() == (0,)
     finally:
         write_conn.close()
