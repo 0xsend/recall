@@ -676,7 +676,7 @@ def _prepare_embed_cycle(
     # undercount cannot hide permanently behind an empty idle snapshot.
     if work_generation is not None:
         next_cursor, repaired = reconcile_pending_embeds_batch(
-            lease, cursor=state._reconcile_cursor
+            lease, cursor=state._reconcile_cursor, work_generation=work_generation
         )
         state._reconcile_cursor = next_cursor
         if repaired > 0:

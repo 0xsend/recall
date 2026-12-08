@@ -383,6 +383,38 @@ class PendingReconcileState:
     more_pages: bool = False
     acc_messages: int = 0
     acc_tool_calls: int = 0
+    started_generation: object | None = None
+    start_fingerprint: tuple[int, int, int, int, int, int] | None = None
+
+
+def _reconcile_fingerprint(
+    conn: duckdb.DuckDBPyConnection, session_id: str
+) -> tuple[int, int, int, int, int, int]:
+    """O(1) table-metadata + PK fingerprint detecting any write during a multi-tick scan."""
+    stored_row = conn.execute(
+        "SELECT pending_messages, pending_tool_calls "
+        "FROM session_pending_embeds WHERE session_id = ?",
+        [session_id],
+    ).fetchone()
+    stored_m, stored_tc = (
+        (int(stored_row[0]), int(stored_row[1])) if stored_row is not None else (0, 0)
+    )
+    counts_row = conn.execute(
+        "SELECT "
+        "(SELECT COUNT(*) FROM messages), "
+        "(SELECT COUNT(*) FROM tool_calls), "
+        "(SELECT COUNT(*) FROM message_embeddings), "
+        "(SELECT COUNT(*) FROM tool_call_embeddings)"
+    ).fetchone()
+    assert counts_row is not None
+    return (
+        stored_m,
+        stored_tc,
+        int(counts_row[0]),
+        int(counts_row[1]),
+        int(counts_row[2]),
+        int(counts_row[3]),
+    )
 
 
 def _load_reconcile_phase_page(
@@ -438,13 +470,16 @@ def reconcile_pending_embeds_batch(
     batch_size: int = PENDING_RECONCILE_BATCH_SIZE,
     page_ids: int = PENDING_RECONCILE_PAGE_IDS,
     cpu_budget_seconds: float = PENDING_RECONCILE_CPU_BUDGET_SECONDS,
+    work_generation: object | None = None,
 ) -> tuple[PendingReconcileState, int]:
     """Verify sessions incrementally in round-robin order and repair any drift.
 
     Reads first so healthy ticks perform zero writes; opens a write transaction
     only when an overcount or undercount is detected. Large sessions are verified
     across bounded keyset pages (never skipped), and each tick yields once its
-    CPU budget is reached so idle ticks stay well under 1 CPU-second.
+    CPU budget is reached. Repairs validate an O(1) fingerprint (plus caller
+    `work_generation`) before publishing the accumulated count so even mammoth
+    session repairs stay bounded well under 1 CPU-second.
     """
     assert batch_size > 0 and page_ids > 0 and cpu_budget_seconds > 0
     if isinstance(cursor, PendingReconcileState):
@@ -454,9 +489,19 @@ def reconcile_pending_embeds_batch(
     else:
         state = PendingReconcileState()
 
+    if (
+        state.session_id is not None
+        and work_generation is not None
+        and state.started_generation is not work_generation
+    ):
+        state = PendingReconcileState(last_completed_session_id=state.last_completed_session_id)
+
     def inspect(
         conn: duckdb.DuckDBPyConnection,
-    ) -> tuple[PendingReconcileState, list[tuple[str, tuple[int, int], tuple[int, int]]]]:
+    ) -> tuple[
+        PendingReconcileState,
+        list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int, int, int, int, int]]],
+    ]:
         cpu_start = time.process_time()
         last_completed = state.last_completed_session_id
         session_id = state.session_id
@@ -467,7 +512,11 @@ def reconcile_pending_embeds_batch(
         more_pages = state.more_pages
         acc_m = state.acc_messages
         acc_tc = state.acc_tool_calls
-        mismatches: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+        started_gen = state.started_generation
+        start_fp = state.start_fingerprint
+        mismatches: list[
+            tuple[str, tuple[int, int], tuple[int, int], tuple[int, int, int, int, int, int]]
+        ] = []
         completed_sessions = 0
         steps = 0
 
@@ -493,7 +542,8 @@ def reconcile_pending_embeds_batch(
                 more_pages = False
                 acc_m = 0
                 acc_tc = 0
-                # Fetch first page of messages immediately.
+                started_gen = work_generation
+                start_fp = _reconcile_fingerprint(conn, session_id)
                 pending_ids, paged, last_id, more_pages = _load_reconcile_phase_page(
                     conn,
                     session_id=session_id,
@@ -553,15 +603,24 @@ def reconcile_pending_embeds_batch(
                 continue
 
             # Both phases finished for `session_id`: compare against durable summary row.
-            stored_row = conn.execute(
-                "SELECT pending_messages, pending_tool_calls "
-                "FROM session_pending_embeds WHERE session_id = ?",
-                [session_id],
-            ).fetchone()
-            stored = (int(stored_row[0]), int(stored_row[1])) if stored_row is not None else (0, 0)
+            assert start_fp is not None
+            current_fp = _reconcile_fingerprint(conn, session_id)
+            if current_fp != start_fp:
+                session_id = None
+                phase = "messages"
+                last_id = None
+                pending_ids = ()
+                paged = False
+                more_pages = False
+                acc_m = 0
+                acc_tc = 0
+                started_gen = None
+                start_fp = None
+                break
+            stored = (current_fp[0], current_fp[1])
             actual = (acc_m, acc_tc)
             if actual != stored:
-                mismatches.append((session_id, stored, actual))
+                mismatches.append((session_id, stored, actual, start_fp))
             last_completed = session_id
             session_id = None
             phase = "messages"
@@ -571,6 +630,8 @@ def reconcile_pending_embeds_batch(
             more_pages = False
             acc_m = 0
             acc_tc = 0
+            started_gen = None
+            start_fp = None
             completed_sessions += 1
             steps += 1
 
@@ -584,6 +645,8 @@ def reconcile_pending_embeds_batch(
             more_pages=more_pages,
             acc_messages=acc_m,
             acc_tool_calls=acc_tc,
+            started_generation=started_gen,
+            start_fingerprint=start_fp,
         )
         return next_state, mismatches
 
@@ -592,17 +655,41 @@ def reconcile_pending_embeds_batch(
         return next_state, 0
 
     with lease.transaction("pending_embeds:reconcile_repair") as transaction:
-        for session_id, stored, actual in mismatches:
-            recomputed = recompute_session_pending_embeds(transaction, session_id)
-            logger.warning(
-                "repaired session_pending_embeds drift session_id=%s "
-                "stored=%s actual=%s recomputed=%s",
-                session_id,
-                stored,
-                actual,
-                recomputed,
-            )
-    return next_state, len(mismatches)
+
+        def apply_repairs(conn: duckdb.DuckDBPyConnection) -> int:
+            applied = 0
+            for session_id, stored, actual, expected_fp in mismatches:
+                if _reconcile_fingerprint(conn, session_id) != expected_fp:
+                    continue
+                row = conn.execute(
+                    "SELECT pending_messages, pending_tool_calls "
+                    "FROM session_pending_embeds WHERE session_id = ?",
+                    [session_id],
+                ).fetchone()
+                existed = row is not None
+                cur_m, cur_tc = (int(row[0]), int(row[1])) if row is not None else (0, 0)
+                _write_session_pending_row(
+                    conn,
+                    session_id,
+                    actual[0],
+                    actual[1],
+                    existed=existed,
+                    cur_messages=cur_m,
+                    cur_tool_calls=cur_tc,
+                )
+                logger.warning(
+                    "repaired session_pending_embeds drift session_id=%s "
+                    "stored=%s actual=%s recomputed=%s",
+                    session_id,
+                    stored,
+                    actual,
+                    actual,
+                )
+                applied += 1
+            return applied
+
+        repaired_count = transaction.call("pending_embeds:reconcile_apply", apply_repairs)
+    return next_state, repaired_count
 
 
 def _render_leaf_predicate(column: str, leaf: _LeafPredicate) -> tuple[str, list[object]]:
@@ -622,6 +709,30 @@ def _estimate_build_bytes(row_count: int, key_bytes: int) -> int:
     return 48 * row_count + int(1.5 * key_bytes)
 
 
+class _BackfillPassBudget:
+    """Single migration-wide pass budget across both sources, sizing, and grouping passes."""
+
+    def __init__(self, max_passes: int = MAX_BACKFILL_BUCKETS) -> None:
+        self.max_passes = max_passes
+        self.used = 0
+
+    def reserve(
+        self,
+        passes: int,
+        *,
+        applied_limit: str,
+        reason: str = "backfill bucket cap exceeded",
+    ) -> None:
+        if self.used + passes > self.max_passes:
+            raise PendingBackfillBudgetError(
+                applied_limit=applied_limit,
+                required_buckets=self.used + passes,
+                max_buckets=self.max_passes,
+                reason=reason,
+            )
+        self.used += passes
+
+
 def _plan_embedding_buckets(
     conn: duckdb.DuckDBPyConnection,
     emb_table: Literal["message_embeddings", "tool_call_embeddings"],
@@ -631,12 +742,14 @@ def _plan_embedding_buckets(
     emb_key_bytes: int,
     bucket_budget: int,
     applied_limit: str,
+    pass_budget: _BackfillPassBudget,
 ) -> list[_LeafPredicate]:
     initial_k = max(1, math.ceil(_estimate_build_bytes(emb_count, emb_key_bytes) / bucket_budget))
-    if initial_k > MAX_BACKFILL_BUCKETS:
+    if pass_budget.used + initial_k > pass_budget.max_passes:
         raise PendingBackfillBudgetError(
             applied_limit=applied_limit,
-            required_buckets=initial_k,
+            required_buckets=pass_budget.used + initial_k,
+            max_buckets=pass_budget.max_passes,
         )
     if initial_k == 1:
         return [()]
@@ -644,6 +757,11 @@ def _plan_embedding_buckets(
     leaves: list[_LeafPredicate] = []
 
     def expand(prefix: _LeafPredicate, modulo: int, depth: int) -> None:
+        pass_budget.reserve(
+            1,
+            applied_limit=applied_limit,
+            reason="embedding bucket sizing exceeds budget",
+        )
         salt = None if depth == 0 else f"#{depth}"
         if prefix:
             where_sql, where_params = _render_leaf_predicate(emb_id_col, prefix)
@@ -666,14 +784,13 @@ def _plan_embedding_buckets(
         for remainder in range(modulo):
             cnt, key_bytes = by_bucket.get(remainder, (0, 0))
             if cnt == 0:
-                # Still need the leaf if source rows could hash into this empty
-                # embedding bucket; it builds an empty hash table (0 bytes).
                 clause = (salt, modulo, remainder)
                 leaves.append((*prefix, clause))
-                if len(leaves) > MAX_BACKFILL_BUCKETS:
+                if pass_budget.used + len(leaves) > pass_budget.max_passes:
                     raise PendingBackfillBudgetError(
                         applied_limit=applied_limit,
-                        required_buckets=len(leaves),
+                        required_buckets=pass_budget.used + len(leaves),
+                        max_buckets=pass_budget.max_passes,
                     )
                 continue
             est = _estimate_build_bytes(cnt, key_bytes)
@@ -681,17 +798,24 @@ def _plan_embedding_buckets(
             candidate = (*prefix, clause)
             if est <= bucket_budget:
                 leaves.append(candidate)
-                if len(leaves) > MAX_BACKFILL_BUCKETS:
+                if pass_budget.used + len(leaves) > pass_budget.max_passes:
                     raise PendingBackfillBudgetError(
                         applied_limit=applied_limit,
-                        required_buckets=len(leaves),
+                        required_buckets=pass_budget.used + len(leaves),
+                        max_buckets=pass_budget.max_passes,
                     )
                 continue
             sub_k = max(2, math.ceil(est / bucket_budget))
-            if depth + 1 >= MAX_SKEW_DEPTH or len(leaves) + sub_k > MAX_BACKFILL_BUCKETS:
+            if (
+                depth + 1 >= MAX_SKEW_DEPTH
+                or pass_budget.used + len(leaves) + sub_k > pass_budget.max_passes
+            ):
                 raise PendingBackfillBudgetError(
                     applied_limit=applied_limit,
-                    required_buckets=max(len(leaves) + sub_k, MAX_BACKFILL_BUCKETS + 1),
+                    required_buckets=max(
+                        pass_budget.used + len(leaves) + sub_k, pass_budget.max_passes + 1
+                    ),
+                    max_buckets=pass_budget.max_passes,
                     reason="skewed embedding bucket exceeds budget",
                 )
             expand(candidate, sub_k, depth + 1)
@@ -715,15 +839,25 @@ def _size_session_slices(
     avg_sid_len: float,
     bucket_budget: int,
     applied_limit: str,
+    pass_budget: _BackfillPassBudget,
 ) -> int:
     est_groups = min(src_rows, max(2, 2 * distinct_sessions))
     est_bytes = est_groups * (64 + 2 * int(avg_sid_len))
     slices = max(1, math.ceil(est_bytes / bucket_budget))
-    if slices > MAX_BACKFILL_BUCKETS:
-        raise PendingBackfillBudgetError(applied_limit=applied_limit, required_buckets=slices)
-    while slices <= MAX_BACKFILL_BUCKETS:
+    if pass_budget.used + slices > pass_budget.max_passes:
+        raise PendingBackfillBudgetError(
+            applied_limit=applied_limit,
+            required_buckets=pass_budget.used + slices,
+            max_buckets=pass_budget.max_passes,
+        )
+    while pass_budget.used + slices <= pass_budget.max_passes:
         if slices == 1:
             return 1
+        pass_budget.reserve(
+            1,
+            applied_limit=applied_limit,
+            reason="session slice sizing exceeds budget",
+        )
         rows = conn.execute(
             f"SELECT (hash(session_id) % ?) AS sb, "
             f"approx_count_distinct(session_id), COALESCE(AVG(strlen(session_id)), 32) "
@@ -735,9 +869,19 @@ def _size_session_slices(
             default=0,
         )
         if max_slice_bytes <= bucket_budget:
+            if pass_budget.used + slices > pass_budget.max_passes:
+                raise PendingBackfillBudgetError(
+                    applied_limit=applied_limit,
+                    required_buckets=pass_budget.used + slices,
+                    max_buckets=pass_budget.max_passes,
+                )
             return slices
         slices *= 2
-    raise PendingBackfillBudgetError(applied_limit=applied_limit, required_buckets=slices)
+    raise PendingBackfillBudgetError(
+        applied_limit=applied_limit,
+        required_buckets=pass_budget.used + slices,
+        max_buckets=pass_budget.max_passes,
+    )
 
 
 def _insert_or_upsert_clause(*, is_messages: bool, use_plain_insert: bool) -> str:
@@ -758,6 +902,7 @@ def _rebuild_one_source(
     emb_id_col: Literal["message_id", "tool_call_id"],
     is_messages: bool,
     destination_empty: bool,
+    pass_budget: _BackfillPassBudget,
     on_bucket_done: Callable[[str, int], None] | None,
 ) -> bool:
     bucket_budget, applied_limit = _bucket_budget_bytes(conn)
@@ -781,6 +926,7 @@ def _rebuild_one_source(
             return destination_empty
         min_sid, max_sid = str(summary[1]), str(summary[2])
         if min_sid == max_sid:
+            pass_budget.reserve(1, applied_limit=applied_limit)
             vals = (min_sid, src_rows, 0) if is_messages else (min_sid, 0, src_rows)
             conflict = _insert_or_upsert_clause(
                 is_messages=is_messages, use_plain_insert=destination_empty
@@ -803,7 +949,9 @@ def _rebuild_one_source(
             avg_sid_len=float(summary[4]),
             bucket_budget=bucket_budget,
             applied_limit=applied_limit,
+            pass_budget=pass_budget,
         )
+        pass_budget.reserve(slices, applied_limit=applied_limit)
         # All slices are pairwise disjoint by session_id, so plain INSERT is safe
         # across the entire source when destination started empty.
         conflict = _insert_or_upsert_clause(
@@ -849,9 +997,9 @@ def _rebuild_one_source(
         emb_key_bytes=emb_key_bytes,
         bucket_budget=bucket_budget,
         applied_limit=applied_limit,
+        pass_budget=pass_budget,
     )
 
-    total_passes = 0
     for idx, leaf in enumerate(leaves):
         if leaf:
             emb_sql, emb_params = _render_leaf_predicate(f"e.{emb_id_col}", leaf)
@@ -867,6 +1015,11 @@ def _rebuild_one_source(
         if est_src_group_bytes <= bucket_budget:
             s_unmatched = 1
         else:
+            pass_budget.reserve(
+                1,
+                applied_limit=applied_limit,
+                reason="backfill sizing and grouping passes exceed budget",
+            )
             where_clause = f"WHERE {where_prefix}" if where_prefix else ""
             u_row = conn.execute(
                 f"SELECT approx_count_distinct(s.session_id), "
@@ -885,13 +1038,11 @@ def _rebuild_one_source(
             est_u_bytes = max(1, 2 * d_unmatched) * (64 + 2 * int(float(u_row[1])))
             s_unmatched = max(1, math.ceil(est_u_bytes / bucket_budget))
 
-        if total_passes + s_unmatched > MAX_BACKFILL_BUCKETS:
-            raise PendingBackfillBudgetError(
-                applied_limit=applied_limit,
-                required_buckets=total_passes + s_unmatched,
-                reason="combined backfill passes exceed budget",
-            )
-        total_passes += s_unmatched
+        pass_budget.reserve(
+            s_unmatched,
+            applied_limit=applied_limit,
+            reason="combined backfill passes exceed budget",
+        )
 
         use_plain = destination_empty
         conflict = _insert_or_upsert_clause(is_messages=is_messages, use_plain_insert=use_plain)
@@ -932,6 +1083,7 @@ def rebuild_session_pending_embeds(
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
         conn.execute("DELETE FROM session_pending_embeds")
+        pass_budget = _BackfillPassBudget(MAX_BACKFILL_BUCKETS)
         destination_empty = True
         destination_empty = _rebuild_one_source(
             conn,
@@ -940,6 +1092,7 @@ def rebuild_session_pending_embeds(
             emb_id_col="message_id",
             is_messages=True,
             destination_empty=destination_empty,
+            pass_budget=pass_budget,
             on_bucket_done=on_bucket_done,
         )
         _rebuild_one_source(
@@ -949,6 +1102,7 @@ def rebuild_session_pending_embeds(
             emb_id_col="tool_call_id",
             is_messages=False,
             destination_empty=destination_empty,
+            pass_budget=pass_budget,
             on_bucket_done=on_bucket_done,
         )
 

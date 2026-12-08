@@ -685,6 +685,79 @@ def test_public_cli_rebuild_indexes_repairs_pending_drift_and_keeps_json_schema(
         ro_after.close()
 
 
+def test_public_cli_rebuild_indexes_retries_cleanly_after_post_release_checkpoint_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A one-time fault at `manual:post_release_checkpoint` after committing corrected counts
+    must not strand the database; retry clears any hold, preserves canonical rows, and returns
+    the unchanged JSON schema with exact counts after reopen."""
+    import json
+
+    from recall.cli.app import app as cli_app
+    from recall.db.fts_sidecar import open_sidecar, sidecar_path
+    from recall.db.lease import DbLease
+    from typer.testing import CliRunner
+
+    config = _app_config(tmp_path, embed_dim=8)
+    conn = _native.duckdb_connect(str(config.db_path))
+    try:
+        ensure_schema(conn, embed_dim=8)
+        s1 = _make_session("s-ckpt-fault", num_messages=1, num_tools=0, mtime=100.0)
+        _write_session(conn, s1, tail_facts=TailFacts(), turn=without_keyword_index())
+        before_msgs = conn.execute(
+            "SELECT id, session_id, idx FROM messages ORDER BY id"
+        ).fetchall()
+        # Inject missing summary row drift.
+        conn.execute("DELETE FROM session_pending_embeds WHERE session_id = 's-ckpt-fault'")
+        conn.execute("CHECKPOINT")
+    finally:
+        conn.close()
+    open_sidecar(sidecar_path(config.data_dir)).close()
+
+    monkeypatch.setenv("RECALL_CONFIG_PATH", str(config.config_path))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(config.data_dir))
+    monkeypatch.setenv("RECALL_DB_PATH", str(config.db_path))
+    monkeypatch.setenv("RECALL_LOCK_PATH", str(config.lock_path))
+
+    orig_call = DbLease.call
+    faulted = False
+
+    def fail_once_on_post_release_ckpt(self: DbLease, operation: str, work: Any) -> Any:
+        nonlocal faulted
+        if operation == "manual:post_release_checkpoint" and not faulted:
+            faulted = True
+            raise RuntimeError("injected one-time post-release checkpoint failure")
+        return orig_call(self, operation, work)
+
+    runner = CliRunner()
+    with monkeypatch.context() as m:
+        m.setattr(DbLease, "call", fail_once_on_post_release_ckpt)
+        first = runner.invoke(cli_app, ["db", "rebuild-indexes", "--json"])
+        assert first.exit_code != 0
+        assert faulted is True
+
+    # Must NOT have stranded the database with a refusal marker.
+    assert not (config.data_dir / "daemon-refused").exists()
+
+    # Retry succeeds cleanly with unchanged JSON keys, preserved canonical rows, and exact counts.
+    retry = runner.invoke(cli_app, ["db", "rebuild-indexes", "--json"])
+    assert retry.exit_code == 0, retry.output
+    payload = json.loads(retry.output)
+    assert set(payload.keys()) == {"dropped", "created", "healed", "elapsed_seconds"}
+    assert not (config.data_dir / "daemon-refused").exists()
+
+    ro = _native.duckdb_connect(str(config.db_path), read_only=True)
+    try:
+        assert (
+            ro.execute("SELECT id, session_id, idx FROM messages ORDER BY id").fetchall()
+            == before_msgs
+        )
+        assert _stored_pending(ro) == {"s-ckpt-fault": (1, 0)}
+        assert daemon_status(config, conn=ro).embed_pending_eligible == 1
+    finally:
+        ro.close()
+
+
 def test_large_session_over_16384_paged_repair_and_underflow_recovery(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

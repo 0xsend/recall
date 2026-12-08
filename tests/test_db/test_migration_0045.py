@@ -681,28 +681,51 @@ def test_schema_44_read_only_daemon_status_returns_null_pending_without_aborting
         ro.close()
 
 
+@pytest.mark.parametrize("case", ["two_sources_combined", "sizing_plus_grouped"])
 def test_combined_leaves_and_grouping_slices_respect_max_backfill_buckets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Combined leaves * grouping slices must not exceed MAX_BACKFILL_BUCKETS (64),
-    even when both dimensions are individually under 64."""
+    """One migration-wide 64-pass cap covers both sources, bucket sizing, and grouping slices."""
     import recall.db.pending_embeds as pe
 
-    db_path = tmp_path / "combined_cap.duckdb"
+    db_path = tmp_path / f"combined_cap_{case}.duckdb"
     conn = _build_schema_44_db(db_path, embed_dim=2)
     try:
-        conn.execute(
-            "INSERT INTO messages (id, session_id, idx) "
-            "SELECT 'cm-' || lpad(CAST(i AS VARCHAR), 6, '0'), "
-            "'cs-' || lpad(CAST(i % 3000 AS VARCHAR), 5, '0'), i // 3000 "
-            "FROM range(7000) t(i)"
-        )
-        conn.execute(
-            "INSERT INTO message_embeddings (message_id, content_embedding) "
-            "SELECT id, [0.1, 0.2] FROM messages WHERE idx = 0 AND hash(id) % 2 = 0"
-        )
-        # With 6,000-byte budget: ~1,500 embeddings => ~20-40 leaves (< 64), and each leaf has
-        # ~3,000 unmatched sessions => ~7 grouping slices (< 64), combined > 64 -> must fail!
+        if case == "two_sources_combined":
+            # 5,000 rows + 3,000 companions per source @ 6,000-byte budget:
+            # each source alone is < 64 passes, but combined across both sources exceeds 64.
+            conn.execute(
+                "INSERT INTO messages (id, session_id, idx) "
+                "SELECT 'cm-' || lpad(CAST(i AS VARCHAR), 6, '0'), "
+                "'cs-' || lpad(CAST(i % 200 AS VARCHAR), 4, '0'), i // 200 "
+                "FROM range(5000) t(i)"
+            )
+            conn.execute(
+                "INSERT INTO message_embeddings (message_id, content_embedding) "
+                "SELECT id, [0.1, 0.2] FROM messages WHERE idx < 15"
+            )
+            conn.execute(
+                "INSERT INTO tool_calls (id, session_id, message_id, idx, tool_name) "
+                "SELECT 'ct-' || lpad(CAST(i AS VARCHAR), 6, '0'), "
+                "'cs-' || lpad(CAST(i % 200 AS VARCHAR), 4, '0'), NULL, i // 200, 'Bash' "
+                "FROM range(5000) t(i)"
+            )
+            conn.execute(
+                "INSERT INTO tool_call_embeddings (tool_call_id, bash_embedding) "
+                "SELECT id, [0.1, 0.2] FROM tool_calls WHERE idx < 15"
+            )
+        else:
+            # Messages-only: leaves < 64 and per-leaf grouping < 64, yet sizing + grouped > 64.
+            conn.execute(
+                "INSERT INTO messages (id, session_id, idx) "
+                "SELECT 'cm-' || lpad(CAST(i AS VARCHAR), 6, '0'), "
+                "'cs-' || lpad(CAST(i % 3000 AS VARCHAR), 5, '0'), i // 3000 "
+                "FROM range(7000) t(i)"
+            )
+            conn.execute(
+                "INSERT INTO message_embeddings (message_id, content_embedding) "
+                "SELECT id, [0.1, 0.2] FROM messages WHERE idx = 0 AND hash(id) % 2 = 0"
+            )
         monkeypatch.setattr(pe, "_bucket_budget_bytes", lambda _c: (6_000, "16.0 MiB"))
 
         with pytest.raises(PendingBackfillBudgetError) as exc_info:

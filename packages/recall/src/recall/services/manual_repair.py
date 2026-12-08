@@ -204,61 +204,67 @@ class ManualRepair(RepairProtocol):
                             stats = estimate_bloat_ratio_on(lease, self.config.db_path)
                             self._compact_result = CompactResult(stats, stats, {}, 0, False, None)
                         self._release(lease, row)
-                        self._finalize_post_release(lease, compact=compact)
-                        return IndexRebuildResult(
+                        released_result = IndexRebuildResult(
                             dropped=0, created=0, healed=(), elapsed_seconds=0
                         )
-                    if row.phase == "idle":
-                        self._ensure_schema_at_current(lease)
-                    require_replaceable_sidecar(self.config, lifetime=owner)
-                    row = self._select(lease, row)
-                    arm = self._arm_manual(lease, row)
-                    self._barrier("after_manual_arm_commit")
-                    if compact:
-                        before = estimate_bloat_ratio_on(lease, self.config.db_path)
-                        lease.call(
-                            "manual:source_checkpoint",
-                            lambda conn: conn.execute("CHECKPOINT").fetchone(),
-                        )
-                        rebuilt = None
+                        break_to_finalize = True
                     else:
-                        before = None
-                        rebuilt = self.rebuild(lease, arm)
-                if compact:
-                    assert before is not None
-                    started = time.monotonic()
-                    rebuilt, copied, after = self._replace_candidate(owner, arm)
-                    self._compact_result = CompactResult(
-                        before, after, copied, time.monotonic() - started, True, None
-                    )
-                else:
-                    assert rebuilt is not None
-                    with owned_connection(
-                        owner, "manual:fresh", lambda: self._open_rebuilt(rebuilt)
-                    ) as lease:
-                        self._verify_rebuild(lease, rebuilt)
-                        if self.config.fts.backend == "sqlite_sidecar":
-                            prepared = self._prepare_publication(lease, rebuilt)
-                            self._commit_prepared(lease, prepared)
-                    if self.config.fts.backend == "duckdb":
-                        self._replace_candidate(owner, arm, rebuilt=rebuilt)
-                with owned_connection(owner, "manual:release", self._open) as lease:
-                    self._release(lease, lease.call("manual:release_state", load_repair_row))
-                    self._finalize_post_release(lease, compact=compact)
-                return rebuilt.result
+                        break_to_finalize = False
+                        if row.phase == "idle":
+                            self._ensure_schema_at_current(lease)
+                        require_replaceable_sidecar(self.config, lifetime=owner)
+                        row = self._select(lease, row)
+                        arm = self._arm_manual(lease, row)
+                        self._barrier("after_manual_arm_commit")
+                        if compact:
+                            before = estimate_bloat_ratio_on(lease, self.config.db_path)
+                            lease.call(
+                                "manual:source_checkpoint",
+                                lambda conn: conn.execute("CHECKPOINT").fetchone(),
+                            )
+                            rebuilt = None
+                        else:
+                            before = None
+                            rebuilt = self.rebuild(lease, arm)
+                if not break_to_finalize:
+                    if compact:
+                        assert before is not None
+                        started = time.monotonic()
+                        rebuilt, copied, after = self._replace_candidate(owner, arm)
+                        self._compact_result = CompactResult(
+                            before, after, copied, time.monotonic() - started, True, None
+                        )
+                    else:
+                        assert rebuilt is not None
+                        with owned_connection(
+                            owner, "manual:fresh", lambda: self._open_rebuilt(rebuilt)
+                        ) as lease:
+                            self._verify_rebuild(lease, rebuilt)
+                            if self.config.fts.backend == "sqlite_sidecar":
+                                prepared = self._prepare_publication(lease, rebuilt)
+                                self._commit_prepared(lease, prepared)
+                        if self.config.fts.backend == "duckdb":
+                            self._replace_candidate(owner, arm, rebuilt=rebuilt)
+                    with owned_connection(owner, "manual:release", self._open) as lease:
+                        self._release(lease, lease.call("manual:release_state", load_repair_row))
+                    released_result = rebuilt.result
             except SchemaTooNewError:
                 raise
             except DaemonStartupRefused:
                 raise
             except Exception as error:
-                from recall.db.pending_embeds import PendingBackfillBudgetError
-
-                if isinstance(error, PendingBackfillBudgetError):
-                    raise
                 if isinstance(error, duckdb.IOException) and is_lock_conflict(error):
                     raise
                 owner.observe(error, "manual:recovery")
                 self._hold(str(error))
+            else:
+                # Recovery is verified and released (refusal marker removed). Finalize any
+                # deferred schema upgrade or summary rebuild outside `_hold` so a transient
+                # post-release fault (e.g. checkpoint error) cannot re-arm a refusal marker
+                # against the pre-finalization oracle.
+                with owned_connection(owner, "manual:finalize", self._open) as lease:
+                    self._finalize_post_release(lease, compact=compact)
+                return released_result
             finally:
                 self._owner = None
                 self._file_admission = None
