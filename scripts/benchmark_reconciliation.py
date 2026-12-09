@@ -45,6 +45,8 @@ SAMPLES_MAX = 20
 WRITER_CEILING_S = 5.0
 CHECKPOINT_CEILING_S = 5.0
 READ_CEILING_S = 2.0
+# Leave time to observe the checkpoint's WAL marker before issuing a read.
+CHECKPOINT_HOLD_MS = int(READ_CEILING_S * 1000) + 100
 RSS_CEILING_BYTES = 4 * 1024**3
 BYTE_SLACK = 16 * 1024 * 1024
 MESSAGE_COUNT = 128
@@ -632,22 +634,10 @@ def _floors_breached(sample: dict[str, object]) -> list[str]:
     return breaches
 
 
-def run_worker(
-    worker_dir: Path, progress: dict[str, object], *, checkpoint_hold_ms: int = 0
-) -> dict[str, object]:
-    """Run one benchmark sample.
-
-    `checkpoint_hold_ms` keeps the engine checkpoint open that long after it
-    starts (DuckDB's `debug_checkpoint_sleep_ms`), so a concurrent read can
-    start and complete inside it even when the checkpoint's own work is shorter
-    than one read. It is included in `checkpoint_s`; 0 measures the unaltered
-    checkpoint.
-    """
-    from recall import _native
-
-    if checkpoint_hold_ms < 0:
-        raise ValueError("checkpoint hold must not be negative")
+def run_worker(worker_dir: Path, progress: dict[str, object]) -> dict[str, object]:
+    """Run one benchmark sample."""
     import duckdb
+    from recall import _native
     from recall.core.config import AppConfig
     from recall.core.types import SearchMode
     from recall.db import connect
@@ -904,6 +894,20 @@ def run_worker(
     print("phase checkpoint", flush=True)
     wal_precheckpoint = wal_size_bytes(cfg.db_path)
     assert wal_precheckpoint > 0, "checkpoint has no committed WAL"
+    started = time.perf_counter()
+    conn.execute("CHECKPOINT")
+    checkpoint_s = time.perf_counter() - started
+    sizes_after = _store_sizes(cfg.db_path, cfg.data_dir)
+    if sizes_after["wal_bytes"] != 0:
+        raise RuntimeError("checkpoint left pending WAL")
+
+    print("phase checkpoint read probe", flush=True)
+    # Give the held checkpoint a WAL on the same database while preserving
+    # the benchmark's indexed data and the uninstrumented size measurements.
+    conn.execute("CREATE TABLE benchmark_checkpoint_probe (marker BOOLEAN)")
+    conn.execute("DROP TABLE benchmark_checkpoint_probe")
+    probe_wal_bytes = wal_size_bytes(cfg.db_path)
+    assert probe_wal_bytes > 0, "checkpoint read probe has no committed WAL"
     ready = threading.Event()
     done = threading.Event()
     reads: list[tuple[float, float, int, bool]] = []
@@ -931,7 +935,7 @@ def run_worker(
             # starts (StorageManager::WALStartCheckpoint, before the debug
             # hold), so every read issued after the WAL grows starts inside the
             # checkpoint instead of racing its start.
-            while not done.is_set() and wal_size_bytes(cfg.db_path) <= wal_precheckpoint:
+            while not done.is_set() and wal_size_bytes(cfg.db_path) <= probe_wal_bytes:
                 done.wait(0.001)
             for _ in range(10_000):
                 if done.is_set():
@@ -945,25 +949,24 @@ def run_worker(
             if cursor is not None:
                 cursor.close()
 
+    conn.execute(f"SET debug_checkpoint_sleep_ms = {CHECKPOINT_HOLD_MS}")
     thread = threading.Thread(target=reader, name="bench-checkpoint-reader", daemon=True)
     thread.start()
     if not ready.wait(2):
         raise RuntimeError("checkpoint reader was not ready")
-    conn.execute(f"SET debug_checkpoint_sleep_ms = {checkpoint_hold_ms}")
     started = time.perf_counter()
     try:
         conn.execute("CHECKPOINT")
     finally:
-        checkpoint_s = time.perf_counter() - started
+        finished = time.perf_counter()
         done.set()
         thread.join(5)
     if thread.is_alive():
         raise RuntimeError("checkpoint reader did not release connection")
-    overlapping = [item for item in reads if started < item[0] < item[1] < started + checkpoint_s]
+    overlapping = [item for item in reads if started < item[0] < item[1] < finished]
     read_latencies = [item[1] - item[0] for item in overlapping]
-    sizes_after = _store_sizes(cfg.db_path, cfg.data_dir)
-    if sizes_after["wal_bytes"] != 0:
-        raise RuntimeError("checkpoint left pending WAL")
+    if wal_size_bytes(cfg.db_path) != 0:
+        raise RuntimeError("checkpoint read probe left pending WAL")
     conn.close()
     sample: dict[str, object] = {
         "python_executable": sys.executable,
@@ -987,7 +990,7 @@ def run_worker(
         "noop_wal_bytes_before": wal_before,
         "noop_wal_bytes_after": wal_after,
         "checkpoint_s": checkpoint_s,
-        "checkpoint_hold_ms": checkpoint_hold_ms,
+        "checkpoint_hold_ms": CHECKPOINT_HOLD_MS,
         "overlapping_reads": len(overlapping),
         "overlapping_read_max_s": max(read_latencies) if read_latencies else 0.0,
         "overlapping_reads_truthful": all(item[3] for item in overlapping) if overlapping else True,

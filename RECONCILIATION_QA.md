@@ -356,9 +356,14 @@ Predeclared provisional comparison tolerances are 20% plus 10ms for subsecond
 latency, 20% plus 50ms for longer latency, and 10% plus 16MiB for RSS/persistent
 bytes, for both median and worst on matched inputs. These never relax a hard BRIEF
 floor. Normal writer/checkpoint acceptance requires every turn <=5s and seeks <=4s
-worst headroom. Missing measurements, absent overlapping reads, failed search,
-no-op WAL changes or hard-floor breaches require nonzero exit. Failed queries are
-not latency baselines. `tests/test_benchmark_reconciliation.py` checks discrimination.
+worst headroom. The benchmark measures checkpoint latency and store sizes before
+running a separate read probe on the same database. For the probe, DuckDB holds
+the checkpoint open after writing its WAL marker so a status read has time to
+start and finish inside it. The sample records the probe's configured hold as
+`checkpoint_hold_ms`. Missing measurements, absent overlapping reads, failed
+search, no-op WAL changes or hard-floor breaches require nonzero exit.
+Failed queries are not latency baselines.
+`tests/test_benchmark_reconciliation.py` checks discrimination.
 
 ### Evaluating a DuckDB upgrade
 
