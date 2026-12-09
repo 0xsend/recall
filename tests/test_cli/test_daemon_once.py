@@ -110,6 +110,28 @@ def _runtime(data: Path) -> tuple[int, str | None]:
     return sessions[0], kind[0] if kind else None
 
 
+def test_once_reports_foreign_migration_backup_without_a_traceback(poll_host: Path) -> None:
+    from recall.db.connection import connect
+    from recall.services.index_migration import migration_status
+
+    config = AppConfig.load()
+    foreign = poll_host.parent / "foreign" / "snapshots" / "backup"
+    with connect(config) as conn:
+        migration_status(conn)
+        conn.execute(
+            "UPDATE index_migration_jobs SET phase='running', backup_path=?, captured_count=1",
+            [str(foreign)],
+        )
+
+    result = _invoke()
+
+    reason = "foreign or unqualified migration backup is uninspected; cannot resume or restore"
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"] == {"code": "RUNTIME", "message": reason}
+    assert "Traceback" not in result.stderr
+    assert sum(reason in line for line in result.stderr.splitlines()) == 1
+
+
 def test_once_under_an_installed_service_runs_the_cycle_without_a_daemon(poll_host: Path) -> None:
     exit_code, payload = _once()
 
