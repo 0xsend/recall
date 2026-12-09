@@ -264,6 +264,10 @@ def _v17_db(tmp_path) -> duckdb.DuckDBPyConnection:
         """
     )
     conn.execute("INSERT INTO schema_version (version) VALUES (17)")
+    conn.execute(
+        "CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY, "
+        "last_context_input_tokens INTEGER, last_context_output_tokens INTEGER)"
+    )
     return conn
 
 
@@ -286,6 +290,10 @@ def _v18_db_with_session_state(tmp_path) -> duckdb.DuckDBPyConnection:
         """
     )
     conn.execute("INSERT INTO schema_version (version) VALUES (18)")
+    conn.execute(
+        "CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY, "
+        "last_context_input_tokens INTEGER, last_context_output_tokens INTEGER)"
+    )
     # Minimal session_state so ALTER ADD COLUMN can run.
     conn.execute(
         """
@@ -569,6 +577,7 @@ def _v21_db_with_unattributed_hosts(tmp_path) -> duckdb.DuckDBPyConnection:
         """
     )
     conn.execute("INSERT INTO schema_version (version) VALUES (21)")
+    conn.execute("CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY)")
     conn.execute(
         """
         CREATE TABLE session_state (
@@ -684,12 +693,15 @@ def test_migration_0023_tolerates_missing_runtime_state(tmp_path) -> None:
         conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
         conn.execute("CREATE TABLE schema_migrations (migration_id TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO schema_version (version) VALUES (22)")
-        from recall.db.migrations import run_pending_migrations
-        from recall.db.schema import SCHEMA_VERSION, _get_schema_version
+        from recall.db.migrations import get_migrations, table_exists
+        from recall.db.schema import _get_schema_version
 
-        run_pending_migrations(conn, 22)
+        migration = next(item for item in get_migrations() if item.target_version == 23)
+        with StandaloneLifetime().lease(conn) as lease:
+            assert migration.upgrade(lease)
 
-        assert _get_schema_version(conn) == SCHEMA_VERSION
+        assert _get_schema_version(conn) == 23
+        assert not table_exists(conn, "runtime_state")
     finally:
         conn.close()
 
@@ -749,6 +761,7 @@ def _v23_db_with_tool_calls(tmp_path) -> duckdb.DuckDBPyConnection:
         " applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
     )
     conn.execute("INSERT INTO schema_version (version) VALUES (23)")
+    conn.execute("CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY)")
     conn.execute(
         """
         CREATE TABLE tool_calls (
@@ -859,6 +872,7 @@ def test_migration_0025_adds_durable_source_catalog_and_is_repeatable(tmp_path) 
         conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
         conn.execute("CREATE TABLE schema_migrations (migration_id TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO schema_version VALUES (24)")
+        conn.execute("CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY)")
         from recall.db.migrations import run_pending_migrations
         from recall.db.schema import SCHEMA_VERSION, _get_schema_version
 
@@ -885,6 +899,7 @@ def test_migration_0026_preserves_pending_and_committed_source_state(tmp_path) -
     try:
         conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
         conn.execute("INSERT INTO schema_version VALUES (24)")
+        conn.execute("CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY)")
         migration25 = next(m for m in get_migrations() if m.target_version == 25)
         with StandaloneLifetime().lease(conn) as lease:
             assert migration25.upgrade(lease)

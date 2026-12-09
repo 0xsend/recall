@@ -1114,7 +1114,7 @@ COMMANDS: dict[str, dict[str, Any]] = {
         "options": [
             {"name": "limit", "type": "integer", "default": 10, "minimum": 1, "maximum": 256},
             {"name": "cursor", "type": "string"},
-            {"name": "excluded-after", "type": "string"},
+            {"name": "excluded_after", "type": "string"},
             {"name": "fields", "type": "string"},
             {"name": "format", "type": "string", "enum": ["auto", "text", "json", "jsonl", "toon"]},
             {"name": "json", "type": "boolean", "default": False},

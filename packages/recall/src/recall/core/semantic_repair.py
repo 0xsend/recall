@@ -18,7 +18,7 @@ class RepairKey(NamedTuple):
     @classmethod
     def parse(cls, token: str) -> RepairKey:
         kind, _, identifier = token.partition(":")
-        if not identifier:
+        if not identifier or kind not in RepairKind:
             raise ValueError("expected a message:<id> or tool_call:<id> continuation")
         return cls(RepairKind(kind), identifier)
 

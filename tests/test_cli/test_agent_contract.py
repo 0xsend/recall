@@ -418,6 +418,7 @@ def test_daemon_status_falls_back_without_auto_fork(monkeypatch) -> None:
             },
             None,
             False,
+            None,
         ),
     )
     monkeypatch.setattr(

@@ -2879,7 +2879,6 @@ def test_rewrite_removes_empty_processed_marker_when_embedding_input_changes() -
                     session_id="processed",
                     idx=0,
                     role=Role.USER,
-                    content="old",
                 )
             ],
         )

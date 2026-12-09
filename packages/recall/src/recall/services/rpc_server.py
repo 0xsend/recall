@@ -6782,7 +6782,7 @@ class RpcServer:
                 state.semantic_audit_next_at = now + _SEMANTIC_AUDIT_INTERVAL_SECONDS
             return batch
 
-        state.enter_stage("semantic-repair-snapshot")
+        state.enter_stage("snapshot")
         batch = await self._enrichment_writer_call(
             lambda: self._database.run("semantic_repair:select", snapshot),
             "semantic repair snapshot",
