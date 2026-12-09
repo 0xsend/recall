@@ -190,6 +190,13 @@ def test_running_maintenance_status_uses_snapshot_without_database_reads(
                     "reason": "storage_maintenance",
                     "action": "recall.migrate_storage",
                 }
+                assert await server._handle_daemon_pause({}, None) == {"paused": True}
+                paused = await server._handle_daemon_status({}, None)
+                assert paused["reconciliation"] == {**captured["reconciliation"], "paused": True}
+                assert paused["storage_maintenance"] == status["storage_maintenance"]
+                assert await server._handle_daemon_resume({}, None) == {"paused": False}
+                resumed = await server._handle_daemon_status({}, None)
+                assert resumed["reconciliation"] == captured["reconciliation"]
             release.set()
             task = server._storage_maintenance_task
             assert task is not None

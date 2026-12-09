@@ -199,8 +199,10 @@ and block readiness (`REQ-RECON-030`).
 Out-of-scope historical rows remain visible with `eligible: false` and separate
 counts. An offline fallback explicitly marks runtime coverage unavailable.
 
-`recall daemon pause` persists across client auto-start and stops mutations while
-retaining reads. `recall daemon resume` restores work. Poll mode is ordinary
+`recall daemon pause` waits for the database writer before confirming a durable
+pause. Reads stay available. A writer-busy error can be retried and leaves no
+pause queued. `recall daemon resume` restores work and supersedes a waiting
+pause. The pause survives client auto-start. Poll mode is ordinary
 reconciliation without notifications, not a maintenance pause. An unavailable
 embedding or context model degrades enrichment readiness only; it does not mean
 history is missing. After a consistent
