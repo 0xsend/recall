@@ -565,6 +565,8 @@ def test_a_failed_supersession_is_given_up_while_the_walk_finishes(
     monkeypatch.setattr(moves_module, "supersede", fail)
 
     async def walk() -> None:
+        await server._init_fts(reason="startup")
+        assert not server._keyword_dirty
         async with server._write_lock:
             _walk(conn, projects, server._invalidate_moved_history)
             _walk(conn, projects, server._invalidate_moved_history)
