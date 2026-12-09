@@ -38,6 +38,15 @@ def response_key(scope_token: str, response_id: str) -> str:
     return f"{len(scope_token)}:{scope_token}{encoded_id}"
 
 
+def response_id_sql(alias: str) -> str:
+    """The serialized response id after the length-framed scope in a ledger row."""
+    scope_length = f"length({alias}.scope_token)"
+    return (
+        f"substr({alias}.response_key, {scope_length}"
+        f" + length(CAST({scope_length} AS VARCHAR)) + 2)"
+    )
+
+
 def delete_scope(conn: duckdb.DuckDBPyConnection, session_id: str) -> None:
     conn.execute(
         "DELETE FROM claude_response_usage WHERE scope_token IN "

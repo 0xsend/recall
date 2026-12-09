@@ -11,6 +11,7 @@ import duckdb
 from recall.core.config import AppConfig
 from recall.core.time import to_naive_utc
 from recall.core.types import Source, default_session_host
+from recall.db.claude_usage import response_id_sql
 from recall.db.lease import DbLease
 from recall.db.ownership import standalone_read_lease
 from recall.parsers.skills import derive_skill_names, is_skill_candidate
@@ -499,6 +500,83 @@ def _bash_suggestions(
     )
 
 
+def _has_claude_usage_ledger(conn: duckdb.DuckDBPyConnection, source: Source | None) -> bool:
+    if source is not None and source is not Source.CLAUDE_CODE:
+        return False
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM duckdb_tables()
+        WHERE database_name = current_database() AND schema_name = current_schema()
+          AND table_name IN ('claude_usage_scopes', 'claude_response_usage')
+        """
+    ).fetchone()
+    return row == (2,)
+
+
+def _rollup_sessions_sql(selection: str, *, correct_claude: bool) -> str:
+    """Apply tree corrections after session filters and before either rollup groups rows."""
+    sql = f"WITH selected_sessions AS ({selection})"
+    if not correct_claude:
+        return sql + ", rollup_sessions AS (SELECT * FROM selected_sessions)"
+    return (
+        sql
+        + f""",
+        tree_scopes AS (
+            SELECT s.session_id, s.host, s.tree, s.started_at, u.scope_token
+            FROM selected_sessions s JOIN claude_usage_scopes u USING (session_id)
+            WHERE s.source = 'claude_code'
+            QUALIFY COUNT(*) OVER (PARTITION BY s.host, s.tree) > 1
+        ),
+        held_responses AS MATERIALIZED (
+            SELECT s.session_id, s.host, s.tree, s.started_at,
+                   {response_id_sql("r")} AS response_id,
+                   r.input_tokens, r.cache_creation_input_tokens,
+                   r.cache_read_input_tokens, r.output_tokens
+            FROM tree_scopes s JOIN claude_response_usage r USING (scope_token)
+        ),
+        shared_responses AS (
+            SELECT host, tree, response_id,
+                   FIRST(session_id ORDER BY started_at ASC NULLS LAST, session_id) AS owner,
+                   MAX(input_tokens) AS input_tokens,
+                   MAX(cache_creation_input_tokens) AS cache_creation_input_tokens,
+                   MAX(cache_read_input_tokens) AS cache_read_input_tokens,
+                   MAX(output_tokens) AS output_tokens
+            FROM held_responses
+            GROUP BY host, tree, response_id
+            HAVING COUNT(*) > 1
+        ),
+        corrections AS (
+            SELECT h.session_id,
+                   SUM(
+                       CASE WHEN h.session_id = shared.owner THEN
+                           COALESCE(shared.input_tokens, 0)::HUGEINT
+                           + COALESCE(shared.cache_creation_input_tokens, 0)
+                           + COALESCE(shared.cache_read_input_tokens, 0)
+                       ELSE 0 END
+                       - COALESCE(h.input_tokens, 0)::HUGEINT
+                       - COALESCE(h.cache_creation_input_tokens, 0)
+                       - COALESCE(h.cache_read_input_tokens, 0)
+                   ) AS input_delta,
+                   SUM(
+                       CASE WHEN h.session_id = shared.owner THEN COALESCE(shared.output_tokens, 0)
+                       ELSE 0 END - COALESCE(h.output_tokens, 0)
+                   ) AS output_delta
+            FROM held_responses h JOIN shared_responses shared
+              ON h.host IS NOT DISTINCT FROM shared.host
+             AND h.tree = shared.tree AND h.response_id = shared.response_id
+            GROUP BY h.session_id
+        ),
+        rollup_sessions AS (
+            SELECT s.* REPLACE (
+                COALESCE(s.input_tokens, 0) + COALESCE(c.input_delta, 0) AS input_tokens,
+                COALESCE(s.output_tokens, 0) + COALESCE(c.output_delta, 0) AS output_tokens
+            )
+            FROM selected_sessions s LEFT JOIN corrections c USING (session_id)
+        )
+    """
+    )
+
+
 def token_usage(
     limit: int = DEFAULT_TOKEN_STATS_LIMIT,
     *,
@@ -537,6 +615,15 @@ def _token_usage(
     where: list[str] = []
     params: list[object] = []
     join_sql = ""
+    correction_columns = ""
+    correct_claude = _has_claude_usage_ledger(conn, source)
+    if correct_claude:
+        root = lineage_sql(conn).root
+        join_sql = "LEFT JOIN sessions s ON s.id = ss.session_id"
+        correction_columns = f"""
+            , s.source, ss.host, ss.started_at, ss.session_id,
+            COALESCE({root}, s.source_session_id, s.id) AS tree
+        """
     if source is not None:
         join_sql = "JOIN sessions s ON s.id = ss.session_id"
         where.append("s.source = ?")
@@ -545,17 +632,20 @@ def _token_usage(
         where.append("COALESCE(ss.ended_at, ss.started_at, ss.indexed_at) >= ?")
         params.append(to_naive_utc(since))
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
-    rows = conn.execute(
-        f"""
-        SELECT ss.git_repo, SUM(COALESCE(ss.input_tokens, 0)) AS input_tokens,
-               SUM(COALESCE(ss.output_tokens, 0)) AS output_tokens
+    selection = f"""
+        SELECT ss.git_repo, ss.input_tokens, ss.output_tokens {correction_columns}
         FROM session_state ss
         {join_sql}
         {where_sql}
-        GROUP BY ss.git_repo
-        ORDER BY
-            SUM(COALESCE(ss.input_tokens, 0)) + SUM(COALESCE(ss.output_tokens, 0)) DESC,
-            ss.git_repo ASC NULLS LAST
+    """
+    rows = conn.execute(
+        f"""
+        {_rollup_sessions_sql(selection, correct_claude=correct_claude)}
+        SELECT git_repo, SUM(COALESCE(input_tokens, 0)) AS total_input,
+               SUM(COALESCE(output_tokens, 0)) AS total_output
+        FROM rollup_sessions
+        GROUP BY git_repo
+        ORDER BY total_input + total_output DESC, git_repo ASC NULLS LAST
         LIMIT ?
         """,
         [*params, limit],
@@ -578,7 +668,7 @@ def usage_by_source(
     config: AppConfig | None = None,
     conn: duckdb.DuckDBPyConnection | None = None,
 ) -> list[UsageStat]:
-    """Token totals by source x model x host (REQ-USAGE-020-023).
+    """Token totals by source x model x host (REQ-USAGE-020 through 024).
 
     Excludes sessions where both input_tokens and output_tokens are NULL so
     unharvested Grok rows do not pollute totals as zeros.
@@ -616,7 +706,7 @@ def _usage_by_source(
     lineage_root = lineage_sql(conn).root
     # SUM ignores NULLs; all-NULL → NULL (unknown cache). Do not COALESCE to 0
     # before SUM — that invents zero-cache for Claude/Kimi (REQ-USAGE-021).
-    cached_expr = "SUM(ss.cached_input_tokens)" if has_cached else "CAST(NULL AS BIGINT)"
+    cached_expr = "ss.cached_input_tokens" if has_cached else "CAST(NULL AS BIGINT)"
     where = [
         "NOT (ss.input_tokens IS NULL AND ss.output_tokens IS NULL)",
     ]
@@ -628,28 +718,27 @@ def _usage_by_source(
         where.append("COALESCE(ss.ended_at, ss.started_at, ss.indexed_at) >= ?")
         params.append(to_naive_utc(since))
     where_sql = " AND ".join(where)
-    rows = conn.execute(
-        f"""
-        SELECT
-            s.source,
-            ss.model,
-            {host_expr} AS host,
-            SUM(COALESCE(ss.input_tokens, 0)) AS input_tokens,
-            {cached_expr} AS cached_input_tokens,
-            SUM(COALESCE(ss.output_tokens, 0)) AS output_tokens,
-            -- One per spawn tree: a root and its linked sessions share the key
-            -- (REQ-CLI-031); tokens still sum over every session.
-            COUNT(DISTINCT COALESCE({lineage_root}, s.source_session_id, s.id))
-                AS session_count
+    selection = f"""
+        SELECT s.source, ss.model, {host_expr} AS host, ss.session_id, ss.started_at,
+               ss.input_tokens, ss.output_tokens, {cached_expr} AS cached_input_tokens,
+               COALESCE({lineage_root}, s.source_session_id, s.id) AS tree
         FROM sessions s
         JOIN session_state ss ON ss.session_id = s.id
         WHERE {where_sql}
-        GROUP BY s.source, ss.model, {host_expr}
-        ORDER BY
-            SUM(COALESCE(ss.input_tokens, 0)) + SUM(COALESCE(ss.output_tokens, 0)) DESC,
-            s.source ASC NULLS LAST,
-            ss.model ASC NULLS LAST,
-            {host_expr} ASC NULLS LAST
+    """
+    correct_claude = _has_claude_usage_ledger(conn, source)
+    rows = conn.execute(
+        f"""
+        {_rollup_sessions_sql(selection, correct_claude=correct_claude)}
+        SELECT source, model, host,
+               SUM(COALESCE(input_tokens, 0)) AS total_input,
+               SUM(cached_input_tokens),
+               SUM(COALESCE(output_tokens, 0)) AS total_output,
+               COUNT(DISTINCT tree) AS session_count
+        FROM rollup_sessions
+        GROUP BY source, model, host
+        ORDER BY total_input + total_output DESC,
+                 source ASC NULLS LAST, model ASC NULLS LAST, host ASC NULLS LAST
         LIMIT ?
         """,
         [*params, limit],
