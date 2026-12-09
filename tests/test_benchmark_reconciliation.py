@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,11 +18,11 @@ from scripts.benchmark_reconciliation import (
     _latency_allowed,
     _prepare_worker,
     build_small_fixture,
-    run_worker,
+    main,
 )
 
 
-def test_small_benchmark_verifies_complete_history_after_incremental_append(
+def test_small_benchmark_worker_verifies_append_history_and_checkpoint_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     args = ParentArgs(tmp_path, None, None, 3, None)
@@ -28,12 +30,14 @@ def test_small_benchmark_verifies_complete_history_after_incremental_append(
     for name, value in _isolated_env(tmp_path).items():
         monkeypatch.setenv(name, value)
 
-    # The small fixture's checkpoint can finish in a few milliseconds, shorter
-    # than one status read. Holding it open past the read ceiling means a read
-    # issued once it starts lands inside it unless the checkpoint blocks reads.
-    sample = run_worker(tmp_path, {}, checkpoint_hold_ms=int(READ_CEILING_S * 1000) + 100)
+    monkeypatch.setattr(sys, "argv", ["benchmark_reconciliation.py", "--worker-dir", str(tmp_path)])
+    exit_code = main()
+    sample = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
 
+    assert sample["checkpoint_hold_ms"] > READ_CEILING_S * 1000
+    assert exit_code == 0, sample.get("floors_breached")
     assert sample["status"] == "ok", sample.get("floors_breached")
+    assert sample["overlapping_reads"] > 0
     assert sample["owned_message_count"] == 129
     assert sample["owned_tool_count"] == 256
 
