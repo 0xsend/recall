@@ -216,7 +216,7 @@ def test_rollup_follows_the_scope_of_a_moved_transcript(index: Index) -> None:
 @pytest.mark.parametrize("with_ledger", [False, True])
 def test_rollup_reads_schemas_without_ledger_or_lineage(index: Index, with_ledger: bool) -> None:
     index.add("root")
-    index.add("fork", is_child=True)
+    index.add("fork")
     index.conn.execute("DROP INDEX idx_sessions_source")
     index.conn.execute("ALTER TABLE sessions DROP COLUMN root_source_session_id")
     if not with_ledger:
@@ -227,4 +227,4 @@ def test_rollup_reads_schemas_without_ledger_or_lineage(index: Index, with_ledge
     with duckdb.connect(index.config.db_path, read_only=True) as conn:
         old_index = Index(index.config, conn)
         assert old_index.tokens() == [TokenStat("parent", 200, 20)]
-        assert old_index.usage() == [usage("parent", 200, 20, count=2)]
+        assert old_index.usage() == [usage("parent", 200, 20)]

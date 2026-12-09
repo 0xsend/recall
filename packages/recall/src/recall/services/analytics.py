@@ -513,20 +513,14 @@ def _has_claude_usage_ledger(conn: duckdb.DuckDBPyConnection, source: Source | N
     return row == (2,)
 
 
-def _rollup_sessions_sql(selection: str, *, correct_claude: bool) -> str:
-    """Apply tree corrections after session filters and before either rollup groups rows."""
-    sql = f"WITH selected_sessions AS ({selection})"
-    if not correct_claude:
-        return sql + ", rollup_sessions AS (SELECT * FROM selected_sessions)"
-    return (
-        sql
-        + f""",
-        tree_scopes AS (
-            SELECT s.session_id, s.host, s.tree, s.started_at, u.scope_token
-            FROM selected_sessions s JOIN claude_usage_scopes u USING (session_id)
-            WHERE s.source = 'claude_code'
-            QUALIFY COUNT(*) OVER (PARTITION BY s.host, s.tree) > 1
-        ),
+_TREE_SCOPES_SQL = """
+    SELECT s.session_id, s.host, s.tree, s.started_at, u.scope_token
+    FROM selected_sessions s JOIN claude_usage_scopes u USING (session_id)
+    WHERE s.source = 'claude_code'
+    QUALIFY COUNT(*) OVER (PARTITION BY s.host, s.tree) > 1
+"""
+
+_CORRECTED_SESSIONS_SQL = f"""
         held_responses AS MATERIALIZED (
             SELECT s.session_id, s.host, s.tree, s.started_at,
                    {response_id_sql("r")} AS response_id,
@@ -573,8 +567,44 @@ def _rollup_sessions_sql(selection: str, *, correct_claude: bool) -> str:
             )
             FROM selected_sessions s LEFT JOIN corrections c USING (session_id)
         )
-    """
-    )
+"""
+
+
+def _rollup_rows(
+    conn: duckdb.DuckDBPyConnection,
+    selection: str,
+    columns: str,
+    grouping: str,
+    params: list[object],
+    *,
+    can_correct: bool,
+) -> list[tuple]:
+    selected = f"WITH selected_sessions AS ({selection})"
+    if not can_correct:
+        return conn.execute(
+            f"{selected} SELECT {columns} FROM selected_sessions {grouping}", params
+        ).fetchall()
+
+    scoped = f"{selected}, tree_scopes AS ({_TREE_SCOPES_SQL})"
+    # The probe and plain totals share a snapshot. The correction query
+    # reselects its own sessions and scopes together if a correction is needed.
+    plain_rows = conn.execute(
+        f"""
+        {scoped}
+        SELECT {columns}, EXISTS (SELECT 1 FROM tree_scopes)
+        FROM selected_sessions {grouping}
+        """,
+        params,
+    ).fetchall()
+    if not plain_rows or not plain_rows[0][-1]:
+        return [row[:-1] for row in plain_rows]
+    return conn.execute(
+        f"""
+        {scoped}, {_CORRECTED_SESSIONS_SQL}
+        SELECT {columns} FROM rollup_sessions {grouping}
+        """,
+        params,
+    ).fetchall()
 
 
 def token_usage(
@@ -616,14 +646,16 @@ def _token_usage(
     params: list[object] = []
     join_sql = ""
     correction_columns = ""
-    correct_claude = _has_claude_usage_ledger(conn, source)
-    if correct_claude:
-        root = lineage_sql(conn).root
-        join_sql = "LEFT JOIN sessions s ON s.id = ss.session_id"
-        correction_columns = f"""
-            , s.source, ss.host, ss.started_at, ss.session_id,
-            COALESCE({root}, s.source_session_id, s.id) AS tree
-        """
+    can_correct = False
+    if source is None or source is Source.CLAUDE_CODE:
+        lineage = lineage_sql(conn)
+        can_correct = lineage.available and _has_claude_usage_ledger(conn, source)
+        if can_correct:
+            join_sql = "LEFT JOIN sessions s ON s.id = ss.session_id"
+            correction_columns = f"""
+                , s.source, ss.host, ss.started_at, ss.session_id,
+                COALESCE({lineage.root}, s.source_session_id, s.id) AS tree
+            """
     if source is not None:
         join_sql = "JOIN sessions s ON s.id = ss.session_id"
         where.append("s.source = ?")
@@ -638,18 +670,21 @@ def _token_usage(
         {join_sql}
         {where_sql}
     """
-    rows = conn.execute(
-        f"""
-        {_rollup_sessions_sql(selection, correct_claude=correct_claude)}
-        SELECT git_repo, SUM(COALESCE(input_tokens, 0)) AS total_input,
-               SUM(COALESCE(output_tokens, 0)) AS total_output
-        FROM rollup_sessions
+    rows = _rollup_rows(
+        conn,
+        selection,
+        """
+        git_repo, SUM(COALESCE(input_tokens, 0)) AS total_input,
+        SUM(COALESCE(output_tokens, 0)) AS total_output
+        """,
+        """
         GROUP BY git_repo
         ORDER BY total_input + total_output DESC, git_repo ASC NULLS LAST
         LIMIT ?
         """,
         [*params, limit],
-    ).fetchall()
+        can_correct=can_correct,
+    )
     return [
         TokenStat(
             repo=row[0],
@@ -703,7 +738,7 @@ def _usage_by_source(
     has_host = _column_exists(conn, "session_state", "host")
     has_cached = _column_exists(conn, "session_state", "cached_input_tokens")
     host_expr = "ss.host" if has_host else "CAST(NULL AS VARCHAR)"
-    lineage_root = lineage_sql(conn).root
+    lineage = lineage_sql(conn)
     # SUM ignores NULLs; all-NULL → NULL (unknown cache). Do not COALESCE to 0
     # before SUM — that invents zero-cache for Claude/Kimi (REQ-USAGE-021).
     cached_expr = "ss.cached_input_tokens" if has_cached else "CAST(NULL AS BIGINT)"
@@ -721,28 +756,30 @@ def _usage_by_source(
     selection = f"""
         SELECT s.source, ss.model, {host_expr} AS host, ss.session_id, ss.started_at,
                ss.input_tokens, ss.output_tokens, {cached_expr} AS cached_input_tokens,
-               COALESCE({lineage_root}, s.source_session_id, s.id) AS tree
+               COALESCE({lineage.root}, s.source_session_id, s.id) AS tree
         FROM sessions s
         JOIN session_state ss ON ss.session_id = s.id
         WHERE {where_sql}
     """
-    correct_claude = _has_claude_usage_ledger(conn, source)
-    rows = conn.execute(
-        f"""
-        {_rollup_sessions_sql(selection, correct_claude=correct_claude)}
-        SELECT source, model, host,
-               SUM(COALESCE(input_tokens, 0)) AS total_input,
-               SUM(cached_input_tokens),
-               SUM(COALESCE(output_tokens, 0)) AS total_output,
-               COUNT(DISTINCT tree) AS session_count
-        FROM rollup_sessions
+    rows = _rollup_rows(
+        conn,
+        selection,
+        """
+        source, model, host,
+        SUM(COALESCE(input_tokens, 0)) AS total_input,
+        SUM(cached_input_tokens),
+        SUM(COALESCE(output_tokens, 0)) AS total_output,
+        COUNT(DISTINCT tree) AS session_count
+        """,
+        """
         GROUP BY source, model, host
         ORDER BY total_input + total_output DESC,
                  source ASC NULLS LAST, model ASC NULLS LAST, host ASC NULLS LAST
         LIMIT ?
         """,
         [*params, limit],
-    ).fetchall()
+        can_correct=lineage.available and _has_claude_usage_ledger(conn, source),
+    )
     stats: list[UsageStat] = []
     for row in rows:
         input_tokens = int(row[3] or 0)
