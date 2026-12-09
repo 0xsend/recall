@@ -4,7 +4,7 @@ import os
 import shutil
 import sys
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -486,15 +486,17 @@ class DaemonConfig:
         cls,
         values: dict[str, object] | None,
         *,
-        default_embed: bool = DEFAULT_DAEMON_EMBED,
+        default_embed: bool | Callable[[], bool] = DEFAULT_DAEMON_EMBED,
     ) -> DaemonConfig:
-        if values is None:
-            return cls(embed=default_embed)
+        values = values or {}
         interval = _to_int(values.get("interval", DEFAULT_DAEMON_INTERVAL))
         if interval <= 0:
             raise ValueError("daemon interval must be positive")
         embed_value = _parse_optional_bool(values.get("embed"), "daemon embed")
-        embed = default_embed if embed_value is None else embed_value
+        if embed_value is None:
+            embed = default_embed() if callable(default_embed) else default_embed
+        else:
+            embed = embed_value
         source_value = values.get("source")
         source = parse_source(str(source_value)) if source_value is not None else None
         scheduler_value = values.get("scheduler")
@@ -864,7 +866,6 @@ class AppConfig:
         if context_values:
             embed_values["context"] = context_values
         embedding = EmbeddingConfig.from_values(embed_values or None)
-        default_daemon_embed = embedding_backend_available(embedding.backend)
 
         daemon_values = dict(daemon_section) if daemon_section else {}
         env_daemon_interval = os.environ.get("RECALL_DAEMON_INTERVAL")
@@ -926,7 +927,7 @@ class AppConfig:
             daemon_values["log_level"] = env_log_level
         daemon = DaemonConfig.from_values(
             daemon_values or None,
-            default_embed=default_daemon_embed,
+            default_embed=lambda: embedding_backend_available(embedding.backend),
         )
 
         cli_values = dict(cli_section) if cli_section else {}

@@ -12,7 +12,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-RESPONSIVE_READ_SECONDS = 2.0
+MIN_RESPONSIVE_READ_MS = 1
+RESPONSIVE_READ_MS = 2000
+RESPONSIVE_READ_SECONDS = RESPONSIVE_READ_MS / 1000
 RESPONSIVE_READ_METHODS = frozenset(
     {"recall.live", "recall.live_by_session", "recall.daemon_status"}
 )
@@ -20,6 +22,19 @@ RESPONSIVE_READ_METHODS = frozenset(
 READ_OUTPUT_RESERVE_SECONDS = 0.1
 CLI_READ_BUDGET: ContextVar[ReadBudget | None] = ContextVar("cli_read_budget", default=None)
 SERVER_READ_BUDGET: ContextVar[ReadBudget | None] = ContextVar("server_read_budget", default=None)
+
+
+def validate_remaining_read_ms(value: object) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not MIN_RESPONSIVE_READ_MS <= value <= RESPONSIVE_READ_MS
+    ):
+        raise ValueError(
+            "remaining_read_ms must be an integer in "
+            f"{MIN_RESPONSIVE_READ_MS}..{RESPONSIVE_READ_MS}"
+        )
+    return int(value)
 
 
 @dataclass(frozen=True)

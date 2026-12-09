@@ -11,7 +11,7 @@ from typing import Any
 
 import typer
 
-from recall.core.poll_reads import PollSnapshot
+from recall.core.poll_snapshot import PollSnapshot
 
 
 @dataclass

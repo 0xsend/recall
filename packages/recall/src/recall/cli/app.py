@@ -12,7 +12,6 @@ from typer import _click as click
 from typer.core import TyperGroup
 
 from recall.cli.contract import CliError, ErrorCode, OutputFormat, emit_data, emit_error
-from recall.cli.manifest import command_manifest, full_manifest
 
 
 @dataclass(frozen=True)
@@ -136,6 +135,8 @@ def root(
         raise typer.Exit()
     if not llms:
         return
+    from recall.cli.manifest import full_manifest
+
     emit_data(full_manifest(), output_format=OutputFormat.JSON)
     raise typer.Exit()
 
@@ -144,6 +145,8 @@ def root(
 def schema_command(
     command_path: list[str] | None = SCHEMA_COMMAND_ARGUMENT,
 ) -> None:
+    from recall.cli.manifest import command_manifest
+
     try:
         emit_data(command_manifest(command_path or []), output_format=OutputFormat.JSON)
     except ValueError as err:

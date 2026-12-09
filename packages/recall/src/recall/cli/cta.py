@@ -11,7 +11,7 @@ import shlex
 from typing import Any
 
 from recall.cli.contract import Cta
-from recall.core.host_text import HostValue
+from recall.core.host_format import HostValue
 from recall.core.types import is_attributed_host
 
 # Only plain ASCII host names are safe to embed unescaped as `--host` CLI args;

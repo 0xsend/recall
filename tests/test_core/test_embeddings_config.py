@@ -497,3 +497,18 @@ def test_app_config_env_can_request_auto_daemon_embed(tmp_path, monkeypatch) -> 
     config = AppConfig.load()
 
     assert config.daemon.embed is True
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_app_config_explicit_daemon_embed_does_not_probe_backend(tmp_path, monkeypatch, configured):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(f"[daemon]\nembed = {str(configured).lower()}\n")
+    monkeypatch.setenv("RECALL_CONFIG_PATH", str(config_path))
+
+    def unexpected_probe(backend):
+        pytest.fail(f"explicit embedding configuration probed {backend}")
+
+    monkeypatch.setattr("recall.core.config.embedding_backend_available", unexpected_probe)
+    assert AppConfig.load().daemon.embed is configured
+    monkeypatch.setenv("RECALL_DAEMON_EMBED", str(not configured).lower())
+    assert AppConfig.load().daemon.embed is not configured
