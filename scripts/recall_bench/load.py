@@ -27,7 +27,7 @@ from pathlib import PurePosixPath
 
 from .cli import Command, start_cli
 from .evidence import JobFailed, JobIncomplete
-from .fs import NewTree
+from .fs import NewTree, Refused
 from .isolation import Build, RunDir
 from .samplers import Sample, sample
 from .supervisor import Child, Deadline, Supervisor
@@ -79,11 +79,12 @@ class LiveDrainObserver:
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
-        self.cursor: str | None = None
+        self._first_command = Command.live(limit)
+        self._next_command = self._first_command
         self.seen: set[str] = set()
 
     def next_command(self) -> Command:
-        return Command.live(self.limit, cursor=self.cursor)
+        return self._next_command
 
     def observe(self, call: Call) -> None:
         if not call.succeeded or call.document is None:
@@ -92,13 +93,17 @@ class LiveDrainObserver:
             raise JobFailed("drain_page", "live drain response omitted next_cursor")
         cursor = call.document["next_cursor"]
         if cursor is None:
-            self.cursor = None
+            self._next_command = self._first_command
             self.seen.clear()
             return
         if not isinstance(cursor, str) or cursor in self.seen or len(self.seen) >= DRAIN_PAGE_MAX:
             raise JobFailed("drain_page", "live drain continuation is invalid or exhausted")
+        try:
+            next_command = Command.live(self.limit, cursor=cursor)
+        except (Refused, UnicodeEncodeError):
+            raise JobFailed("drain_page", "live drain continuation is invalid") from None
         self.seen.add(cursor)
-        self.cursor = cursor
+        self._next_command = next_command
 
 
 @dataclass(frozen=True)

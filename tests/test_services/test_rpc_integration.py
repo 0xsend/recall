@@ -85,7 +85,7 @@ def daemon_env(tmp_path: Path, socket_dir: Path):
                 probe.settimeout(min(remaining, 0.2))
                 try:
                     probe.connect(str(sock_path))
-                except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                except (FileNotFoundError, ConnectionRefusedError, BlockingIOError, TimeoutError):
                     time.sleep(min(remaining, 0.05))
                 else:
                     break

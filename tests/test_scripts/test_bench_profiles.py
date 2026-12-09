@@ -1232,3 +1232,7 @@ def test_live_drain_follows_empty_pages_and_restarts_exhausted_traversals() -> N
     reply("page-two")
     with pytest.raises(JobFailed, match="continuation is invalid"):
         reply("page-two")
+    for invalid_cursor in ("", "-bad", "has\x00nul", "\ud800", "x" * 4097):
+        with pytest.raises(JobFailed, match="continuation is invalid"):
+            reply(invalid_cursor)
+        assert observer.next_command().argv[-2:] == ("--cursor", "page-two")
