@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from recall.core.config import AppConfig
-from recall.core.fleet import FleetScope, LocalEndpoint
 from recall.core.rpc_client import RpcClient
 from recall.read_budget import ReadBudget
+
+if TYPE_CHECKING:
+    from recall.core.fleet import FleetScope
 
 
 @dataclass(frozen=True)
@@ -29,9 +31,12 @@ class OrdinaryRead:
         on_progress: Callable[[dict[str, Any]], None] | None,
         on_notification: Callable[[str, dict[str, Any]], None] | None,
         connected: Callable[[], None],
+        config: AppConfig | None = None,
         repair_notice: Callable[[AppConfig], str | None] | None = None,
     ) -> Any:
-        client = RpcClient(before_auto_fork=before_auto_fork, repair_notice=repair_notice)
+        client = RpcClient(
+            config=config, before_auto_fork=before_auto_fork, repair_notice=repair_notice
+        )
         try:
             client.connect(auto_fork=auto_fork, read_budget=budget)
             connected()
@@ -56,6 +61,8 @@ class AggregateRead:
     repair_notice: Callable[[AppConfig], str | None] | None = None
 
     def call(self, method: str, params: dict[str, Any], *, seconds: float) -> Any:
+        from recall.core.fleet import LocalEndpoint
+
         if not any(isinstance(endpoint, LocalEndpoint) for endpoint in self.scope.endpoints):
             raise ValueError("local endpoint is not selected")
         budget = ReadBudget.start(seconds)
@@ -73,6 +80,14 @@ class ReadInvocation:
     local_succeeded: bool = False
     status_attempted: bool = False
     status: dict[str, Any] | None = None
+    _local_config: AppConfig | None = field(default=None, init=False)
+
+    def local_config(self) -> AppConfig:
+        if isinstance(self.capability, AggregateRead):
+            return self.capability.config
+        if self._local_config is None:
+            self._local_config = AppConfig.load()
+        return self._local_config
 
     def bind(self, capability: AggregateRead) -> None:
         assert isinstance(self.capability, OrdinaryRead), "read scope cannot be rebound"

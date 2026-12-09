@@ -8,9 +8,9 @@ from enum import Enum
 from typing import Any
 
 import typer
-from pydantic import BaseModel
 
-from recall.core.host_text import format_host as format_host
+from recall.core.host_format import format_host as format_host
+from recall.core.rpc_types import is_pydantic_model
 from recall.core.time import format_utc_iso, to_utc
 
 
@@ -19,7 +19,7 @@ def json_default(value: Any):
         return format_utc_iso(value)
     if isinstance(value, Enum):
         return value.value
-    if isinstance(value, BaseModel):
+    if is_pydantic_model(value):
         return value.model_dump()
     if is_dataclass(value):
         return asdict(value)

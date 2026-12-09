@@ -6,14 +6,16 @@ import sys
 from dataclasses import FrozenInstanceError, asdict, dataclass, is_dataclass
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import typer
-from pydantic import BaseModel
 
-from recall.cli.manifest import request_safety
-from recall.core.host_text import HostDiagnostic, HostMessage, HostValue
+from recall.core.host_format import HostDiagnostic, HostValue
+from recall.core.rpc_types import is_pydantic_model
 from recall.core.types import VALID_SOURCE_VALUES, parse_source
+
+if TYPE_CHECKING:
+    from recall.core.host_text import HostMessage
 
 
 class OutputFormat(StrEnum):
@@ -443,6 +445,8 @@ def render_dry_run(
     fields: tuple[str, ...] | None = None,
     include_cta: bool = False,
 ) -> None:
+    from recall.cli.manifest import request_safety
+
     payload = {
         "dry_run": True,
         "command": command,
@@ -499,6 +503,15 @@ def require_confirmation(
     )
 
 
+def projection_fields(command: str, fields: tuple[str, ...] | None) -> set[str] | None:
+    """Load the command's response field names when a caller projects them."""
+    if fields is None:
+        return None
+    from recall.cli.manifest import output_fields_for
+
+    return output_fields_for(command)
+
+
 def validate_structured_fields(
     *,
     output_format: OutputFormat,
@@ -532,7 +545,7 @@ def serialize_data(value: Any) -> Any:
         return format_utc_iso(value)
     if isinstance(value, Enum):
         return value.value
-    if isinstance(value, BaseModel):
+    if is_pydantic_model(value):
         return serialize_data(value.model_dump(mode="python"))
     if is_dataclass(value):
         return serialize_data(asdict(value))

@@ -61,64 +61,51 @@ def daemon_env(tmp_path: Path, socket_dir: Path):
     # Start daemon in foreground via subprocess (background would double-fork)
     log_dir = data_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    stdout_f = open(log_dir / "daemon.log", "w")  # noqa: SIM115
-    stderr_f = open(log_dir / "daemon.err.log", "w")  # noqa: SIM115
-    proc = subprocess.Popen(
-        [recall_bin, "daemon", "--verbose"],
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=stdout_f,
-        stderr=stderr_f,
-        start_new_session=True,
-    )
-
-    # Wait for socket to appear
-    waited = 0.0
-    while waited < 10.0:
-        if sock_path.exists():
-            break
-        time.sleep(0.2)
-        waited += 0.2
-    else:
-        proc.kill()
-        proc.wait()
-        pytest.fail(f"daemon did not create socket within 10s at {sock_path}")
-
-    # Verify daemon is accepting connections (socket file can exist before
-    # the server is ready to accept)
-    ready = False
-    for _ in range(25):
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(2.0)
-            s.connect(str(sock_path))
-            s.close()
-            ready = True
-            break
-        except (ConnectionRefusedError, FileNotFoundError, OSError):
-            time.sleep(0.2)
-    if not ready:
-        proc.kill()
-        proc.wait()
-        pytest.fail("daemon socket exists but not accepting connections")
-
-    yield {
-        "tmp": tmp,
-        "data_dir": data_dir,
-        "sock_path": sock_path,
-        "pid_path": pid_path,
-        "proc": proc,
-        "env": env,
-        "recall_bin": recall_bin,
-    }
-
-    # Cleanup: stop daemon
-    proc.send_signal(signal.SIGTERM)
+    with (
+        (log_dir / "daemon.log").open("w") as stdout,
+        (log_dir / "daemon.err.log").open("w") as stderr,
+    ):
+        proc = subprocess.Popen(
+            [recall_bin, "daemon", "--verbose"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        deadline = time.monotonic() + 15
+        while True:
+            if (exit_code := proc.poll()) is not None:
+                pytest.fail(f"daemon exited {exit_code} before serving: {stderr.name}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                pytest.fail(f"daemon did not accept connections within 15s at {sock_path}")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(min(remaining, 0.2))
+                try:
+                    probe.connect(str(sock_path))
+                except (FileNotFoundError, ConnectionRefusedError, BlockingIOError, TimeoutError):
+                    time.sleep(min(remaining, 0.05))
+                else:
+                    break
+        yield {
+            "tmp": tmp,
+            "data_dir": data_dir,
+            "sock_path": sock_path,
+            "pid_path": pid_path,
+            "proc": proc,
+            "env": env,
+            "recall_bin": recall_bin,
+        }
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def _rpc_call(sock_path: Path, method: str, params: dict | None = None) -> dict:
@@ -255,6 +242,7 @@ class TestCliToDaemonRoundTrip:
         assert result.returncode == 0, f"daemon status failed: {result.stderr}"
         payload = json.loads(result.stdout)
         assert "runtime_status" in payload
+        assert payload["daemon_pid"] == daemon_env["proc"].pid
 
     def test_cli_validation_error(self, daemon_env: dict) -> None:
         result = self._run_recall(daemon_env, ["search", "--json"])

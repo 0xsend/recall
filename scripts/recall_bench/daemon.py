@@ -39,6 +39,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from . import idle, launch, pressure
@@ -71,6 +72,7 @@ from .load import (
     Call,
     Driver,
     Freshness,
+    LiveDrainObserver,
     once,
     percentile,
     repeat,
@@ -732,16 +734,17 @@ class Profile:
             driver = self.driver(daemon)
             try:
                 freshness = Visibility(driver.appended, self.witnesses, driver.record_visibility)
-                observers = {
+                visibility_observers = freshness.callers()
+                workload_observers = {
                     f"observer-{number}": repeat(Command.live(LIVE_PAGE_MAX))
                     for number in range(OBSERVERS)
-                } | freshness.callers()
+                } | visibility_observers
                 self.phase("workload")
                 started = time.monotonic()
                 try:
                     driver.drive(
                         "workload",
-                        observers,
+                        workload_observers,
                         appender=appender,
                         ticks=range(workload.writes),
                         interval_seconds=workload.interval_seconds,
@@ -757,7 +760,7 @@ class Profile:
                         appended_bytes=sum(item.write.byte_count for item in driver.appended),
                         appended_lines=sum(item.write.line_count for item in driver.appended),
                     )
-                self.drained(driver, freshness, observers, daemon, started)
+                self.drained(driver, freshness, daemon, started, visibility_observers)
                 self.finish(driver, freshness, appender, daemon, settled_stats, started)
             finally:
                 driver.close()
@@ -810,11 +813,7 @@ class Profile:
                             else 0,
                             calls=_calls_summary(calls),
                         )
-                observers = {
-                    f"observer-{number}": repeat(Command.live(LIVE_PAGE_MAX))
-                    for number in range(OBSERVERS)
-                }
-                self.drained(driver, freshness, observers, daemon, started)
+                self.drained(driver, freshness, daemon, started)
                 self.finish(driver, freshness, appender, daemon, settled_stats, started)
             finally:
                 driver.close()
@@ -839,11 +838,26 @@ class Profile:
         self,
         driver: Driver,
         freshness: Freshness,
-        observers: Mapping[str, Callable[[], Command | None]],
         daemon: Child,
         started: float,
+        visibility_observers: Mapping[str, Callable[[], Command | None]] | None = None,
     ) -> None:
         """Observe until every append is committed, then settle again: a complete drain."""
+        live_observers = {
+            f"observer-{number}": LiveDrainObserver(LIVE_PAGE_MAX) for number in range(OBSERVERS)
+        }
+        observers: dict[str, Callable[[], Command | None]] = {
+            name: observer.next_command for name, observer in live_observers.items()
+        }
+        if visibility_observers is not None:
+            observers.update(visibility_observers)
+
+        def observe(call: Call) -> None:
+            freshness.observe(call)
+            observer = live_observers.get(call.caller)
+            if observer is not None:
+                observer.observe(call)
+
         self.phase("drain")
         began = time.monotonic()
         driver.drive(
@@ -851,7 +865,7 @@ class Profile:
             observers,
             until=lambda _now: not freshness.unseen(),
             timeout_seconds=self.args.settle_timeout,
-            observe=freshness.observe,
+            observe=observe,
         )
         # Recorded before the settle, so a run that fails from here still reports it.
         self.result.step(
@@ -1182,13 +1196,17 @@ class Profile:
         """Wait for the catalog-completion predicate, nothing pending and no new failure."""
         started = time.monotonic()
         catalog = CatalogWatch(clock=time.monotonic)
-        failure_at = _runtime(status).get("last_failure_at")
+        failure_at = _failure_timestamp(_runtime(status))
         while True:
             self.waiting(exited, started, "settle")
             reconciliation = _reconciliation(status)
-            if _runtime(status).get("last_failure_at") != failure_at:
+            runtime = _runtime(status)
+            observed_failure = _failure_timestamp(runtime)
+            if observed_failure is not None and (
+                failure_at is None or observed_failure > failure_at
+            ):
                 raise JobFailed(
-                    "generation_error", "the daemon recorded a failure", runtime=_runtime(status)
+                    "generation_error", "the daemon recorded a failure", runtime=runtime
                 )
             errors = {
                 name: reconciliation.get(name)
@@ -1294,6 +1312,20 @@ def _failure(completed: Completed) -> dict[str, object]:
 def _runtime(status: Mapping[str, object]) -> dict[str, object]:
     runtime = status.get("runtime_status")
     return runtime if isinstance(runtime, dict) else {}
+
+
+def _failure_timestamp(runtime: Mapping[str, object]) -> datetime | None:
+    value = runtime.get("last_failure_at")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            timestamp = datetime.fromisoformat(value)
+        except ValueError as error:
+            raise JobFailed("cli", "daemon status contains an invalid last_failure_at") from error
+        if timestamp.tzinfo is not None:
+            return timestamp
+    raise JobFailed("cli", "daemon status contains an invalid last_failure_at")
 
 
 def _reconciliation(status: Mapping[str, object]) -> dict[str, object]:

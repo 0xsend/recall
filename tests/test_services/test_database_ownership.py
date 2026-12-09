@@ -120,10 +120,11 @@ async def pause(path):
 ownership.daemon_ownership = pause
 async def run():
     task = asyncio.create_task(server.start())
-    while server._fts_sidecar_startup is None and not task.done():
+    while not task.done() and (server._server is None or not server._server.is_serving()):
         await asyncio.sleep(.01)
     if task.done():
         await task
+        raise RuntimeError("daemon exited before serving")
     print('ready', flush=True)
     assert (await asyncio.to_thread(sys.stdin.readline)).strip() == 'release'
     server.request_shutdown()

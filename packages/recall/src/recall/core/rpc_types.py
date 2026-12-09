@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
-
-from recall.core.host_text import HostMessage
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeGuard
 
 if TYPE_CHECKING:
+    from pydantic import BaseModel
+
     from recall.core.config import AppConfig
+    from recall.core.host_text import HostMessage
 
 # JSON-RPC 2.0 standard error codes
 PARSE_ERROR = -32700
@@ -133,6 +135,12 @@ def config_fingerprint(config: AppConfig) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
+def is_pydantic_model(value: object) -> TypeGuard[BaseModel]:
+    """An actual model already has Pydantic loaded in this process."""
+    base_model = getattr(sys.modules.get("pydantic"), "BaseModel", None)
+    return isinstance(base_model, type) and isinstance(value, base_model)
+
+
 def serialize_rpc_value(value: Any) -> Any:
     """Serialize a Python value for JSON-RPC transport."""
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -143,13 +151,8 @@ def serialize_rpc_value(value: Any) -> Any:
         return format_utc_iso(value)
     if isinstance(value, Enum):
         return value.value
-    try:
-        from pydantic import BaseModel
-
-        if isinstance(value, BaseModel):
-            return serialize_rpc_value(value.model_dump(mode="python"))
-    except ImportError:
-        pass
+    if is_pydantic_model(value):
+        return serialize_rpc_value(value.model_dump(mode="python"))
     if isinstance(value, Mapping):
         return {str(k): serialize_rpc_value(v) for k, v in value.items()}
     if is_dataclass(value) and not isinstance(value, type):

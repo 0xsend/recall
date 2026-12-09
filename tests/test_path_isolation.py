@@ -44,6 +44,43 @@ def test_python_child_uses_the_test_account_and_rejects_external_service_artifac
     assert "test isolation forbids external service artifact" in result.stderr
 
 
+def test_standalone_scheduler_resolves_the_fixture_account(recall_test_root: Path) -> None:
+    manager = recall_test_root / "scheduler-bin" / "systemctl"
+    result = subprocess.run(
+        [manager, "--user", "show-environment"], capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"HOME={Path.home()}"
+
+
+def test_python_child_refuses_scheduler_outside_its_namespace(tmp_path: Path) -> None:
+    namespace = tmp_path / "narrow-namespace"
+    namespace.mkdir()
+    marker = tmp_path / "canary-ran"
+    canary = tmp_path / "launchctl"
+    canary.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    canary.chmod(0o755)
+    command = f"import subprocess\nsubprocess.run([{str(canary)!r}], check=True)\n"
+    fixture_control = subprocess.run(
+        [sys.executable, "-c", command], capture_output=True, text=True, timeout=15
+    )
+    assert fixture_control.returncode == 0, fixture_control.stderr
+    assert marker.exists()
+    marker.unlink()
+
+    restricted = (
+        "from pathlib import Path\n"
+        "from tests.scheduler_bootstrap import install_scheduler_guard\n"
+        f"install_scheduler_guard(Path({str(namespace)!r}))\n" + command
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", restricted], capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode != 0
+    assert "test isolation forbids real scheduler" in result.stderr
+    assert not marker.exists()
+
+
 def test_default_server_fatal_marker_is_inside_fake_home() -> None:
     server = RpcServer()
     assert server._config.data_dir == Path.home() / ".local/share/recall"

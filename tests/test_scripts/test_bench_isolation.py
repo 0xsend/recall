@@ -202,6 +202,32 @@ def test_prepare_writes_a_verified_manifest_and_touches_nothing_else(
         assert held.path == template
 
 
+def test_prepare_and_run_copy_a_nested_repair_oracle(
+    lane: Path, backup: Path, canaries: Path
+) -> None:
+    reference = Path("repair-oracles/61bfe84f-d781-4c09-aea6-590eacf62e8e")
+    (backup / reference).mkdir(parents=True)
+    (backup / reference / "manifest.json").write_bytes(b"oracle manifest")
+    (backup / reference / "content.jsonl").write_bytes(b"oracle content")
+    template = lane / "template"
+    status, result = bench(
+        "prepare", "--backup", backup, "--template", template, canaries=canaries, lane=lane
+    )
+    assert (status, result["outcome"]) == (0, "passed"), result
+    with write_roots(lane) as roots, opened(template) as held:
+        run = RunDir.create(
+            roots, "--run-dir", lane / "r", held, own_build(), UsageLog.EMPTY, NEVER
+        )
+    assert snapshot(run.path / reference) == {
+        "manifest.json": b"oracle manifest",
+        "content.jsonl": b"oracle content",
+    }
+    (run.path / reference / "content.jsonl").write_bytes(b"changed")
+    assert (backup / reference / "content.jsonl").read_bytes() == b"oracle content"
+    with opened(template):
+        pass
+
+
 def test_prepare_refuses_an_existing_template_and_leaves_it_unchanged(
     lane: Path, backup: Path, canaries: Path
 ) -> None:

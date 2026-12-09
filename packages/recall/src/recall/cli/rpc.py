@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from collections.abc import Callable
 from typing import Any
 
 from recall.cli.contract import CliError, ErrorCode
 from recall.core.config import AppConfig
-from recall.core.host_text import HostMessageError
-from recall.core.poll_reads import PollSnapshotSelected, poll_read_request
+from recall.core.host_format import HostMessageError
+from recall.core.poll_snapshot import PollSnapshotSelected
 from recall.core.read_scope import AggregateRead, OrdinaryRead, current_invocation
 from recall.core.rpc_client import (
     RpcCallError,
@@ -109,33 +108,30 @@ def rpc_call_or_error(
 
     effective_params = dict(params or {})
 
-    def before_auto_fork(config: AppConfig) -> None:
-        from recall.cli.daemon import prepare_confirmed_recreation
-
-        prepare_confirmed_recreation(config)
-
-    request = poll_read_request(method, effective_params)
     poll_budget = ReadBudget.start(30.0)
 
-    def before_plain_auto_fork(config: AppConfig) -> None:
-        # Daemon lifecycle orchestration owns the local service check. Import it
-        # only when a call must start a daemon: the module imports the service
-        # layer, which costs most of a responsive read's CPU on a small host.
-        from recall.cli.daemon import refuse_service_auto_fork
+    def before_auto_fork(config: AppConfig) -> None:
+        from recall.cli.daemon import (
+            prepare_confirmed_recreation,
+            refuse_service_auto_fork,
+            select_poll_snapshot,
+        )
+        from recall.core.poll_reads import poll_read_request
 
-        refuse_service_auto_fork(config)
+        confirmed_recreation = (
+            method == "recall.index"
+            and effective_params.get("recreate") is True
+            and effective_params.get("confirmed") is True
+        )
+        if confirmed_recreation:
+            prepare_confirmed_recreation(config)
+            return
+        request = poll_read_request(method, effective_params)
+        if request is None:
+            refuse_service_auto_fork(config)
+        else:
+            select_poll_snapshot(config, request)
 
-    def before_read_auto_fork(config: AppConfig) -> None:
-        from recall.cli.daemon import select_poll_snapshot
-
-        assert request is not None
-        select_poll_snapshot(config, request)
-
-    confirmed_recreation = (
-        method == "recall.index"
-        and effective_params.get("recreate") is True
-        and effective_params.get("confirmed") is True
-    )
     try:
         result = _socket_call(
             method,
@@ -144,13 +140,7 @@ def rpc_call_or_error(
             on_progress=on_progress,
             on_notification=on_notification,
             auto_fork=auto_fork,
-            before_auto_fork=(
-                before_auto_fork
-                if confirmed_recreation
-                else before_read_auto_fork
-                if request is not None
-                else before_plain_auto_fork
-            ),
+            before_auto_fork=before_auto_fork,
         )
     except PollSnapshotSelected as capability:
         from recall.cli.daemon import execute_poll_snapshot
@@ -208,6 +198,7 @@ def _socket_call(
             on_progress=on_progress,
             on_notification=on_notification,
             connected=mark_connected,
+            config=current_invocation().local_config() if budget is not None else None,
             repair_notice=_repair_notice,
         )
     except SchemaTooNewError as err:
@@ -241,6 +232,8 @@ def _socket_call(
 
 def _in_process_call(server: Any, method: str, params: dict[str, Any]) -> Any:
     """Dispatch directly to RPC server handlers without a socket."""
+    import asyncio
+
     real_server = server._real if hasattr(server, "_real") else server
     handler = real_server._methods.get(method)
     if handler is None:

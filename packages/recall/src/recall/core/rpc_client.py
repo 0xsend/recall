@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from pydantic import ValidationError
-
 from recall.core.config import AppConfig
 from recall.core.entrypoint import (
     DetachedProcess,
@@ -22,8 +20,6 @@ from recall.core.entrypoint import (
     capture_startup_outcome,
     spawn_detached_recall,
 )
-from recall.core.host_text import HostMessage
-from recall.core.rpc_params import ResponsiveReadParams
 from recall.core.rpc_types import (
     INVALID_PARAMS,
     RpcAdmissionBusyError,
@@ -32,7 +28,13 @@ from recall.core.rpc_types import (
     config_fingerprint,
 )
 from recall.core.search_budget import SEARCH_IDLE_TIMEOUT_SECONDS
-from recall.read_budget import READ_OUTPUT_RESERVE_SECONDS, RESPONSIVE_READ_METHODS, ReadBudget
+from recall.read_budget import (
+    READ_OUTPUT_RESERVE_SECONDS,
+    RESPONSIVE_READ_METHODS,
+    RESPONSIVE_READ_MS,
+    ReadBudget,
+    validate_remaining_read_ms,
+)
 
 logger = logging.getLogger("recall.rpc_client")
 
@@ -170,12 +172,12 @@ class RpcClient:
                     message="responsive read deadline expired before sending"
                 )
             try:
-                hint = ResponsiveReadParams.model_validate(wire_params)
-            except ValidationError as err:
-                raise RpcCallError(
-                    code=INVALID_PARAMS, message="remaining_read_ms must be an integer in 1..2000"
-                ) from err
-            wire_params["remaining_read_ms"] = min(hint.remaining_read_ms, remaining_ms)
+                hint = validate_remaining_read_ms(
+                    wire_params.get("remaining_read_ms", RESPONSIVE_READ_MS)
+                )
+            except ValueError as err:
+                raise RpcCallError(code=INVALID_PARAMS, message=str(err)) from err
+            wire_params["remaining_read_ms"] = min(hint, remaining_ms)
 
         # Unique per request: a timestamp-derived id collides across calls in
         # the same millisecond, letting a stale queued response satisfy the
@@ -286,6 +288,10 @@ class RpcClient:
                         )
                     host_message = None
                     if "_host_message" in response:
+                        from pydantic import ValidationError
+
+                        from recall.core.host_text import HostMessage
+
                         try:
                             host_message = HostMessage.model_validate(response["_host_message"])
                         except ValidationError:
