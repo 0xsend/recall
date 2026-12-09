@@ -146,6 +146,7 @@ _READ_REQUEST_TIMEOUT = 30.0
 _PAUSE_WRITER_WAIT_SECONDS = SEARCH_IDLE_TIMEOUT_SECONDS - 1.0
 _SEARCH_ENRICHMENT_WAIT_SECONDS = SEARCH_ENRICHMENT_WAIT_SECONDS
 # Delay from embed-loop start to its first background cycle.
+_SEMANTIC_AUDIT_INTERVAL_SECONDS = 12.0
 _EMBED_FIRST_WAIT_SECONDS = 10.0
 _MAX_CONNECTIONS = 64
 # Contended populated snapshot workers measured up to 0.73 s. Reserve their
@@ -572,6 +573,7 @@ class EmbedBatchResult:
 
     drained: int
     remaining: PendingEmbeds | None = None
+    repaired: int = 0
 
     def __post_init__(self) -> None:
         assert self.drained >= -1
@@ -2816,9 +2818,10 @@ class RpcServer:
                 if self._embed_state is None:
                     self._embed_state = EmbedPhaseState(_config=embed_config)
                 try:
-                    drained = (await self._run_embed_batch(embed_config, self._embed_state)).drained
-                    if drained > 0:
-                        embed_summary = {"embedded": drained}
+                    work = await self._run_embed_batch(embed_config, self._embed_state)
+                    embedded = max(0, work.drained) + work.repaired
+                    if embedded:
+                        embed_summary = {"embedded": embedded}
                 except Exception as err:
                     self._embed_state.last_error = f"{type(err).__name__}: {err}"
                     logger.exception("daemon_run enrichment failed")
@@ -3418,10 +3421,23 @@ class RpcServer:
         }
 
     async def _read_daemon_status(self, params: dict[str, Any]) -> Any:
+        from recall.core.semantic_repair import RepairKey
+        from recall.db.semantic_repair import read_semantic_repair_status
         from recall.services.coordinator import is_paused, reconciliation_status
 
+        token = params.get("excluded_after")
+        if token is not None and not isinstance(token, str):
+            raise RpcError(code=INVALID_PARAMS, message="excluded_after must be a string")
+        try:
+            excluded_after = RepairKey.parse(token) if token is not None else None
+        except ValueError as err:
+            raise RpcError(code=INVALID_PARAMS, message=str(err)) from err
         storage_snapshot = self._storage_status_snapshot
         if self._storage_maintenance_running() and storage_snapshot is not None:
+            if excluded_after is not None:
+                raise RpcError(
+                    code=APP_LOCKED, message="retry exclusion paging after storage maintenance"
+                )
             return {
                 **storage_snapshot,
                 "reconciliation": {
@@ -3453,13 +3469,16 @@ class RpcServer:
                 limit=limit,
                 cursor=_issued_catalog_cursor(conn, params.get("cursor")),
             )
-            return result, coverage
+            semantic_repair = read_semantic_repair_status(
+                conn, enabled=self._config.daemon.embed, after=excluded_after
+            )
+            return result, coverage, semantic_repair
 
         # Embedding counts and raw/keyword coverage must describe the same
         # committed state. A raw publication between independent reads could
         # otherwise make old zero embedding counts appear drained.
-        result, coverage = await self._cohort_snapshot(
-            ("status", "final", limit, params.get("cursor")),
+        result, coverage, semantic_repair = await self._cohort_snapshot(
+            ("status", "final", limit, params.get("cursor"), excluded_after),
             self._database_epoch,
             read_status,
             status=True,
@@ -3618,8 +3637,11 @@ class RpcServer:
                 and self._embed_state is not None
                 and result.embed_pending_eligible == 0
                 and result.embed_pending_held == 0
+                and semantic_repair is not None
+                and semantic_repair["state"] == "complete"
                 and self._embed_state.last_error is None
             ),
+            "semantic_repair": semantic_repair,
             "enrichment_error": self._embed_state.last_error if self._embed_state else None,
             "enrichment_deferred": self._embed_state.deferred_reason if self._embed_state else None,
             "error": "; ".join(
@@ -6742,6 +6764,61 @@ class RpcServer:
         async with self._enrichment_lock:
             return await self._run_owned_embed_batch(config, state)
 
+    async def _run_semantic_repair(self, config: AppConfig, state: EmbedPhaseState) -> int:
+        from recall.db.semantic_repair import (
+            GeneratedRepairs,
+            advance_semantic_audit,
+            publish_semantic_repairs,
+            select_semantic_repairs,
+        )
+        from recall.services.coordinator import is_paused
+        from recall.services.embeddings import generate_semantic_repairs
+
+        def snapshot(lease: DbLease):
+            batch = lease.call("semantic_repair:select", select_semantic_repairs)
+            now = time.monotonic()
+            if config.daemon.embed and now >= state.semantic_audit_next_at:
+                state.semantic_audit_pending = advance_semantic_audit(lease)
+                state.semantic_audit_next_at = now + _SEMANTIC_AUDIT_INTERVAL_SECONDS
+            return batch
+
+        state.enter_stage("semantic-repair-snapshot")
+        batch = await self._enrichment_writer_call(
+            lambda: self._database.run("semantic_repair:select", snapshot),
+            "semantic repair snapshot",
+            affects_enrichment=False,
+        )
+        state.semantic_repair_pending = bool(batch.messages or batch.tools or batch.reclassify)
+        if not state.semantic_repair_pending:
+            return 0
+
+        if batch.messages or batch.tools:
+            state.enter_stage("semantic-repair-generate")
+
+            def generate():
+                backend = state.load_backend()
+                try:
+                    return generate_semantic_repairs(batch, backend, config.embedding.batch_size)
+                finally:
+                    state.last_used_at = time.monotonic()
+
+            generated = await self._await_shared_conn_work(
+                self._jobs.start(JobLane.ENRICHMENT, "generate_semantic_repairs", generate),
+                "semantic repair generation",
+            )
+        else:
+            generated = GeneratedRepairs((), (), batch.reclassify)
+
+        if is_paused(config) or self._shutdown_event.is_set():
+            return 0
+        state.enter_stage("semantic-repair-commit")
+        return await self._enrichment_writer_call(
+            lambda: self._database.run(
+                "semantic_repair:commit", lambda lease: publish_semantic_repairs(lease, generated)
+            ),
+            "semantic repair commit",
+        )
+
     async def _run_owned_embed_batch(
         self, config: AppConfig, state: EmbedPhaseState
     ) -> EmbedBatchResult:
@@ -6783,6 +6860,8 @@ class RpcServer:
             state.record_outcome("deferred")
             return EmbedBatchResult(-1)
 
+        repaired = await self._run_semantic_repair(config, state)
+        state.last_error = None
         state.enter_stage("snapshot")
         started = time.monotonic()
 
@@ -6807,7 +6886,9 @@ class RpcServer:
             state.record_outcome(outcome)
             state.enter_stage("unload")
             await self._jobs.finish("release_enrichment_model", state.maybe_unload)
-            return EmbedBatchResult(0)
+            if repaired:
+                state.record_batch(repaired, time.monotonic() - started)
+            return EmbedBatchResult(0, repaired=repaired)
 
         prepared = await snapshot()
         if prepared.error is not None:
@@ -6906,7 +6987,7 @@ class RpcServer:
         drained, remaining = await self._enrichment_writer_call(commit, "embed commit")
         count(Counter.DRAINED, drained)
         state.record_pending(remaining)
-        state.record_batch(drained, time.monotonic() - started)
+        state.record_batch(drained + repaired, time.monotonic() - started)
         backoff = float(config.daemon.embed_backoff)
         cooled = state.note_commit_rejections(
             committed=prepared.committed_session_ids,
@@ -6938,7 +7019,7 @@ class RpcServer:
                 else "pending enrichment made no progress; cooling down"
             )
         state.record_outcome("drained" if drained else "no-progress")
-        return EmbedBatchResult(drained, remaining)
+        return EmbedBatchResult(drained, remaining, repaired=repaired)
 
     async def _yield_to_index_requests(self, state: EmbedPhaseState, *, timeout: float) -> None:
         """Stand down while an operator index request is in flight (`REQ-ADAPT-017`).
@@ -7031,6 +7112,8 @@ class RpcServer:
                     else:
                         self._set_enrichment_idle()
                     interval = step.interval
+                    if state.semantic_audit_pending or state.semantic_repair_pending:
+                        interval = min(interval, _SEMANTIC_AUDIT_INTERVAL_SECONDS)
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:

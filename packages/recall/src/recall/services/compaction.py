@@ -59,6 +59,7 @@ DATA_TABLES = (
     "usage_log_cursors",
     "message_embeddings",
     "tool_call_embeddings",
+    "semantic_repair_queue",
     "session_pending_embeds",
     "embedding_cache",
     "index_migration_scope",
@@ -377,7 +378,8 @@ def _copy_database(conn: duckdb.DuckDBPyConnection, config: AppConfig) -> dict[s
 
     copied_version = get_schema_version(conn)
     for table in (*DATA_TABLES, *SINGLETON_TABLES):
-        if table == "session_pending_embeds" and (copied_version is None or copied_version < 45):
+        introduced = {"session_pending_embeds": 45, "semantic_repair_queue": 46}.get(table)
+        if introduced is not None and (copied_version is None or copied_version < introduced):
             continue
         row_count = _verify_table_count(conn, table)
         tables_copied[table] = row_count

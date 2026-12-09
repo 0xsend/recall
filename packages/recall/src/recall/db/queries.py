@@ -32,6 +32,9 @@ from recall.db.pending_embeds import (
 if TYPE_CHECKING:
     import pyarrow as pa
 
+from recall.db.semantic_repair import insert_message_embeddings as insert_message_embeddings
+from recall.db.semantic_repair import insert_tool_call_embeddings as insert_tool_call_embeddings
+
 logger = logging.getLogger(__name__)
 _sidecar_rebuild_skip_logged = False
 
@@ -289,6 +292,7 @@ def delete_session(transaction: TransactionCapability, session_id: str) -> None:
     """Delete a session's rows; keyword rows follow through queued intents or ghost removal."""
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
+        conn.execute("DELETE FROM semantic_repair_queue WHERE session_id = ?", [session_id])
         msg_subquery = "SELECT id FROM messages WHERE session_id = ?"
         tc_subquery = "SELECT id FROM tool_calls WHERE session_id = ?"
         conn.execute(
@@ -506,6 +510,10 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
     before insertion and those real-database repair cases still pass.
     """
     with _bound_identifiers(conn, message_ids):
+        conn.execute(
+            "DELETE FROM semantic_repair_queue WHERE kind = 'message'"
+            " AND target_id IN (SELECT id FROM _recall_bound_ids)"
+        )
         conn.execute(
             "DELETE FROM message_embeddings WHERE message_id IN (SELECT id FROM _recall_bound_ids)"
         )
@@ -927,133 +935,6 @@ def delete_tool_call_tail_facts(
             )
 
 
-def insert_message_embeddings(
-    transaction: TransactionCapability,
-    rows: list[tuple[str, list[float] | None, list[float] | None]],
-) -> None:
-    """Bulk-insert embedding rows, skipping any that already exist.
-
-    Transfer typed Arrow buffers instead of binding every vector element as a
-    separate Python scalar. Arrow is a required storage dependency.
-    """
-    if not rows:
-        return
-    import pyarrow as pa
-
-    ids = [r[0] for r in rows]
-    content_embs = [r[1] for r in rows]
-    thinking_embs = [r[2] for r in rows]
-    # Variable-length list type is fastest — DuckDB ingests the Arrow
-    # buffer directly without per-element fixed-size validation.
-    _emb_batch = pa.table(
-        {
-            "message_id": pa.array(ids, type=pa.string()),
-            "content_embedding": pa.array(content_embs, type=pa.list_(pa.float32())),
-            "thinking_embedding": pa.array(thinking_embs, type=pa.list_(pa.float32())),
-        }
-    )
-
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
-        conn.register("_emb_batch", _emb_batch)
-        try:
-            conn.execute("INSERT OR IGNORE INTO message_embeddings SELECT * FROM _emb_batch")
-        finally:
-            conn.unregister("_emb_batch")
-
-    with track_pending_embeds(transaction, message_ids=ids):
-        transaction.call("queries:insert_message_embeddings", work)
-
-
-def insert_tool_call_embeddings(
-    transaction: TransactionCapability,
-    rows: list[tuple[str, list[float] | None]],
-) -> None:
-    """Insert new or changed tool-call embeddings, skipping identical re-inserts.
-
-    Only rows that are absent or whose stored vector actually differs are
-    written; an unchanged re-insert is a no-op. A plain ``INSERT OR REPLACE``
-    rewrote every row on every call (REPLACE == DELETE+INSERT in DuckDB), so
-    each watch-mode re-index that re-presented a session's carried-forward
-    embeddings left a fresh dead row-version. DuckDB reclaims a row group only
-    once all its rows are dead, so those versions accumulated unbounded —
-    ``tool_call_embeddings`` reached ~115 physical versions per live row
-    (140 GiB of dead space) while ``message_embeddings`` stayed dense because
-    its insert uses ``INSERT OR IGNORE``. The ``IS DISTINCT FROM`` guard keeps
-    genuine updates (a changed vector still overwrites) without the churn.
-
-    Transfer typed Arrow buffers through the same required storage dependency
-    as raw writes. Retain the change guard until the current DuckDB engine
-    passes test_tool_call_embedding_churn with an unconditional replacement.
-    """
-    if not rows:
-        return
-    import pyarrow as pa
-
-    ids = [r[0] for r in rows]
-    embs = [r[1] for r in rows]
-    selected, parameters = id_set_predicate("tool_call_id", ids)
-    dedup_insert = f"""
-        INSERT OR REPLACE INTO tool_call_embeddings
-        SELECT b.tool_call_id, b.bash_embedding
-        FROM _tc_emb_batch b
-        LEFT JOIN (
-            SELECT tool_call_id, bash_embedding FROM tool_call_embeddings WHERE {selected}
-        ) e ON e.tool_call_id = b.tool_call_id
-        WHERE e.tool_call_id IS NULL
-           OR e.bash_embedding IS DISTINCT FROM b.bash_embedding
-    """
-    _tc_emb_batch = pa.table(
-        {
-            "tool_call_id": pa.array(ids, type=pa.string()),
-            "bash_embedding": pa.array(embs, type=pa.list_(pa.float32())),
-        }
-    )
-
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
-        conn.register("_tc_emb_batch", _tc_emb_batch)
-        try:
-            conn.execute(dedup_insert, parameters)
-        finally:
-            conn.unregister("_tc_emb_batch")
-
-    with track_pending_embeds(transaction, tool_call_ids=ids):
-        transaction.call("queries:insert_tool_call_embeddings", work)
-
-
-def delete_message_embeddings(
-    transaction: TransactionCapability, message_ids: Iterable[str]
-) -> None:
-    """Delete message embedding rows in bounded batches inside `transaction`."""
-    ids = list(dict.fromkeys(message_ids))
-    if not ids:
-        return
-
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
-        for batch in batched(ids, 256):
-            pred, params = id_set_predicate("message_id", batch)
-            conn.execute(f"DELETE FROM message_embeddings WHERE {pred}", params)
-
-    with track_pending_embeds(transaction, message_ids=ids):
-        transaction.call("queries:delete_message_embeddings", work)
-
-
-def delete_tool_call_embeddings(
-    transaction: TransactionCapability, tool_call_ids: Iterable[str]
-) -> None:
-    """Delete tool-call embedding rows in bounded batches inside `transaction`."""
-    ids = list(dict.fromkeys(tool_call_ids))
-    if not ids:
-        return
-
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
-        for batch in batched(ids, 256):
-            pred, params = id_set_predicate("tool_call_id", batch)
-            conn.execute(f"DELETE FROM tool_call_embeddings WHERE {pred}", params)
-
-    with track_pending_embeds(transaction, tool_call_ids=ids):
-        transaction.call("queries:delete_tool_call_embeddings", work)
-
-
 def delete_removed_messages(transaction: TransactionCapability, message_ids: Sequence[str]) -> None:
     """Delete removed messages and their companions inside `transaction`."""
     if not message_ids:
@@ -1062,6 +943,11 @@ def delete_removed_messages(transaction: TransactionCapability, message_ids: Seq
     def work(conn: duckdb.DuckDBPyConnection) -> None:
         for batch in batched(message_ids, 256):
             owned, params = id_set_predicate("message_id", batch)
+            queue_keys, queue_params = id_set_predicate("target_id", batch)
+            conn.execute(
+                f"DELETE FROM semantic_repair_queue WHERE kind = 'message' AND {queue_keys}",
+                queue_params,
+            )
             conn.execute(f"DELETE FROM message_embeddings WHERE {owned}", params)
             conn.execute(f"DELETE FROM message_state WHERE {owned}", params)
             removed, r_params = id_set_predicate("id", batch)
@@ -1081,6 +967,11 @@ def delete_removed_tool_calls(
     def work(conn: duckdb.DuckDBPyConnection) -> None:
         for batch in batched(tool_call_ids, 256):
             owned, params = id_set_predicate("tool_call_id", batch)
+            queue_keys, queue_params = id_set_predicate("target_id", batch)
+            conn.execute(
+                f"DELETE FROM semantic_repair_queue WHERE kind = 'tool_call' AND {queue_keys}",
+                queue_params,
+            )
             conn.execute(f"DELETE FROM tool_call_embeddings WHERE {owned}", params)
             delete_tool_call_tail_facts(conn, list(batch))
             removed, r_params = id_set_predicate("id", batch)

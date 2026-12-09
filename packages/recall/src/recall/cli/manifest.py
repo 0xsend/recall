@@ -1105,12 +1105,16 @@ COMMANDS: dict[str, dict[str, Any]] = {
             "validation error. With no "
             "daemon, `--limit`/`--cursor` page the local catalog. `--fields reconciliation` "
             "projects the whole object and `--fields reconciliation.<key>` one of its keys, "
-            "e.g. `reconciliation.enrichment_ready`. See docs/reconciliation-operations.md."
+            "e.g. `reconciliation.enrichment_ready`. Page semantic repair exclusions "
+            "with `--excluded-after` and the returned "
+            "`reconciliation.semantic_repair.excluded_next`. "
+            "See docs/reconciliation-operations.md."
         ),
         "args": [],
         "options": [
             {"name": "limit", "type": "integer", "default": 10, "minimum": 1, "maximum": 256},
             {"name": "cursor", "type": "string"},
+            {"name": "excluded-after", "type": "string"},
             {"name": "fields", "type": "string"},
             {"name": "format", "type": "string", "enum": ["auto", "text", "json", "jsonl", "toon"]},
             {"name": "json", "type": "boolean", "default": False},

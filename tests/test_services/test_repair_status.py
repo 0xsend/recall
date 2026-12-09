@@ -89,7 +89,7 @@ def _stats():
 
 
 def _status(config: AppConfig):
-    status, _, _ = offline_daemon_status(config, limit=1, cursor=None)
+    status, _, _, _ = offline_daemon_status(config, limit=1, cursor=None)
     return status
 
 

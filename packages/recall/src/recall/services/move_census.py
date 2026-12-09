@@ -13,10 +13,10 @@ from typing import Any, Final
 import duckdb
 
 from recall.core.types import UNATTRIBUTED_HOST
+from recall.db.migrations import table_exists
+from recall.db.semantic_repair import CARRIED_TOOL_VECTORS_SELECT, carried_message_vectors_select
 from recall.services.moves import (
     CARRIED_CONTEXTS_SELECT,
-    CARRIED_MESSAGE_VECTORS_SELECT,
-    CARRIED_TOOL_VECTORS_SELECT,
     MovedDuplicate,
     _groups,
     _has_departed,
@@ -181,7 +181,11 @@ def _describe_pair(
         counts[table] = int(count[0])
     contexts = conn.execute(CARRIED_CONTEXTS_SELECT, [plan.successor_id, predecessor]).fetchall()
     messages = conn.execute(
-        "SELECT successor_message FROM (" + CARRIED_MESSAGE_VECTORS_SELECT + ")",
+        "SELECT successor_message FROM ("
+        + carried_message_vectors_select(
+            has_repair_queue=table_exists(conn, "semantic_repair_queue")
+        )
+        + ")",
         [plan.successor_id, predecessor],
     ).fetchall()
     tools = conn.execute(

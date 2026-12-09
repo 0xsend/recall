@@ -886,6 +886,69 @@ def test_enrichment_is_ready_with_embedding_disabled_whatever_is_unembedded(
     assert status["reconciliation"]["enrichment_ready"] is True
 
 
+def test_req_adapt_022_enrichment_waits_for_semantic_repair(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from recall.db.semantic_repair import advance_semantic_audit
+
+    monkeypatch.setattr(
+        "recall.services.embeddings.get_backend",
+        lambda config: DeterministicBackend(config.dimensions),
+    )
+    state = EmbedPhaseState(_config=server._config)
+    server._embed_state = state
+
+    async def scenario() -> None:
+        await complete_one_inventory_walk(server)
+        # Drain ordinary work before placing a companion that legacy writers left.
+        await server._writer_call(
+            lambda: server._database.call(
+                "fixture:age",
+                lambda conn: conn.execute("UPDATE session_state SET file_mtime = 1").fetchall(),
+            ),
+            "age sessions",
+        )
+        for _ in range(16):
+            if (await server._run_embed_batch(server._config, state)).drained == 0:
+                break
+
+        def plant(conn: duckdb.DuckDBPyConnection) -> None:
+            conn.execute(
+                """UPDATE message_embeddings SET content_embedding = NULL WHERE message_id = (
+                    SELECT message_id FROM message_embeddings
+                    WHERE content_embedding IS NOT NULL ORDER BY message_id LIMIT 1
+                )"""
+            )
+            conn.execute("UPDATE runtime_state SET semantic_audit_version = 0")
+
+        await server._writer_call(
+            lambda: server._database.call("fixture:gap", plant), "plant legacy gap"
+        )
+        auditing = await server._handle_daemon_status({}, None)
+        assert (auditing["embed_pending_eligible"], auditing["embed_pending_held"]) == (0, 0)
+        assert auditing["reconciliation"]["semantic_repair"]["state"] == "auditing"
+        assert auditing["reconciliation"]["enrichment_ready"] is False
+
+        def advance(lease) -> None:
+            assert advance_semantic_audit(lease)
+            assert not advance_semantic_audit(lease)
+
+        await server._writer_call(
+            lambda: server._database.run("fixture:advance", advance), "complete legacy audit"
+        )
+        repairing = await server._handle_daemon_status({}, None)
+        assert repairing["reconciliation"]["semantic_repair"]["state"] == "repairing"
+        assert repairing["reconciliation"]["semantic_repair"]["queued"] == 1
+        assert repairing["reconciliation"]["enrichment_ready"] is False
+
+        assert (await server._run_embed_batch(server._config, state)).repaired == 1
+        complete = await server._handle_daemon_status({}, None)
+        assert complete["reconciliation"]["semantic_repair"]["state"] == "complete"
+        assert complete["reconciliation"]["enrichment_ready"] is True
+
+    asyncio.run(scenario())
+
+
 async def complete_one_inventory_walk(server: RpcServer) -> None:
     task = asyncio.create_task(server._run_inventory_loop())
     try:

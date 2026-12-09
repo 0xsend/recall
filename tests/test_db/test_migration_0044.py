@@ -54,7 +54,7 @@ def test_migration_0044_backfills_claude_subagent_paths_and_keeps_identity(tmp_p
     try:
         run_pending_migrations(conn, 43)
 
-        assert get_schema_version(conn) == SCHEMA_VERSION == 45
+        assert get_schema_version(conn) == SCHEMA_VERSION == 46
         assert conn.execute(f"{LINEAGE} ORDER BY id").fetchall() == [
             ("codex", None, None, None, None),
             ("meta-only", None, None, None, None),

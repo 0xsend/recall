@@ -256,6 +256,9 @@ class EmbedPhaseState:
     _deferred_at: float = 0.0
     # Timer-loop liveness. A stalled loop and an idle loop both stop advancing
     # `last_batch_at`, so the stage it last entered is what makes a stall
+    semantic_audit_pending: bool = False
+    semantic_audit_next_at: float = 0.0
+    semantic_repair_pending: bool = False
     # diagnosable from `daemon status` alone. These fields belong to the timer:
     # the cycle count, stage, stage time and next interval describe its pacing
     # alone.
@@ -1110,7 +1113,8 @@ def _commit_prepared_embed_cycle(
     should_stop: Callable[[], bool] | None = None,
 ) -> int:
     """Publish only model work whose complete raw/context input still matches."""
-    from recall.db.queries import delete_message_embeddings, enqueue_sidecar_pending
+    from recall.db.queries import enqueue_sidecar_pending
+    from recall.db.semantic_repair import invalidate_message_embeddings
     from recall.services.indexer import _insert_session_embeddings
 
     prepared.searchable_changed = False
@@ -1173,13 +1177,20 @@ def _commit_prepared_embed_cycle(
                 if prepared.embed and item.publication == "replace"
                 else context_changed_ids
             )
-            if invalidated:
-                delete_message_embeddings(transaction, invalidated)
+            published_messages = {message.id for message in result.session.messages}
+            replaced = (
+                frozenset(invalidated) & published_messages if prepared.embed else frozenset()
+            )
+            invalidate_message_embeddings(transaction, set(invalidated) - replaced)
             enqueue_sidecar_pending(conn, "message", refreshed, "upsert")
             tools = list(_collect_tool_calls(result.session))
             if prepared.embed:
                 _insert_session_embeddings(
-                    transaction, result.session.messages, tools, mark_all=True
+                    transaction,
+                    result.session.messages,
+                    tools,
+                    mark_all=True,
+                    replace_messages=replaced,
                 )
         prepared.searchable_changed = prepared.searchable_changed or bool(refreshed)
         prepared.committed_session_ids.add(item.session.id)

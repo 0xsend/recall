@@ -933,7 +933,7 @@ def test_reconcile_unrelated_commits_and_same_cardinality_untracked_move(tmp_pat
 
         # Part 3: tracked ABA (delete + insert via Recall's tracked helpers on the same session)
         # between pages invalidates only this session's scan epoch so it cannot publish a torn 0.
-        from recall.db.queries import delete_message_embeddings
+        from recall.db.semantic_repair import invalidate_message_embeddings
 
         cursor3 = PendingReconcileState(last_completed_session_id="b-next")
         aba_done = False
@@ -947,7 +947,7 @@ def test_reconcile_unrelated_commits_and_same_cardinality_untracked_move(tmp_pat
                 )
                 if not aba_done and cursor3.session_id == "c-move" and cursor3.last_id is not None:
                     with lease.transaction("test:tracked_aba") as tx:
-                        delete_message_embeddings(tx, ["cm-000000"])
+                        invalidate_message_embeddings(tx, ["cm-000000"])
                         insert_message_embeddings(tx, [("cm-004999", [0.1, 0.2], None)])
                     aba_done = True
                 assert _stored_pending(conn)["c-move"] == (1, 0)
