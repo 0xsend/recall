@@ -83,7 +83,7 @@ from recall.core.rpc_types import (
     config_fingerprint,
     serialize_rpc_value,
 )
-from recall.core.search_budget import SEARCH_ENRICHMENT_WAIT_SECONDS
+from recall.core.search_budget import SEARCH_ENRICHMENT_WAIT_SECONDS, SEARCH_IDLE_TIMEOUT_SECONDS
 from recall.core.search_filters import normalize_search_filters
 from recall.core.socket_path import validate_socket_path
 from recall.core.source_path import SourcePath
@@ -142,6 +142,8 @@ _READ_WORKERS = 8
 _QUERY_MODEL_WORKERS = 1
 _WRITER_WORKERS = 4
 _READ_REQUEST_TIMEOUT = 30.0
+# Leave time to send a busy reply before the client's socket deadline.
+_PAUSE_WRITER_WAIT_SECONDS = SEARCH_IDLE_TIMEOUT_SECONDS - 1.0
 _SEARCH_ENRICHMENT_WAIT_SECONDS = SEARCH_ENRICHMENT_WAIT_SECONDS
 # Delay from embed-loop start to its first background cycle.
 _EMBED_FIRST_WAIT_SECONDS = 10.0
@@ -965,6 +967,7 @@ class RpcServer:
         self._raw_served_at: deque[float] = deque(maxlen=_DRAIN_RATE_SAMPLES)
         self._raw_wakeup = asyncio.Event()
         self._migration_check_needed = False
+        self._pause_generation = object()
         self._inventory_wakeup = asyncio.Event()
         self._enrichment_lock = asyncio.Lock()
         self._status_count_lock = asyncio.Lock()
@@ -3415,14 +3418,20 @@ class RpcServer:
         }
 
     async def _read_daemon_status(self, params: dict[str, Any]) -> Any:
-        if self._storage_maintenance_running() and self._storage_status_snapshot is not None:
+        from recall.services.coordinator import is_paused, reconciliation_status
+
+        storage_snapshot = self._storage_status_snapshot
+        if self._storage_maintenance_running() and storage_snapshot is not None:
             return {
-                **self._storage_status_snapshot,
+                **storage_snapshot,
+                "reconciliation": {
+                    **storage_snapshot["reconciliation"],
+                    "paused": is_paused(self._config),
+                },
                 "storage_maintenance": self._storage_progress(snapshot=True),
                 "write_admission": self._write_admission(),
             }
 
-        from recall.services.coordinator import is_paused, reconciliation_status
         from recall.services.daemon import daemon_status, fts_rebuild_backoff_status
 
         limit = int(params.get("limit", 100))
@@ -3642,7 +3651,32 @@ class RpcServer:
     ) -> dict[str, bool]:
         from recall.services.coordinator import set_paused
 
-        return {"paused": set_paused(self._config, True)}
+        generation = self._pause_generation
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PAUSE_WRITER_WAIT_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._write_lock.acquire(affects_enrichment=False)
+                if loop.time() >= deadline:
+                    self._write_lock.release()
+                    raise TimeoutError
+        except TimeoutError:
+            raise RpcError(
+                code=APP_LOCKED,
+                message="daemon busy: database writer did not drain in time. Retry daemon pause.",
+                data={"kind": "daemon_busy", "phase": "pause_writer", "retryable": True},
+            ) from None
+
+        try:
+            if generation is not self._pause_generation:
+                raise RpcError(
+                    code=APP_LOCKED,
+                    message="Reconciliation pause was superseded by resume.",
+                    data={"kind": "reconciliation_pause_superseded", "retryable": False},
+                )
+            return {"paused": set_paused(self._config, True)}
+        finally:
+            self._write_lock.release()
 
     async def _handle_daemon_resume(
         self, params: dict[str, Any], client: ClientConnection | None
@@ -3650,6 +3684,7 @@ class RpcServer:
         from recall.services.coordinator import set_paused
 
         paused = set_paused(self._config, False)
+        self._pause_generation = object()
         self._migration_check_needed = True
         self._raw_wakeup.set()
         return {"paused": paused}

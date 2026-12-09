@@ -17,6 +17,7 @@ from unittest.mock import Mock
 import duckdb
 import pytest
 from lane_harness import build_lane
+from recall.core.rpc_types import APP_LOCKED, RpcError
 from recall.core.source_path import SourcePath
 from recall.services import embed_phase
 from recall.services.embed_phase import EmbedPhaseState
@@ -84,6 +85,50 @@ def test_aborted_writer_is_rolled_back_before_the_next_job(server: RpcServer) ->
         assert await server._run_readonly(
             lambda conn: conn.execute("SELECT DISTINCT file_size FROM session_state").fetchall()
         ) == [(17,)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["busy", "superseded"])
+def test_unsuccessful_pause_leaves_no_marker(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    if not resume:
+        monkeypatch.setattr("recall.services.rpc_server._PAUSE_WRITER_WAIT_SECONDS", 0.01)
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+
+        async def request_pause() -> dict[str, bool]:
+            entered.set()
+            return await server._handle_daemon_pause({}, None)
+
+        async with asyncio.timeout(5):
+            async with server._write_lock:
+                pause = asyncio.create_task(request_pause())
+                await entered.wait()
+                if resume:
+                    assert await server._handle_daemon_resume({}, None) == {"paused": False}
+                else:
+                    with pytest.raises(RpcError) as busy:
+                        await pause
+                    assert busy.value.code == APP_LOCKED
+                    assert busy.value.data == {
+                        "kind": "daemon_busy",
+                        "phase": "pause_writer",
+                        "retryable": True,
+                    }
+            if resume:
+                with pytest.raises(RpcError) as superseded:
+                    await pause
+                assert superseded.value.code == APP_LOCKED
+                assert superseded.value.data == {
+                    "kind": "reconciliation_pause_superseded",
+                    "retryable": False,
+                }
+            status = await server._handle_daemon_status({}, None)
+            assert status["reconciliation"]["paused"] is False
+            assert await server._handle_daemon_pause({}, None) == {"paused": True}
 
     asyncio.run(scenario())
 
