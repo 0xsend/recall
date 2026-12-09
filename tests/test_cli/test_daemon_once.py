@@ -16,11 +16,13 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,6 +138,43 @@ def test_once_and_status_report_foreign_migration_backup(poll_host: Path) -> Non
     assert "Select the original installation" in status.stderr
     assert "docs/storage.md#migration-backup-recovery" in status.stderr
     assert "Next: recall daemon --once" not in status.stderr
+
+
+def test_once_migration_waits_for_keyword_sync(poll_host: Path) -> None:
+    from recall.db.connection import connect
+    from recall.db.lease import StandaloneLifetime
+    from recall.services.index_migration import begin_migration, migration_status
+
+    assert _once()[0] == 0
+    config = AppConfig.load()
+    with connect(config) as conn:
+        conn.execute("UPDATE runtime_state SET index_migration_version = 0 WHERE singleton")
+        migration = begin_migration(conn, config, observer=StandaloneLifetime())
+        assert migration.captured == migration.remaining == 1
+
+    transcript = poll_host.parent / "cc" / "proj-a" / "session1.jsonl"
+    transcript.write_text(transcript.read_text().replace('"Hello"', '"amaranthine"'))
+    sidecar_path = poll_host / "recall.fts.sqlite"
+
+    def observe() -> tuple[str, int, int, int]:
+        with _native.duckdb_connect(str(config.db_path), read_only=True) as conn:
+            status = migration_status(conn)
+        with closing(sqlite3.connect(sidecar_path)) as sidecar:
+            hits = sidecar.execute(
+                "SELECT count(*) FROM message_fts WHERE message_fts MATCH 'amaranthine'"
+            ).fetchone()
+        assert hits is not None
+        return status.phase, status.applied_version, status.completed, hits[0]
+
+    with closing(sqlite3.connect(sidecar_path)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        result = _invoke()
+        assert result.exit_code == 0, result.output
+        assert "keyword index sync deferred" in result.stderr
+        assert observe() == ("running", 0, 1, 0)
+
+    assert _once()[0] == 0
+    assert observe() == ("idle", migration.target_version, 1, 1)
 
 
 def test_once_under_an_installed_service_runs_the_cycle_without_a_daemon(poll_host: Path) -> None:

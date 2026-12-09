@@ -29,6 +29,7 @@ from recall.db.read_snapshot import SCHEMA_MISMATCH_ERRORS
 from recall.db.repair import FENCE_VERSION
 from recall.db.schema import INDEX_MIGRATION_VERSION, SCHEMA_VERSION
 from recall.db.source_files import SOURCE_PARKED_UNSUPPORTED_LIMIT, SourceCatalog
+from recall.db.source_keywords import KEYWORD_OWNERS
 from recall.parsers import all_parsers
 from recall.parsers.revision import parser_revision
 from recall.services.migration_backup import UnqualifiedBackup, access_backup, original_backup
@@ -249,7 +250,7 @@ def perform_storage_transition_owned(config: AppConfig, *, lifetime: DbLifetime)
 
     A durable attempt transition creates legitimate maintenance WAL even after
     interruption. A requested ATTACH tag alone is not proof of persisted format.
-    The owner must reopen normally and call verify_and_complete afterward.
+    The owner must reopen normally and verify the persisted format afterward.
     """
     admission = RecoveryAdmission(config, lifetime)
     with owned_connection(
@@ -369,55 +370,28 @@ def mark_captured_complete(conn: duckdb.DuckDBPyConnection, source_key: str) -> 
         raise
 
 
-def verify_and_complete(
-    conn: duckdb.DuckDBPyConnection, *, verified: bool, observer: FailureObserver
-) -> IndexMigrationStatus:
-    job = _job(conn)
-    if job["phase"] not in {"running", "verifying", "failed", "backup"}:
-        return migration_status(conn)
-    if not verified:
-        conn.execute(
-            """UPDATE index_migration_jobs
-               SET phase = 'failed', error = 'captured scope was not verified'
-               WHERE singleton"""
-        )
-        return migration_status(conn)
-    target = job["storage_target"]
-    if target is not None:
-        current = storage_version(conn)
-        if current is None or storage_upgrade_needed(current, target):
-            raise RuntimeError("persisted storage format has not been verified")
-    storage_only = target is not None and job["captured_count"] == 0
-    remaining = migration_status(conn).remaining
-    if remaining > 0 or (int(job["captured_count"]) <= 0 and not storage_only):
-        raise RuntimeError("captured scope is not complete")
-    if not _captured_catalog_current(conn):
-        raise RuntimeError("captured scope is not current")
-    conn.execute("BEGIN")
-    with rollback_on_failure(observer, "index_migration", lambda: conn.execute("ROLLBACK")):
-        if not storage_only:
-            completed_target = int(job["target_version"])
-            if completed_target <= 0:
-                raise RuntimeError("active index migration has no valid target version")
-            conn.execute(
-                """UPDATE runtime_state
-                   SET index_migration_version = GREATEST(COALESCE(index_migration_version, 0), ?)
-                   WHERE singleton""",
-                [completed_target],
-            )
-            conn.execute("DELETE FROM index_migration_scope")
-        conn.execute(
-            """UPDATE index_migration_jobs
-               SET phase = 'idle', error = NULL, completed_count = captured_count
-               WHERE singleton"""
-        )
-        conn.execute("COMMIT")
-    return migration_status(conn)
+def complete_storage_migration(conn: duckdb.DuckDBPyConnection) -> None:
+    """Finish a format-only job after the owner reopens the database."""
+    status = migration_status(conn)
+    assert status.storage_target is not None and status.captured == 0
+    if status.storage_version is None or storage_upgrade_needed(
+        status.storage_version, status.storage_target
+    ):
+        raise RuntimeError("persisted storage format has not been verified")
+    conn.execute(
+        """UPDATE index_migration_jobs
+           SET phase = 'idle', error = NULL, completed_count = 0 WHERE singleton"""
+    )
 
 
 def maybe_complete_migration(
-    conn: duckdb.DuckDBPyConnection, config: AppConfig, *, observer: FailureObserver
+    conn: duckdb.DuckDBPyConnection,
+    config: AppConfig,
+    *,
+    keyword_index_ready: bool,
+    observer: FailureObserver,
 ) -> IndexMigrationStatus:
+    """Evaluate the captured scope in the writer turn that verified keyword readiness."""
     from recall.services.coordinator import is_paused
 
     status = migration_status(conn)
@@ -431,11 +405,46 @@ def maybe_complete_migration(
         return status
     if status.remaining > 0 and _settle_limit_parked_scope(conn, observer=observer) > 0:
         status = migration_status(conn)
-    if status.remaining > 0:
+    if status.remaining > 0 or not keyword_index_ready:
         return status
     if not _captured_catalog_current(conn):
         return status
-    return verify_and_complete(conn, verified=True, observer=observer)
+    if config.fts.backend == "sqlite_sidecar" and _captured_keyword_intents_pending(conn):
+        return status
+
+    completed_target = _job(conn)["target_version"]
+    if completed_target <= 0:
+        raise RuntimeError("active index migration has no valid target version")
+    conn.execute("BEGIN")
+    with rollback_on_failure(observer, "index_migration", lambda: conn.execute("ROLLBACK")):
+        conn.execute(
+            """UPDATE runtime_state
+               SET index_migration_version = GREATEST(COALESCE(index_migration_version, 0), ?)
+               WHERE singleton""",
+            [completed_target],
+        )
+        conn.execute("DELETE FROM index_migration_scope")
+        conn.execute(
+            """UPDATE index_migration_jobs
+               SET phase = 'idle', error = NULL, completed_count = captured_count
+               WHERE singleton"""
+        )
+        conn.execute("COMMIT")
+    return migration_status(conn)
+
+
+def _captured_keyword_intents_pending(conn: duckdb.DuckDBPyConnection) -> bool:
+    row = conn.execute(
+        f"""WITH {KEYWORD_OWNERS}
+            SELECT unknown OR EXISTS (
+                SELECT 1 FROM keyword_owners owners
+                JOIN source_files files USING (session_id)
+                JOIN index_migration_scope scope USING (source_key)
+            )
+            FROM unattributed"""
+    ).fetchone()
+    assert row is not None
+    return bool(row[0])
 
 
 def rollback_migration(config: AppConfig, *, preserve: Path) -> Path:

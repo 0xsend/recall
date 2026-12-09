@@ -18,10 +18,10 @@ from recall.services.index_migration import (
     applied_version,
     begin_storage_migration,
     captured_keys,
+    complete_storage_migration,
     migration_status,
     perform_storage_transition,
     rollback_migration,
-    verify_and_complete,
 )
 
 
@@ -53,13 +53,14 @@ def test_storage_only_requires_backup_and_persisted_format(config: AppConfig) ->
     assert json.loads((backup / "manifest.json").read_text())["complete"] is True
     assert (backup / "recall.fts.sqlite").is_file()
     with pytest.raises(RuntimeError, match="persisted storage"):
-        verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
+        complete_storage_migration(conn)
     conn.close()
 
     perform_storage_transition(config)
     conn = connect(config)
     assert conn.execute("SELECT value FROM owned_marker").fetchone() == (17,)
-    status = verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
+    complete_storage_migration(conn)
+    status = migration_status(conn)
     assert status.phase == "idle"
     assert status.storage_version == "v1.2.0+"
     assert status.storage_attempt == 1

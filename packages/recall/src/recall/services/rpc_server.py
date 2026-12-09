@@ -1017,7 +1017,7 @@ class RpcServer:
         self._keyword_read_gate = KeywordRetryGate()
         self._keyword_read_failed_at = 0.0
         self._next_keyword_read_probe_at = 0.0
-        self._keyword_dirty = False
+        self._keyword_dirty = self._config.fts.backend == "duckdb" and bool(self._config.fts.fields)
         self._runtime_watch = False
         self._server: asyncio.Server | None = None
         # Resolved now so shutdown never imports. The documented upgrade flow
@@ -1788,11 +1788,15 @@ class RpcServer:
 
                 @self._database.leased_unit("commit_requested")
                 def commit_requested(lease: DbLease, prepared=prepared, config=config) -> int:
-                    committed = publish_prepared_embed_cycle_on(
-                        lease,
-                        prepared,
+                    committed = self._track_duckdb_keyword_write(
                         config,
-                        attempt_publication=self._keyword_gate.is_due,
+                        lambda: publish_prepared_embed_cycle_on(
+                            lease,
+                            prepared,
+                            config,
+                            attempt_publication=self._keyword_gate.is_due,
+                        ),
+                        searchable_changed=lambda _: prepared.searchable_changed,
                     )
                     self._record_keyword_publication(prepared.keyword_publication, config)
                     return committed
@@ -1800,8 +1804,6 @@ class RpcServer:
                 committed = await self._enrichment_writer_call(
                     commit_requested, "requested enrichment commit"
                 )
-                if prepared.searchable_changed and config.fts.backend == "duckdb":
-                    self._keyword_dirty = True
                 if prepared.committed_session_ids != prepared.generated_session_ids:
                     state.record_requested_outcome("stale-inputs")
                     raise RpcError(
@@ -3964,17 +3966,22 @@ class RpcServer:
             attempt = begin_run_on(lease, run_kind)
             started = time.monotonic()
             self._acknowledge_run_keywords(scope)
-            result = commit_prepared_raw_sources_on(
-                lease,
-                prepared,
+            result = self._track_duckdb_keyword_write(
                 config,
-                request=request,
-                run_record=RawRunRecord(attempt, scope),
-                attempt_publication=self._keyword_gate.is_due,
+                lambda: commit_prepared_raw_sources_on(
+                    lease,
+                    prepared,
+                    config,
+                    request=request,
+                    run_record=RawRunRecord(attempt, scope),
+                    attempt_publication=self._keyword_gate.is_due,
+                ),
+                searchable_changed=lambda result: result.searchable_changed,
             )
             self._record_keyword_publication(result.publication, config)
-            if result.searchable_changed and config.fts.backend == "duckdb":
-                self._keyword_dirty = True
+            lease.call(
+                "index_migration_complete", lambda conn: self._finish_index_migration(conn, config)
+            )
             duration = time.monotonic() - started
             if self._watch_metrics is not None:
                 for source in result.sources:
@@ -3988,6 +3995,40 @@ class RpcServer:
             return result
 
         return self._database.run("raw_sources_commit", commit)
+
+    def _track_duckdb_keyword_write[T](
+        self,
+        config: AppConfig,
+        write: Callable[[], T],
+        *,
+        searchable_changed: Callable[[T], bool],
+    ) -> T:
+        if config.fts.backend != "duckdb" or not config.fts.fields:
+            return write()
+        # Raw and enrichment writes can commit before a later acknowledgement
+        # fails. Only a complete result can prove that a clean index stayed current.
+        was_dirty = self._keyword_dirty
+        self._keyword_dirty = True
+        result = write()
+        self._keyword_dirty = was_dirty or searchable_changed(result)
+        return result
+
+    def _finish_index_migration(self, conn: duckdb.DuckDBPyConnection, config: AppConfig) -> None:
+        from recall.services.daemon import FtsSidecarStartupResult
+        from recall.services.index_migration import maybe_complete_migration
+
+        if config.fts.backend == "duckdb":
+            ready = not config.fts.fields or not self._keyword_dirty
+        else:
+            startup = self._fts_sidecar_startup
+            ready = (
+                isinstance(startup, FtsSidecarStartupResult)
+                and startup.enabled
+                and startup.error is None
+                and startup.bootstrap_messages_done
+                and startup.bootstrap_tool_calls_done
+            )
+        maybe_complete_migration(conn, config, keyword_index_ready=ready, observer=self._jobs)
 
     @property
     def _keyword_sync_owed(self) -> bool:
@@ -5495,10 +5536,18 @@ class RpcServer:
         from recall.db import create_fts_indexes
 
         def _do() -> None:
+            self._keyword_dirty = True
             try:
                 self._database.call(
                     "init_fts", lambda conn: create_fts_indexes(conn, fts, observer=self._jobs)
                 )
+                self._keyword_dirty = False
+                # Startup completion belongs to admission so a refused backup is recorded.
+                if reason != "startup":
+                    self._database.call(
+                        "index_migration_complete",
+                        lambda conn: self._finish_index_migration(conn, self._config),
+                    )
                 logger.debug("FTS indexes refreshed: reason=%s backend=%s", reason, fts.backend)
             except Exception as err:
                 self._recover_shared_conn(err, "init_fts")
@@ -5509,7 +5558,6 @@ class RpcServer:
                 self._jobs.start(JobLane.WRITER, "rpc:_do", _do),
                 "FTS init",
             )
-            self._keyword_dirty = False
 
     async def start(
         self,
@@ -5557,6 +5605,7 @@ class RpcServer:
         have answered and the phase it reached.
         """
         from recall.db.ownership import DatabaseOwnershipError
+        from recall.services.index_migration import migration_status
         from recall.services.self_repair import DaemonStartupRefused
 
         phase = CyclePhase.OWNERSHIP
@@ -5567,7 +5616,16 @@ class RpcServer:
             await self._require_startup_context()
             await self._prepare_owned(idle_timeout=None, watch=False)
             phase = CyclePhase.CYCLE
-            return await self._daemon_run_until_shutdown(params)
+            result = await self._daemon_run_until_shutdown(params)
+            if (
+                self._config.fts.backend == "sqlite_sidecar"
+                and self._keyword_gate.error is not None
+                and self._keyword_gate.is_due
+            ):
+                status = await self._run_readonly(migration_status)
+                if status.phase == "running" and status.remaining == 0:
+                    await self._repair_keyword_batch()
+            return result
 
         try:
             return await self._owned(cycle)
@@ -6079,7 +6137,15 @@ class RpcServer:
                         self._keyword_gate.record("published", None, ceiling_seconds=ceiling)
                     return result
 
-                return lease.call("keyword_repair", work)
+                result = lease.call("keyword_repair", work)
+                if isinstance(result, FtsSidecarStartupResult) or (
+                    isinstance(result, PendingRepair) and result.applied
+                ):
+                    lease.call(
+                        "index_migration_complete",
+                        lambda conn: self._finish_index_migration(conn, config),
+                    )
+                return result
 
             result = await self._writer_call(repair, "keyword repair", affects_enrichment=False)
             match result:
@@ -6143,7 +6209,6 @@ class RpcServer:
             begin_migration,
             begin_storage_migration,
             is_eligible,
-            maybe_complete_migration,
             migration_status,
         )
         from recall.services.unsupported_diagnostics import reopen_unsupported_parks
@@ -6182,7 +6247,7 @@ class RpcServer:
                     self._finish_storage_maintenance(cfg)
                     self._database.call(
                         "index_migration_complete",
-                        lambda conn: maybe_complete_migration(conn, cfg, observer=self._jobs),
+                        lambda conn: self._finish_index_migration(conn, cfg),
                     )
             except Exception as err:
                 self._record_maintenance_failure(err)
@@ -6221,10 +6286,10 @@ class RpcServer:
 
     def _finish_storage_maintenance(self, config: AppConfig) -> None:
         from recall.services.index_migration import (
+            complete_storage_migration,
             migration_status,
             perform_storage_transition_owned,
             require_original_backup,
-            verify_and_complete,
         )
 
         def inspect(conn):
@@ -6253,7 +6318,7 @@ class RpcServer:
             if status.storage_version is None or status.storage_eligible:
                 raise RuntimeError("persisted storage format has not been verified after reopen")
             if status.captured == 0:
-                verify_and_complete(conn, verified=True, observer=self._jobs)
+                complete_storage_migration(conn)
 
         self._database.call("storage_finish", finish)
 
@@ -6780,16 +6845,18 @@ class RpcServer:
                     cooled=cooled_now,
                     now=now,
                 )
-                publish_prepared_embed_cycle_on(
-                    lease,
-                    prepared,
+                self._track_duckdb_keyword_write(
                     config,
-                    should_stop=self._shutdown_event.is_set,
-                    attempt_publication=self._keyword_gate.is_due,
+                    lambda: publish_prepared_embed_cycle_on(
+                        lease,
+                        prepared,
+                        config,
+                        should_stop=self._shutdown_event.is_set,
+                        attempt_publication=self._keyword_gate.is_due,
+                    ),
+                    searchable_changed=lambda _: prepared.searchable_changed,
                 )
                 self._record_keyword_publication(prepared.keyword_publication, config)
-                if prepared.searchable_changed and config.fts.backend == "duckdb":
-                    self._keyword_dirty = True
                 remaining = find_eligible_pending_embeds(
                     conn,
                     config.daemon.embed_idle_session,

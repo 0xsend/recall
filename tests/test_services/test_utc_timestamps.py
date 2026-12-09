@@ -41,6 +41,7 @@ from recall.services.index_migration import (
     applied_version,
     begin_migration,
     is_eligible,
+    maybe_complete_migration,
 )
 from recall.services.indexer import _load_context_recompute_groups
 from recall.services.live import Liveness, derive_liveness, live_roster_query
@@ -554,6 +555,7 @@ def test_coordinator_v2_migration_repairs_indexed_at_atomically_and_keeps_v1_eli
         assert item is not None
         prepared = prepare_raw_sources((item,), {"codex": parser})
         commit_prepared_raw_sources(prepared, config, conn=conn)
+        maybe_complete_migration(conn, config, keyword_index_ready=True, observer=observer)
         assert applied_version(conn) == 1
         assert is_eligible(conn) is True
 
@@ -588,6 +590,7 @@ def test_coordinator_v2_migration_repairs_indexed_at_atomically_and_keeps_v1_eli
         assert item is not None
         prepared = prepare_raw_sources((item,), {"codex": parser})
         commit_prepared_raw_sources(prepared, config, conn=conn)
+        maybe_complete_migration(conn, config, keyword_index_ready=True, observer=observer)
         after_utc = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=5)
 
         assert conn.execute(

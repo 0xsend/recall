@@ -7,13 +7,14 @@ import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
 import pytest
 from lane_harness import lane_config
 from recall.core.config import AppConfig
 from recall.db import connect
+from recall.db.fts_sidecar import ensure_sidecar
 from recall.db.lease import StandaloneLifetime
 from recall.db.source_files import SourceCatalog, SourceFile, SourceSignature, source_key
 from recall.parsers.antigravity_cli import AntigravityCliParser
@@ -34,6 +35,7 @@ from recall.services.coordinator import (
 )
 from recall.services.index_migration import (
     INDEX_MIGRATION_VERSION,
+    IndexMigrationStatus,
     applied_version,
     begin_migration,
     captured_keys,
@@ -42,8 +44,10 @@ from recall.services.index_migration import (
     maybe_complete_migration,
     migration_status,
     rollback_migration,
-    verify_and_complete,
 )
+
+if TYPE_CHECKING:
+    from recall.services.rpc_server import RpcServer
 
 
 @pytest.fixture
@@ -102,6 +106,26 @@ def _desired(conn: duckdb.DuckDBPyConnection, path: Path) -> int:
 
 def _file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _complete(
+    conn: duckdb.DuckDBPyConnection, config: AppConfig, *, keyword_index_ready: bool = True
+) -> IndexMigrationStatus:
+    return maybe_complete_migration(
+        conn, config, keyword_index_ready=keyword_index_ready, observer=StandaloneLifetime()
+    )
+
+
+def _keyword_ready_server(config: AppConfig) -> RpcServer:
+    from recall.services.daemon import run_startup_fts_sidecar_sync_on
+    from recall.services.rpc_server import RpcServer
+
+    server = RpcServer(config=config)
+    outcome = server._database.run(
+        "startup_keywords", lambda lease: run_startup_fts_sidecar_sync_on(lease, config)
+    )
+    server._record_keyword_sync(outcome, config)
+    return server
 
 
 def test_fresh_database_records_current_version_and_is_not_eligible(
@@ -240,11 +264,7 @@ def test_complete_requires_verified_captured_scope(
     path = _write_transcript(tmp_path / "sessions" / "verify.jsonl")
     _seed_current(conn, path)
     begin_migration(conn, config, observer=StandaloneLifetime())
-    with pytest.raises(RuntimeError, match="captured"):
-        verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
-    assert applied_version(conn) == 0
-    failed = verify_and_complete(conn, verified=False, observer=StandaloneLifetime())
-    assert failed.phase == "failed"
+    assert _complete(conn, config).phase == "running"
     assert applied_version(conn) == 0
     mark_captured_complete(conn, source_key("claude-code", str(path)))
     conn.execute(
@@ -253,7 +273,13 @@ def test_complete_requires_verified_captured_scope(
            WHERE source_path = ?""",
         [str(path)],
     )
-    done = verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
+    assert _complete(conn, config, keyword_index_ready=False).phase == "running"
+    assert applied_version(conn) == 0
+    conn.execute("UPDATE index_migration_jobs SET phase = 'failed' WHERE singleton")
+    assert _complete(conn, config).phase == "failed"
+    assert applied_version(conn) == 0
+    begin_migration(conn, config, observer=StandaloneLifetime())
+    done = _complete(conn, config)
     assert done.phase == "idle"
     assert applied_version(conn) == INDEX_MIGRATION_VERSION
     assert is_eligible(conn) is False
@@ -272,11 +298,8 @@ def test_empty_captured_scope_cannot_complete_or_begin(
            SET phase = 'running', captured_count = 0, completed_count = 0
            WHERE singleton"""
     )
-    status = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    status = _complete(conn, config)
     assert status.phase == "running"
-    assert applied_version(conn) == 0
-    with pytest.raises(RuntimeError, match="captured"):
-        verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
     assert applied_version(conn) == 0
 
 
@@ -330,7 +353,7 @@ def test_subsequent_transcript_changes_remain_for_normal_operation(
             size=stat.st_size,
         ),
     )
-    verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
+    _complete(conn, config)
     assert is_eligible(conn) is False
     later_row = conn.execute(
         "SELECT desired_generation, committed_generation FROM source_files WHERE source_path = ?",
@@ -381,6 +404,7 @@ def _parser_for(parser_type: ParserType, path: Path) -> SessionParser:
 def _reconcile(
     parser: SessionParser, path: Path, config: AppConfig, conn: duckdb.DuckDBPyConnection
 ) -> int:
+    ensure_sidecar(config)
     item = observe_path(parser, capture_path(parser, path), conn=conn)
     prepared = prepare_raw_sources((item,), {parser.source.value: parser})
     return commit_prepared_raw_sources(prepared, config, conn=conn).changed
@@ -396,6 +420,47 @@ def _message_snapshot(conn: duckdb.DuckDBPyConnection) -> tuple[tuple[object, ..
                ORDER BY messages.session_id, messages.idx"""
         ).fetchall()
     )
+
+
+def test_only_captured_or_unattributed_keyword_intents_block_completion(
+    config: AppConfig, conn: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    captured = _install_fixture(tmp_path, "claude_code/session1.jsonl", "captured.jsonl")
+    parser = ClaudeCodeParser(roots=(captured.parent,))
+    _reconcile(parser, captured, config, conn)
+    conn.execute("UPDATE runtime_state SET index_migration_version = 0 WHERE singleton")
+    begin_migration(conn, config, observer=StandaloneLifetime())
+    _reconcile(parser, captured, config, conn)
+    later = _install_fixture(tmp_path, "claude_code/session1.jsonl", "later.jsonl")
+    _reconcile(parser, later, config, conn)
+
+    def pending_message(path: Path) -> str:
+        result = conn.execute(
+            """SELECT messages.id FROM messages JOIN source_files USING (session_id)
+               WHERE source_path = ? ORDER BY messages.idx LIMIT 1""",
+            [str(path)],
+        ).fetchone()
+        assert result is not None
+        message_id = str(result[0])
+        conn.execute(
+            "INSERT INTO fts_sidecar_pending (kind, id, op) VALUES ('message', ?, 'upsert')",
+            [message_id],
+        )
+        return message_id
+
+    captured_message = pending_message(captured)
+    unrelated_message = pending_message(later)
+    assert _complete(conn, config).applied_version == 0
+    conn.execute("DELETE FROM fts_sidecar_pending WHERE id = ?", [captured_message])
+
+    conn.execute(
+        "INSERT INTO fts_sidecar_pending (kind, id, op) VALUES ('message', 'deleted', 'delete')"
+    )
+    assert _complete(conn, config).applied_version == 0
+    conn.execute("DELETE FROM fts_sidecar_pending WHERE id = 'deleted'")
+
+    assert _complete(conn, config).applied_version == INDEX_MIGRATION_VERSION
+    assert conn.execute("SELECT id FROM fts_sidecar_pending").fetchall() == [(unrelated_message,)]
 
 
 def _tool_snapshot(conn: duckdb.DuckDBPyConnection) -> tuple[tuple[object, ...], ...]:
@@ -498,7 +563,7 @@ def test_migration_settles_history_preserving_unsupported_sources(
     assert _message_snapshot(conn) == messages
     assert _tool_snapshot(conn) == tools
     assert _backup_digest(backup) == original_backup
-    done = migration_status(conn)
+    done = _complete(conn, config)
     assert done.phase == "idle"
     assert done.remaining == 0
     assert done.completed == 1
@@ -564,7 +629,7 @@ def test_unsupported_settlement_survives_interrupt_and_resume(
         )
     )
     _reconcile(supported_parser, supported, config, conn)
-    done = migration_status(conn)
+    done = _complete(conn, config)
     assert done.phase == "idle"
     assert done.remaining == 0
     assert applied_version(conn) == INDEX_MIGRATION_VERSION
@@ -607,6 +672,7 @@ def _seed_limit_parked_migration(
         "recall.parsers.compressed.MAX_COMPRESSED_CAPTURE_BYTES", len(_CODEX_RECORD) * 2
     )
     _reconcile(rollout_parser, rollout, config, conn)
+    _complete(conn, config)
     rollout_key = source_key(rollout_parser.source.value, str(rollout))
     if leave_key_open:
         conn.execute(
@@ -670,6 +736,7 @@ def test_capture_limit_park_settles_its_captured_key(
     parked = _catalog_row(conn, rollout_parser, rollout)
     assert parked.last_error == "unsupported"
     assert parked.committed_generation < parked.desired_generation
+    _complete(conn, config)
     assert migration_status(conn).remaining == 1
     assert _session_indexed_at(conn, rollout_parser, rollout) == original_indexed_at
     rollout_key = source_key(rollout_parser.source.value, str(rollout))
@@ -688,7 +755,7 @@ def test_capture_limit_park_settles_its_captured_key(
 
     _reconcile(supported_parser, supported, config, conn)
 
-    done = migration_status(conn)
+    done = _complete(conn, config)
     assert (done.phase, done.remaining) == ("idle", 0)
     assert applied_version(conn) == INDEX_MIGRATION_VERSION
     assert _message_snapshot(conn) == messages
@@ -700,7 +767,7 @@ def test_capture_limit_park_settles_its_captured_key(
     assert isinstance(records, list) and records[0]["kind"] == "unsupported_limit"
 
 
-def test_capture_limit_park_settlement_honors_pause_backup_storage_and_direct_verify(
+def test_capture_limit_park_settlement_honors_pause_backup_and_storage(
     config: AppConfig,
     conn: duckdb.DuckDBPyConnection,
     tmp_path: Path,
@@ -727,27 +794,21 @@ def test_capture_limit_park_settlement_honors_pause_backup_storage_and_direct_ve
     )
     assert migration_status(conn).remaining == 1
 
-    # 1. Direct verify_and_complete never settles parked keys.
-    with pytest.raises(RuntimeError, match="captured scope is not complete"):
-        verify_and_complete(conn, verified=True, observer=StandaloneLifetime())
-    assert migration_status(conn).remaining == 1
-    assert applied_version(conn) == 0
-
-    # 2. Pause defers cleanly without raising or marking failed.
+    # Pause defers cleanly without raising or marking failed.
     set_paused(config, True)
-    deferred = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    deferred = _complete(conn, config)
     assert (deferred.phase, deferred.remaining) == ("running", 1)
     assert applied_version(conn) == 0
     set_paused(config, False)
 
-    # 3. Unqualified/foreign backup refuses before settlement or version advance.
+    # Unqualified/foreign backup refuses before settlement or version advance.
     original_backup = migration_status(conn).backup_path
     assert original_backup is not None
     foreign = tmp_path / "foreign-install" / "snapshots" / "backup"
     foreign.mkdir(parents=True)
     conn.execute("UPDATE index_migration_jobs SET backup_path = ? WHERE singleton", [str(foreign)])
     with pytest.raises(RuntimeError, match="backup"):
-        maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+        _complete(conn, config)
     assert migration_status(conn).remaining == 1
     assert applied_version(conn) == 0
     conn.execute(
@@ -755,15 +816,14 @@ def test_capture_limit_park_settlement_honors_pause_backup_storage_and_direct_ve
         [original_backup],
     )
 
-    # 4. Unverified storage_target defers before settlement.
+    # Unverified storage_target defers before settlement.
     conn.execute("UPDATE index_migration_jobs SET storage_target = 'v99.0.0' WHERE singleton")
-    waiting_storage = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    waiting_storage = _complete(conn, config)
     assert (waiting_storage.phase, waiting_storage.remaining) == ("running", 1)
     assert applied_version(conn) == 0
     conn.execute("UPDATE index_migration_jobs SET storage_target = NULL WHERE singleton")
 
-    # 5. Once unpaused with qualified backup and no storage pending, settles and completes.
-    done = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    done = _complete(conn, config)
     assert (done.phase, done.remaining) == ("idle", 0)
     assert applied_version(conn) == INDEX_MIGRATION_VERSION
 
@@ -815,7 +875,7 @@ def test_capture_limit_park_requires_current_parser_revision_and_active_park(
             [rollout_key],
         )
 
-    status = maybe_complete_migration(conn, config, observer=StandaloneLifetime())
+    status = _complete(conn, config)
     expected_phase = "failed" if case == "non_running_failed" else "running"
     assert (status.phase, status.remaining) == (expected_phase, 1)
     assert applied_version(conn) == 0
@@ -870,7 +930,7 @@ def test_daemon_admission_settles_stuck_limit_park_and_reopens_stale_park_on_eve
 
     # 1. Resident admission settles an already-stuck DB with zero pending raw work.
     cfg_resident, _ = build_stuck_db(tmp_path / "resident")
-    server = RpcServer(config=cfg_resident)
+    server = _keyword_ready_server(cfg_resident)
     try:
         asyncio.run(server._maybe_begin_index_migration())
         done = server._database.call("check", migration_status)
@@ -886,7 +946,7 @@ def test_daemon_admission_settles_stuck_limit_park_and_reopens_stale_park_on_eve
     # 2. Paused startup stays running; daemon_resume wakes the real poll loop to complete.
     cfg_paused, _ = build_stuck_db(tmp_path / "paused")
     set_paused(cfg_paused, True)
-    paused_server = RpcServer(config=cfg_paused)
+    paused_server = _keyword_ready_server(cfg_paused)
 
     async def paused_resume_scenario() -> None:
         poll_task = asyncio.create_task(paused_server._run_reconciliation_poll_loop())
@@ -993,7 +1053,6 @@ def test_daemon_resume_during_storage_maintenance_retains_migration_check(
     import asyncio
 
     from recall.db.connection import STORAGE_VERSION
-    from recall.services.rpc_server import RpcServer
 
     root = tmp_path / "combined-storage-resume"
     cfg = lane_config(root)
@@ -1027,7 +1086,7 @@ def test_daemon_resume_during_storage_maintenance_retains_migration_check(
         conn.close()
 
     set_paused(cfg, True)
-    server = RpcServer(config=cfg)
+    server = _keyword_ready_server(cfg)
 
     async def scenario() -> None:
         snapshot_entered = asyncio.Event()
