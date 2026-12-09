@@ -18,6 +18,7 @@ from recall.core.config import AppConfig
 from recall.core.durability import sync_directory
 from recall.core.failure_observation import FailureObserver, rollback_on_failure
 from recall.core.time import utcnow_naive
+from recall.core.transcripts import physical_leaf_spelling, plain_transcript_path, transcript_file
 from recall.db.connection import (
     STORAGE_VERSION,
     connect_existing_owned,
@@ -25,20 +26,34 @@ from recall.db.connection import (
     storage_version,
 )
 from recall.db.lease import DbLifetime, StandaloneLifetime, owned_connection
+from recall.db.mutations import execute_count
 from recall.db.read_snapshot import SCHEMA_MISMATCH_ERRORS
 from recall.db.repair import FENCE_VERSION
 from recall.db.schema import INDEX_MIGRATION_VERSION, SCHEMA_VERSION
-from recall.db.source_files import SOURCE_PARKED_UNSUPPORTED_LIMIT, SourceCatalog
+from recall.db.source_files import (
+    SOURCE_CURRENT,
+    SOURCE_PARKED_UNSUPPORTED_LIMIT,
+    SourceCatalog,
+    SourceFile,
+)
+from recall.db.source_files import (
+    source_key as catalog_key,
+)
 from recall.db.source_keywords import KEYWORD_OWNERS
-from recall.parsers import all_parsers
+from recall.parsers import SessionParser, all_parsers
+from recall.parsers.discovery import DiscoveryScope
 from recall.parsers.revision import parser_revision
 from recall.services.migration_backup import UnqualifiedBackup, access_backup, original_backup
+from recall.services.reconciler import CapturedSource, capture_source_observation
 from recall.services.recovery_admission import RecoveryAdmission, offline_file_lifetime
 from recall.services.recreation import (
     consistent_backup,
     preserve_failed_set,
     restore_consistent_backup,
 )
+
+_SPELLING_PAGE_SIZE = 256
+_PARK_PARSER_REVISION = "json_extract_string(source_files.diagnostics, '$.parser_revision')"
 
 Phase = Literal["idle", "backup", "running", "verifying", "failed"]
 
@@ -296,13 +311,20 @@ def mark_captured_complete_in_tx(
     secondary ART index. Capture-limit park settlement passes
     ``refresh_indexed_at=False`` because no content was indexed.
     """
-    result = conn.execute(
-        """UPDATE index_migration_scope SET completed = TRUE
-           WHERE source_key = ? AND completed = FALSE
-           RETURNING source_key""",
+    # A rebind can require a reparse while an earlier generation is in flight.
+    # Only a current raw acknowledgement can discharge the transferred work.
+    current_alias = f"AND (scope.source_key = files.source_key OR ({SOURCE_CURRENT}))"
+    changed = execute_count(
+        conn,
+        f"""UPDATE index_migration_scope scope SET completed = TRUE
+            FROM source_files files
+            WHERE files.source_key = ?
+              AND scope.source = files.source AND scope.source_path = files.source_path
+              AND NOT scope.completed
+              {current_alias if refresh_indexed_at else ""}""",
         [source_key],
-    ).fetchone()
-    if result is None:
+    )
+    if changed == 0:
         return
     if refresh_indexed_at:
         conn.execute(
@@ -335,17 +357,14 @@ def _settle_limit_parked_scope(
     keys = [
         str(row[0])
         for row in conn.execute(
-            f"""SELECT source_key FROM index_migration_scope
-                WHERE NOT completed AND source_key IN (
-                    SELECT source_files.source_key
-                    FROM source_files
-                    JOIN (VALUES {placeholders}) AS parser(source, revision)
-                      ON source_files.source = parser.source
-                    WHERE {SOURCE_PARKED_UNSUPPORTED_LIMIT}
-                      AND json_extract_string(source_files.diagnostics, '$.parser_revision')
-                          = parser.revision
-                )
-                ORDER BY source_key""",
+            f"""SELECT DISTINCT source_files.source_key
+                FROM index_migration_scope scope
+                JOIN source_files USING (source, source_path)
+                JOIN (VALUES {placeholders}) AS parser(source, revision)
+                  ON source_files.source = parser.source
+                WHERE NOT scope.completed AND ({SOURCE_PARKED_UNSUPPORTED_LIMIT})
+                  AND {_PARK_PARSER_REVISION} = parser.revision
+                ORDER BY source_files.source_key""",
             [value for revision in revisions for value in revision],
         ).fetchall()
     ]
@@ -357,6 +376,99 @@ def _settle_limit_parked_scope(
             mark_captured_complete_in_tx(conn, key, refresh_indexed_at=False)
         conn.execute("COMMIT")
     return len(keys)
+
+
+def _observed_spelling(
+    catalog: SourceCatalog, parser: SessionParser, scope: DiscoveryScope, path: str
+) -> SourceFile | None:
+    """Return the covering walk's observation of the same physical leaf."""
+    try:
+        original = Path(path)
+        physical = transcript_file(original)
+        corrected = physical_leaf_spelling(physical)
+        if corrected == physical:
+            return None
+        location = scope.locate(original)
+        canonical = location.path
+        if canonical != plain_transcript_path(corrected) or transcript_file(canonical) != corrected:
+            return None
+        destination = catalog.get(scope.source, str(canonical))
+        if destination is None or destination.missing:
+            return None
+        observation = capture_source_observation(
+            parser, canonical, location.root, corrected, corrected.lstat()
+        )
+        if (
+            isinstance(observation, CapturedSource)
+            and destination.signature == observation.signature
+            and physical_leaf_spelling(physical) == corrected
+        ):
+            return destination
+    except OSError:
+        # The next complete walk can retry unavailable or racing paths.
+        return None
+    return None
+
+
+def _rebind_missing_spellings(
+    conn: duckdb.DuckDBPyConnection,
+    parser: SessionParser,
+    scope: DiscoveryScope,
+    *,
+    observer: FailureObserver,
+) -> None:
+    catalog = SourceCatalog(conn, clock=_now)
+    revision = parser_revision(type(parser))
+    after_path = ""
+    while page := conn.execute(
+        """SELECT DISTINCT scope.source_path
+           FROM index_migration_scope scope
+           JOIN source_files USING (source, source_path)
+           WHERE scope.source = ? AND scope.source_path > ?
+             AND NOT scope.completed AND source_files.missing
+           ORDER BY scope.source_path LIMIT ?""",
+        [scope.source, after_path, _SPELLING_PAGE_SIZE],
+    ).fetchall():
+        after_path = str(page[-1][0])
+        for (path,) in page:
+            destination = _observed_spelling(catalog, parser, scope, path)
+            if destination is None:
+                continue
+            key = catalog_key(scope.source, destination.source_path)
+            conn.execute("BEGIN")
+            with rollback_on_failure(observer, "index_migration", lambda: conn.execute("ROLLBACK")):
+                receipt = conn.execute(
+                    f"""SELECT EXISTS (
+                            SELECT 1 FROM index_migration_scope
+                            WHERE source = ? AND source_path = ? AND completed
+                        ), EXISTS (
+                            SELECT 1 FROM index_migration_scope
+                            WHERE source = ? AND source_path = ? AND NOT completed
+                        ), (({SOURCE_PARKED_UNSUPPORTED_LIMIT}) AND {_PARK_PARSER_REVISION} = ?)
+                        FROM source_files WHERE source_key = ?""",
+                    [
+                        scope.source,
+                        destination.source_path,
+                        scope.source,
+                        destination.source_path,
+                        revision,
+                        key,
+                    ],
+                ).fetchone()
+                assert receipt is not None
+                verified, pending, park = receipt
+                conn.execute(
+                    """UPDATE index_migration_scope SET source_path = ?
+                       WHERE source = ? AND source_path = ? AND NOT completed""",
+                    [destination.source_path, scope.source, path],
+                )
+                if verified and destination.current:
+                    mark_captured_complete_in_tx(conn, key, refresh_indexed_at=False)
+                elif not pending and not park:
+                    # The binding itself records that the destination owns
+                    # this work, including when another alias binds next.
+                    catalog.force_reconcile(scope.source, destination.source_path)
+                conn.execute("COMMIT")
 
 
 def mark_captured_complete(conn: duckdb.DuckDBPyConnection, source_key: str) -> None:
@@ -390,6 +502,7 @@ def maybe_complete_migration(
     *,
     keyword_index_ready: bool,
     observer: FailureObserver,
+    inventory: tuple[SessionParser, DiscoveryScope] | None = None,
 ) -> IndexMigrationStatus:
     """Evaluate the captured scope in the writer turn that verified keyword readiness."""
     from recall.services.coordinator import is_paused
@@ -403,6 +516,9 @@ def maybe_complete_migration(
         or storage_upgrade_needed(status.storage_version, status.storage_target)
     ):
         return status
+    if status.remaining > 0 and inventory is not None:
+        _rebind_missing_spellings(conn, *inventory, observer=observer)
+        status = migration_status(conn)
     if status.remaining > 0 and _settle_limit_parked_scope(conn, observer=observer) > 0:
         status = migration_status(conn)
     if status.remaining > 0 or not keyword_index_ready:
@@ -435,11 +551,16 @@ def maybe_complete_migration(
 
 def _captured_keyword_intents_pending(conn: duckdb.DuckDBPyConnection) -> bool:
     row = conn.execute(
-        f"""WITH {KEYWORD_OWNERS}
+        f"""WITH {KEYWORD_OWNERS}, captured_sources AS (
+                SELECT source_key FROM index_migration_scope
+                UNION ALL
+                SELECT files.source_key
+                FROM index_migration_scope JOIN source_files files USING (source, source_path)
+            )
             SELECT unknown OR EXISTS (
                 SELECT 1 FROM keyword_owners owners
                 JOIN source_files files USING (session_id)
-                JOIN index_migration_scope scope USING (source_key)
+                JOIN captured_sources USING (source_key)
             )
             FROM unattributed"""
     ).fetchone()
@@ -598,7 +719,7 @@ def _captured_catalog_current(conn: duckdb.DuckDBPyConnection) -> bool:
     row = conn.execute(
         """
         SELECT COUNT(*) FROM index_migration_scope scope
-        JOIN source_files files ON files.source_key = scope.source_key
+        JOIN source_files files USING (source, source_path)
         WHERE NOT (
             files.missing
             OR files.last_error IS NOT NULL
