@@ -194,8 +194,8 @@ def pytest_configure(config: pytest.Config) -> None:
         "import os, sys\nfrom pathlib import Path\n"
         f"sys.path.insert(0, {str(ROOT)!r})\n"
         "try:\n"
-        " from tests.scheduler_fakes import isolate_scheduler_account\n"
-        f" isolate_scheduler_account(Path({str(root)!r}))\n"
+        " from tests.scheduler_bootstrap import isolate_child_scheduler_account\n"
+        f" isolate_child_scheduler_account(Path({str(root)!r}))\n"
         "except BaseException as error:\n"
         " sys.stderr.write(f'cannot isolate test scheduler: {error}\\n')\n"
         " os._exit(78)\n"
@@ -209,8 +209,8 @@ def pytest_configure(config: pytest.Config) -> None:
         script.write_text(
             f"#!{sys.executable}\nimport os, sys\n"
             f"sys.path.insert(0, {str(ROOT)!r})\n"
-            "from tests.scheduler_fakes import ArtifactScheduler\n"
-            "result = ArtifactScheduler().query([os.path.basename(sys.argv[0]), *sys.argv[1:]])\n"
+            "from tests.scheduler_artifacts import query_artifacts\n"
+            "result = query_artifacts([os.path.basename(sys.argv[0]), *sys.argv[1:]])\n"
             "sys.stdout.write(result.stdout)\nsys.stderr.write(result.stderr)\nsys.exit(result.returncode)\n"
         )
         script.chmod(0o755)
