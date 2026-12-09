@@ -5,7 +5,13 @@ where the handler uses it to mean an absent filter or a configured default.
 Unknown fields keep the method's existing policy.
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from recall.read_budget import (
+    MIN_RESPONSIVE_READ_MS,
+    RESPONSIVE_READ_MS,
+    validate_remaining_read_ms,
+)
 
 
 class Params(BaseModel):
@@ -102,7 +108,14 @@ class SchedulerParams(Params):
 
 
 class ResponsiveReadParams(Params):
-    remaining_read_ms: int = Field(default=2000, ge=1, le=2000)
+    remaining_read_ms: int = Field(
+        default=RESPONSIVE_READ_MS, ge=MIN_RESPONSIVE_READ_MS, le=RESPONSIVE_READ_MS
+    )
+
+    @field_validator("remaining_read_ms", mode="before")
+    @classmethod
+    def validate_duration(cls, value: object) -> int:
+        return validate_remaining_read_ms(value)
 
 
 class StatusParams(ResponsiveReadParams):

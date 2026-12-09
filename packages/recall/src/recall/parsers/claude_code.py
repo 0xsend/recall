@@ -108,7 +108,6 @@ _TRANSCRIPT_SUFFIX = ".jsonl"
 _AGENT_META_SUFFIX = ".meta.json"
 # Observed meta files are under 1 KiB; anything larger is not one.
 _AGENT_META_BYTES_MAX = 64 * 1024
-_FORK_CONTEXT_RECORD_TYPE = "fork-context-ref"
 
 
 def _subagent_agent_id(path: Path) -> str | None:
@@ -158,72 +157,6 @@ def _subagent_lineage(path: Path) -> SessionLineage | None:
         agent_type=agent_type if isinstance(agent_type, str) else None,
         agent_description=description if isinstance(description, str) else None,
     )
-
-
-@dataclass
-class _ParentResponse:
-    """The parent's spawning response a fork transcript repeats (REQ-PARSE-047).
-
-    A fork's first record is `fork-context-ref`, and the record after it repeats
-    the parent's response that spawned the fork. The parent transcript counts
-    that response, so every record carrying its id adds no usage here.
-    `awaiting` holds between the two records, and `opened` once any record has
-    been seen; both cross a checkpoint, since a byte offset past blank lines
-    does not mean a record was seen.
-    """
-
-    opened: bool = False
-    awaiting: bool = False
-    response_id: str | None = None
-
-    # WAIVER(each response counted exactly once across indexed sessions): a fork
-    # indexed while its parent transcript is not omits the copied response, which
-    # then counts nowhere. Holding it needs a usage ledger keyed by spawn tree and
-    # matched at rollup time, larger than this rule; the parent sits beside the
-    # fork's subagents/ directory, so it is absent only outside the configured
-    # roots. Debt: removed by a tree-scoped response ledger.
-    _STATE_KEY = "fork_parent_response"
-
-    @classmethod
-    def resume(cls, state: Mapping[str, Any], *, offset: int) -> _ParentResponse:
-        if offset == 0:
-            return cls()
-        raw = state.get(cls._STATE_KEY)
-        if (
-            not isinstance(raw, dict)
-            or set(raw) != {"opened", "awaiting", "response_id"}
-            or not isinstance(raw["opened"], bool)
-            or not isinstance(raw["awaiting"], bool)
-            or not (raw["response_id"] is None or isinstance(raw["response_id"], str))
-        ):
-            raise UnsupportedResumeState("unsupported Claude fork parent response")
-        return cls(raw["opened"], raw["awaiting"], raw["response_id"])
-
-    def state(self) -> dict[str, Any]:
-        return {
-            self._STATE_KEY: {
-                "opened": self.opened,
-                "awaiting": self.awaiting,
-                "response_id": self.response_id,
-            }
-        }
-
-    def owns(self, entry: dict[str, Any], *, fork_capable: bool) -> bool:
-        """Whether `entry`'s usage belongs to the parent transcript."""
-        response_id = first_of(entry, ("message", "id"))
-        response_id = response_id if isinstance(response_id, str) else None
-        if not self.opened:
-            self.opened = True
-            self.awaiting = fork_capable and entry.get("type") == _FORK_CONTEXT_RECORD_TYPE
-            return False
-        if self.awaiting:
-            self.awaiting = False
-            self.response_id = response_id
-        return self.repeats(response_id)
-
-    def repeats(self, response_id: object) -> bool:
-        """Whether `response_id` names the copied parent response."""
-        return isinstance(response_id, str) and response_id == self.response_id
 
 
 def _first_admitted_counter(entry: dict[str, Any], *paths: str | tuple[str, ...]) -> int | None:
@@ -351,11 +284,9 @@ class ClaudeCodeParser:
         state = read_resume_state(
             resume_state,
             offset=offset,
-            supported=frozenset({"usage_scope", "fork_parent_response", _CONVERSATION_IDENTITY}),
+            supported=frozenset({"usage_scope", _CONVERSATION_IDENTITY}),
         )
         scope_token = _usage_scope(state, offset=offset)
-        parent_response = _ParentResponse.resume(state, offset=offset)
-        fork_capable = _subagent_agent_id(path) is not None
         usage = _ResponseUsage()
         metadata = read_resume_metadata(state, offset=offset)
         has_conversation_identity = read_resume_flag(
@@ -388,7 +319,6 @@ class ClaudeCodeParser:
                     adapter_state={
                         "usage_scope": {"format": 1, "token": scope_token},
                         _CONVERSATION_IDENTITY: has_conversation_identity,
-                        **parent_response.state(),
                     },
                     parser_revision=parser_revision(type(self)),
                     resumable=_resumable(),
@@ -407,7 +337,6 @@ class ClaudeCodeParser:
                 )
             ):
                 record_type = entry.get("type")
-                owned_by_parent = parent_response.owns(entry, fork_capable=fork_capable)
                 if record_type == "session-owner":
                     # Ownership metadata cannot establish conversation identity
                     # or contribute any session, usage or conversation fields.
@@ -457,8 +386,7 @@ class ClaudeCodeParser:
                 if metadata.source_session_id is None:
                     metadata.source_session_id = candidate_session_id
 
-                if not owned_by_parent:
-                    usage.add(entry)
+                usage.add(entry)
 
                 # -- Subagent progress: extract nested messages with agent_id --
                 # Progress entries have a top-level `message` key containing
@@ -488,8 +416,7 @@ class ClaudeCodeParser:
                                 else max(metadata.ended_at, progress_ts)
                             )
 
-                        if not parent_response.repeats(nested_payload.get("id")):
-                            usage.add({"message": nested_payload})
+                        usage.add({"message": nested_payload})
 
                         message, message_tool_results = _parse_message(
                             message_payload=nested_payload,

@@ -20,6 +20,7 @@ _NULL_TEXT = "CAST(NULL AS TEXT)"
 class LineageSql:
     """Expressions over the `s` alias of `sessions` (joined to `ss`, its `session_state`)."""
 
+    available: bool
     root: str
     agent_id: str
     agent_type: str
@@ -57,13 +58,18 @@ class LineageSql:
 
 
 _STORED = LineageSql(
+    available=True,
     root="s.root_source_session_id",
     agent_id="s.agent_id",
     agent_type="s.agent_type",
     agent_description="s.agent_description",
 )
 _ABSENT = LineageSql(
-    root=_NULL_TEXT, agent_id=_NULL_TEXT, agent_type=_NULL_TEXT, agent_description=_NULL_TEXT
+    available=False,
+    root=_NULL_TEXT,
+    agent_id=_NULL_TEXT,
+    agent_type=_NULL_TEXT,
+    agent_description=_NULL_TEXT,
 )
 
 

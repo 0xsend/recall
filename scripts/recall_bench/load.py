@@ -27,7 +27,7 @@ from pathlib import PurePosixPath
 
 from .cli import Command, start_cli
 from .evidence import JobFailed, JobIncomplete
-from .fs import NewTree
+from .fs import NewTree, Refused
 from .isolation import Build, RunDir
 from .samplers import Sample, sample
 from .supervisor import Child, Deadline, Supervisor
@@ -41,6 +41,7 @@ CHECK_SECONDS = 1.0
 SAMPLE_SECONDS = 1.0
 CALL_TIMEOUT_SECONDS = 60.0
 OUTPUT_TAIL_BYTES = 2000
+DRAIN_PAGE_MAX = 4096
 
 # A caller's next command, or None when it has no more.
 Next = Callable[[], Command | None]
@@ -71,6 +72,38 @@ class Call:
             "status": self.status,
             "error": self.error,
         }
+
+
+class LiveDrainObserver:
+    """Continue live pages until exhaustion, then start a fresh traversal."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._first_command = Command.live(limit)
+        self._next_command = self._first_command
+        self.seen: set[str] = set()
+
+    def next_command(self) -> Command:
+        return self._next_command
+
+    def observe(self, call: Call) -> None:
+        if not call.succeeded or call.document is None:
+            raise JobFailed("drain_call", "live drain observation failed", error=call.error)
+        if "next_cursor" not in call.document:
+            raise JobFailed("drain_page", "live drain response omitted next_cursor")
+        cursor = call.document["next_cursor"]
+        if cursor is None:
+            self._next_command = self._first_command
+            self.seen.clear()
+            return
+        if not isinstance(cursor, str) or cursor in self.seen or len(self.seen) >= DRAIN_PAGE_MAX:
+            raise JobFailed("drain_page", "live drain continuation is invalid or exhausted")
+        try:
+            next_command = Command.live(self.limit, cursor=cursor)
+        except (Refused, UnicodeEncodeError):
+            raise JobFailed("drain_page", "live drain continuation is invalid") from None
+        self.seen.add(cursor)
+        self._next_command = next_command
 
 
 @dataclass(frozen=True)

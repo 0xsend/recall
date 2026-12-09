@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
@@ -14,7 +13,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Never
+from typing import TYPE_CHECKING, Any, Never
 
 import typer
 
@@ -28,6 +27,7 @@ from recall.cli.contract import (
     is_explicit_source,
     parse_fields,
     parse_params,
+    projection_fields,
     render_cta_hints,
     render_dry_run,
     require_confirmation,
@@ -51,7 +51,6 @@ from recall.cli.cta import (
     cta_for_daemon_stop,
     cta_for_daemon_uninstall,
 )
-from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import (
     DaemonAnswerLostError,
     DaemonUnreachableError,
@@ -67,12 +66,16 @@ from recall.core.entrypoint import (
     capture_startup_outcome,
     spawn_detached_recall,
 )
-from recall.core.poll_reads import PollRead, PollSnapshot, PollSnapshotSelected
+from recall.core.poll_snapshot import PollSnapshot, PollSnapshotSelected
+from recall.core.read_scope import current_invocation
 from recall.core.rpc_types import RpcConnectionError, serialize_rpc_value
 from recall.core.schema_version import UNFENCED_SCHEMA_REMEDY, SchemaTooNewError
 from recall.core.semantic_repair import RepairKey, SemanticRepairStatus
 from recall.core.types import SOURCE_HELP, parse_scheduler_kind
 from recall.read_budget import ReadBudget
+
+if TYPE_CHECKING:
+    from recall.core.poll_reads import PollRead
 
 logger = logging.getLogger("recall.cli.daemon")
 
@@ -552,7 +555,7 @@ def command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon"),
+                allowed_fields=projection_fields("daemon", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -591,6 +594,7 @@ def _run_one_cycle(params: dict[str, object], *, verbose: bool) -> Any:
     database runs the cycle, so `--once` never forks a daemon and never opens
     the database beside one (REQ-DAEMON-089).
     """
+    import asyncio
     from dataclasses import replace
 
     from recall.db.connection import check_database_schema
@@ -885,7 +889,7 @@ def start_command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon start"),
+                allowed_fields=projection_fields("daemon start", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -1003,7 +1007,7 @@ def stop_command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon stop"),
+                allowed_fields=projection_fields("daemon stop", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -1095,7 +1099,7 @@ def restart_command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon restart"),
+                allowed_fields=projection_fields("daemon restart", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -1342,7 +1346,7 @@ def install_command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon install"),
+                allowed_fields=projection_fields("daemon install", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -1452,7 +1456,7 @@ def uninstall_command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon uninstall"),
+                allowed_fields=projection_fields("daemon uninstall", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -1569,7 +1573,7 @@ def status_command(
         page_requested = (
             is_explicit_source(ctx, "limit") or "limit" in payload or cursor is not None
         )
-        config = AppConfig.load()
+        config = current_invocation().local_config()
         # Only absence-class failures permit an owned offline snapshot.
         try:
             status = rpc_call_or_error("recall.daemon_status", rpc_params, auto_fork=False)
@@ -1648,7 +1652,7 @@ def status_command(
                 output_format=output_format,
                 include_cta=cta,
                 fields=fields_value,
-                allowed_fields=output_fields_for("daemon status"),
+                allowed_fields=projection_fields("daemon status", fields_value),
             )
         except CliError as err:
             emit_error(err, output_format=output_format)
@@ -1683,8 +1687,6 @@ def _migration_backup_refused(status: dict[str, Any]) -> bool:
 
 def _scope_rpc_service_status(status: dict[str, Any], config: AppConfig) -> dict[str, Any]:
     """Scope the daemon's cached measurement to this caller using the same socket."""
-    from recall.services.daemon import configured_daemon_command, describe_storage_mismatch
-
     data_dir = status.get("service_data_dir")
     db_path = status.get("service_db_path")
     lock_path = status.get("service_lock_path")
@@ -1699,6 +1701,8 @@ def _scope_rpc_service_status(status: dict[str, Any], config: AppConfig) -> dict
     selected = config.storage_paths.resolved()
     if storage == selected:
         return status
+    from recall.services.daemon import configured_daemon_command, describe_storage_mismatch
+
     return {
         **status,
         "installed": False,
@@ -1744,7 +1748,7 @@ def _set_reconciliation_pause(
         validate_structured_fields(
             output_format=output_format,
             fields=fields_value,
-            allowed_fields=output_fields_for(f"daemon {action}"),
+            allowed_fields=projection_fields(f"daemon {action}", fields_value),
         )
         result = rpc_call_or_error(f"recall.daemon_{action}", {}, auto_fork=False)
         if not isinstance(result, dict) or result.get("paused") is not paused:
@@ -1836,7 +1840,7 @@ def migrate_storage_command(
         validate_structured_fields(
             output_format=output_format,
             fields=fields_value,
-            allowed_fields=output_fields_for("daemon migrate-storage"),
+            allowed_fields=projection_fields("daemon migrate-storage", fields_value),
         )
         deadline = time.monotonic() + timeout
         request: dict[str, Any] = {"dry_run": dry_run}
@@ -2538,7 +2542,9 @@ def _print_daemon_status_text(
             for path in live_session_paths:
                 typer.echo(f"  {path}")
 
-    notice = _render_status_notice_from_status(s, interval_seconds=AppConfig.load().daemon.interval)
+    notice = _render_status_notice_from_status(
+        s, interval_seconds=current_invocation().local_config().daemon.interval
+    )
     if notice:
         # Human-only advisory belongs on stderr (REQ-CLI-012), keeping stdout for
         # the status report itself and matching search/list/stats.

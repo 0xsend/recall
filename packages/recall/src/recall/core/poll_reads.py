@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from recall.core.config import AppConfig
+from recall.core.poll_snapshot import PollSnapshot as PollSnapshot
+from recall.core.poll_snapshot import PollSnapshotSelected as PollSnapshotSelected
 from recall.core.rpc_params import (
     BashStatsParams,
     ListBySessionParams,
@@ -114,19 +113,3 @@ def poll_read_request(method: str, params: dict[str, Any]) -> PollRead | None:
     if isinstance(request, ShowRead) and request.params.fresh:
         return None
     return request
-
-
-@dataclass
-class PollSnapshotSelected(Exception):
-    """Pre-submission admission bound to the discovered service and database scope."""
-
-    config: AppConfig
-    request: PollRead
-    service_name: str
-
-
-@dataclass(frozen=True)
-class PollSnapshot:
-    data: Any
-    last_successful_at: datetime | None
-    coverage: dict[str, Any] | None

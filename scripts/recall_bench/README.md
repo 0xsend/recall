@@ -198,9 +198,10 @@ bench compare --before <prepared-template> --after <prepared-template> \
   --output <new-directory> [--memory-limit <bytes>]
 ```
 
-A backup is a flat directory of regular single-link files. Compare and pairs require
-`recall.duckdb`; its adjacent WAL is included when present. `prepare` can also
-copy other backup files without interpreting them. Both comparison inputs must
+A backup holds regular single-link files. Compare and pairs require
+`recall.duckdb`; its adjacent WAL is included when present. `prepare` copies
+other top-level files and preserves `repair-oracles/<reference>/<file>` records
+without interpreting them. Both comparison inputs must
 verify against a manifest written by `prepare`. Missing database payloads are
 refused before output creation. For a completed
 run, first prepare a template from an owned flat snapshot of its database, WAL

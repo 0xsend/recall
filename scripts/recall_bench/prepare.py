@@ -15,7 +15,6 @@ from .isolation import (
     MANIFEST_NAME,
     PAYLOAD_DIR,
     POOL_DIR,
-    RESERVED_PAYLOAD_NAMES,
     SOURCES,
     USAGE_LOG_NAME,
     FileRecord,
@@ -28,6 +27,7 @@ from .isolation import (
     Template,
     open_entry,
     open_parent,
+    payload_layout_error,
     scan,
 )
 
@@ -80,14 +80,14 @@ class Source:
 
 def _backup(root: Directory) -> Source:
     inventory = scan("--backup", root)
-    if inventory.directories:
-        nested = min(inventory.directories)
-        raise Refused("--backup", root.path / nested, "backup payload must be flat files")
     if not inventory.files:
         raise Refused("--backup", root.path, "holds no files")
+    for relative in inventory.directories:
+        if reason := payload_layout_error(relative, is_directory=True):
+            raise Refused("--backup", root.path / relative, reason)
     for relative in inventory.files:
-        if relative.name in RESERVED_PAYLOAD_NAMES:
-            raise Refused("--backup", root.path / relative, "name is reserved in a run directory")
+        if reason := payload_layout_error(relative, is_directory=False):
+            raise Refused("--backup", root.path / relative, reason)
     return Source("--backup", root, PurePosixPath(PAYLOAD_DIR), inventory)
 
 
@@ -136,13 +136,12 @@ def build_template(
 ) -> Manifest:
     """Create the template, or leave nothing behind."""
     sources = [_backup(backup)] + ([_pool(pool)] if pool is not None else [])
-    directories = [PAYLOAD_DIR]
-    if pool is not None:
-        pool_directories = sources[1].inventory.directories
-        directories += [
-            POOL_DIR,
-            *sorted(str(PurePosixPath(POOL_DIR) / path) for path in pool_directories),
-        ]
+    directories: list[str] = []
+    for source in sources:
+        directories.append(str(source.prefix))
+        directories.extend(
+            sorted(str(source.prefix / path) for path in source.inventory.directories)
+        )
     usage_signature = Signature.of(usage.status) if usage is not None else None
     with target.create() as tree:
         for name in sorted(directories, key=lambda name: PurePosixPath(name).parts):
