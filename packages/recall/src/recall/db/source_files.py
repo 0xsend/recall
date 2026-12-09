@@ -150,6 +150,7 @@ class SourceProgress:
     last_serviced_seq: int
     last_error: str | None
     current: bool
+    capture_limit_parked: bool
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,7 @@ class PresentSource:
 
     identity: tuple[object, ...]
     current: bool
+    capture_limit_parked: bool
     keywords: KeywordMembership
 
 
@@ -462,7 +464,8 @@ class SourceCatalog:
             raise ValueError("progress batch must contain 1..256 sources")
         rows = self._conn.execute(
             f"""SELECT source, source_path, desired_generation, committed_generation,
-                       last_serviced_seq, last_error, ({SOURCE_CURRENT})
+                       last_serviced_seq, last_error, ({SOURCE_CURRENT}),
+                       ({SOURCE_PARKED_UNSUPPORTED_LIMIT})
                 FROM source_files WHERE source_key IN (SELECT UNNEST(?))""",
             [[source_key(source, path) for source, path in keys]],
         ).fetchall()
@@ -692,8 +695,10 @@ class SourceCatalog:
         assert row is not None
         return int(row[0])
 
-    def root_census(self, source: str, root_path: str) -> RootCensus:
-        """Read identity, currency and keyword obligations once per walked root."""
+    def root_census(
+        self, source: str, root_path: str, *, respect_capture_limit_parks: bool = False
+    ) -> RootCensus:
+        """Read identity, currency, parks and keyword obligations once per walked root."""
         rows = self._conn.execute(
             f"""WITH {KEYWORD_OWNERS}
             SELECT sf.source_path, sf.dev, sf.inode, sf.ctime_ns, sf.mtime_ns, sf.size,
@@ -701,7 +706,8 @@ class SourceCatalog:
                    ({SOURCE_CURRENT}) AS current,
                    s.id IS NOT NULL AS bound,
                    EXISTS(SELECT 1 FROM keyword_owners k WHERE k.session_id=s.id) AS pending,
-                   unattributed.unknown
+                   unattributed.unknown,
+                   ({SOURCE_PARKED_UNSUPPORTED_LIMIT}) AS capture_limit_parked
             FROM source_files sf
             LEFT JOIN sessions s ON s.id=sf.session_id
             RIGHT JOIN unattributed ON sf.source=? AND sf.root_path=? AND NOT sf.missing""",
@@ -710,13 +716,15 @@ class SourceCatalog:
         assert rows, "root census lost its global keyword obligation"
         entries = {
             str(row[0]): PresentSource(
-                tuple(row[1:8]),
-                bool(row[8]),
-                keyword_membership(
+                identity=tuple(row[1:8]),
+                current=bool(row[8]),
+                capture_limit_parked=bool(row[12]),
+                keywords=keyword_membership(
                     SourcePath(source, str(row[0])),
                     bound=bool(row[9]),
                     pending=bool(row[10]),
                     unknown=bool(row[11]),
+                    requires_session=not (respect_capture_limit_parks and row[12]),
                 ),
             )
             for row in rows

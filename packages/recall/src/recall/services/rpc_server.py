@@ -802,6 +802,7 @@ class _FreshTarget:
 class _ObservedSource:
     progress: SourceProgress
     keywords: KeywordMembership
+    needs_raw_service: bool
 
 
 @dataclass
@@ -2541,7 +2542,9 @@ class RpcServer:
                 # One read per root, taken before any batch of it is compared.
                 census = await self._run_readonly(
                     lambda conn, source=event.parser.source.value, root=str(event.root): (
-                        SourceCatalog(conn, clock=time.time).root_census(source, root)
+                        SourceCatalog(conn, clock=time.time).root_census(
+                            source, root, respect_capture_limit_parks=scope is None
+                        )
                     )
                 )
                 present = census.entries
@@ -2588,7 +2591,7 @@ class RpcServer:
                 if (
                     not forces_work
                     and known is not None
-                    and known.current
+                    and (known.current or (scope is None and known.capture_limit_parked))
                     and is_observed(captured, present)
                 ):
                     # The whole corpus, on a pass where nothing changed. One
@@ -2625,7 +2628,11 @@ class RpcServer:
                     await self._serve_with_keepalive(
                         self.index_session_now(
                             Path(captured.source_path),
-                            source=captured.source,
+                            request=RawIndexRequest(
+                                config=None,
+                                parser=event.parser,
+                                respect_capture_limit_parks=True,
+                            ),
                             completion_scope=completion_scope,
                         ),
                         lambda path=captured.source_path: send_frame("serving", path=path),
@@ -4105,6 +4112,19 @@ class RpcServer:
             # option-bearing waiter admitted while this one was suspended.
             while (preceding := self._fresh_jobs.get(keys[0])) is not None:
                 await self._await_shared_conn_work(preceding, "preceding fresh request")
+        else:
+            # A live refresh must still be able to retry a park that a daemon
+            # cycle treated as already serviced.
+            while respecting_parks := tuple(
+                self._fresh_jobs[key]
+                for key in keys
+                if (active := self._raw_requests.get(key)) is not None
+                and active.respect_capture_limit_parks
+            ):
+                await self._await_shared_conn_work(
+                    asyncio.gather(*respecting_parks, return_exceptions=True),
+                    "preceding daemon cycle source request",
+                )
         owned = tuple(key for key in keys if key not in self._fresh_jobs)
         if len(self._fresh_jobs) + len(owned) > READY_LIMIT:
             raise RpcError(code=APP_LOCKED, message="fresh request capacity reached; retry later")
@@ -4231,17 +4251,31 @@ class RpcServer:
                 if request is not None and request.full:
                     catalog.force_reconcile_batch(keys)
                 progress = catalog.progress(keys)
-                pending = tuple(key for key, item in progress.items() if not item.current)
-                if pending:
-                    catalog.retry_now_batch(pending)
+                # Another writer turn may have parked the file after inventory
+                # read its census. Use the park after merging this observation.
+                accepted_parks = frozenset(
+                    SourcePath(item.source, item.source_path)
+                    for item in progress.values()
+                    if request is not None
+                    and request.respect_capture_limit_parks
+                    and item.capture_limit_parked
+                )
                 memberships = {
                     member.path: member
-                    for member in SourceSelection(tuple(valid)).inspect_on(transaction)
+                    for member in SourceSelection(
+                        tuple(valid), binding_optional=accepted_parks
+                    ).inspect_on(transaction)
                 }
-                for key, item in valid.items():
-                    results[key] = _ObservedSource(
-                        progress[item.source, item.source_path], memberships[key]
-                    )
+                pending = []
+                for path in valid:
+                    key = path.source, path.path
+                    item = progress[key]
+                    needs_raw_service = not item.current and path not in accepted_parks
+                    results[path] = _ObservedSource(item, memberships[path], needs_raw_service)
+                    if needs_raw_service:
+                        pending.append(key)
+                if pending:
+                    catalog.retry_now_batch(pending)
             if request is not None:
                 request.changed = bool(pending)
             return results
@@ -4261,7 +4295,9 @@ class RpcServer:
         from recall.services.coordinator import SettledGeneration, UnsettledGeneration, is_paused
 
         try:
-            cfg = request.config if request else self._load_runtime_config()
+            cfg = request.config if request is not None else None
+            if cfg is None:
+                cfg = self._load_runtime_config()
             if is_paused(cfg) or self._shutdown_event.is_set():
                 return
             epoch = self._database_epoch
@@ -4278,8 +4314,8 @@ class RpcServer:
                     return
                 if runtime is not None:
                     runtime.settle(path.path, observed_from)
-                if item.current or not await_service:
-                    if not item.current:
+                if not observation.needs_raw_service or not await_service:
+                    if observation.needs_raw_service:
                         receipt = UnsettledGeneration(
                             path,
                             item.desired_generation,
@@ -4456,7 +4492,8 @@ class RpcServer:
                 )
                 request = self._raw_requests.get(SourcePath(item.source, item.source_path))
                 if request is not None:
-                    config = request.config
+                    if request.config is not None:
+                        config = request.config
                     parsers[item.source] = request.parser
             try:
                 prepared = await self._await_shared_conn_work(

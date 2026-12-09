@@ -162,6 +162,60 @@ def test_once_under_an_installed_service_runs_the_cycle_without_a_daemon(poll_ho
     assert _runtime(poll_host) == (1, "daemon-once")
 
 
+def test_once_skips_unchanged_capture_limit_park(
+    poll_host: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from recall.parsers import compressed
+
+    config = poll_host.parent / "config.toml"
+    codex = poll_host.parent / "codex"
+    codex.mkdir()
+    config.write_text(
+        config.read_text().replace(
+            "[sources.codex]\nroots = []", f"[sources.codex]\nroots = {json.dumps([str(codex)])}"
+        )
+    )
+    assert _once()[0] == 0
+
+    record = b'{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}\n'
+    rollout = codex / "rollout-2026-08-18T09-39-00-0001.jsonl.zst"
+    monkeypatch.setattr(compressed, "MAX_COMPRESSED_CAPTURE_BYTES", len(record) * 2)
+    rollout.write_bytes(compressed.zstd.compress(record * 10))
+    assert _once()[0] == 0
+
+    with _native.duckdb_connect(str(poll_host / "recall.duckdb"), read_only=True) as conn:
+        failed = conn.execute(
+            "SELECT last_successful_at, last_failure_at, last_failure_message FROM runtime_state"
+        ).fetchone()
+        park = conn.execute(
+            "SELECT last_serviced_seq, committed_generation "
+            "FROM source_files WHERE source = 'codex'"
+        ).fetchone()
+    assert failed is not None
+    assert failed[0] is not None
+    assert failed[1] is not None
+    assert failed[2] == "compressed rollout decoded content exceeds 96 MiB"
+    assert park is not None
+    assert park[1] == 0
+
+    exit_code, payload = _once()
+    assert exit_code == 0, payload
+
+    with _native.duckdb_connect(str(poll_host / "recall.duckdb"), read_only=True) as conn:
+        recovered = conn.execute(
+            "SELECT last_successful_at, last_failure_at, last_failure_message FROM runtime_state"
+        ).fetchone()
+        still_parked = conn.execute(
+            """SELECT last_serviced_seq, committed_generation FROM source_files
+               WHERE source = 'codex' AND last_error = 'unsupported'"""
+        ).fetchone()
+    assert recovered is not None
+    assert recovered[0] > failed[0]
+    assert recovered[1:] == (None, None)
+    assert payload["index_summary"]["skipped"] == 2
+    assert still_parked == park
+
+
 @pytest.fixture
 def resident_daemon(poll_host: Path) -> Iterator[threading.Thread]:
     from recall.services.rpc_server import start_server_blocking

@@ -391,10 +391,11 @@ class IndexRequestScope:
 class RawIndexRequest:
     """Per-path options and results owned by a bounded shared-queue request."""
 
-    config: AppConfig
+    config: AppConfig | None
     parser: SessionParser
     full: bool = False
     host: str | None = None
+    respect_capture_limit_parks: bool = False
     changed: bool = False
     context: _ContextCounters = field(default_factory=_ContextCounters)
 
