@@ -1020,6 +1020,75 @@ def test_acknowledged_pause_keeps_a_generated_semantic_repair_queued(
     asyncio.run(scenario())
 
 
+def test_repair_failure_backs_off_while_ordinary_embedding_continues(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from recall.db.semantic_repair import insert_message_embeddings
+    from recall.services import embeddings
+
+    generate = embeddings.generate_semantic_repairs
+    failed_attempts = 0
+    fail = True
+
+    def generate_repair(*args):
+        nonlocal failed_attempts
+        if fail:
+            failed_attempts += 1
+            raise RuntimeError("injected repair input failure")
+        return generate(*args)
+
+    monkeypatch.setattr(embeddings, "generate_semantic_repairs", generate_repair)
+    state = EmbedPhaseState(_config=server._config)
+    server._embed_state = state
+
+    @server._database.leased_unit("seed repair")
+    def seed(lease):
+        target = lease.call(
+            "target",
+            lambda conn: conn.execute(
+                "SELECT message_id FROM message_state WHERE content <> '' LIMIT 1"
+            ).fetchone(),
+        )
+        assert target is not None
+        with lease.transaction("seed gap") as tx:
+            insert_message_embeddings(tx, [(target[0], None, None)])
+
+    async def scenario() -> None:
+        nonlocal fail
+        await server._writer_call(seed, "seed repair")
+        assert (await server._run_embed_batch(server._config, state)).drained > 0
+        await server._run_embed_batch(server._config, state)
+        assert failed_attempts == 1
+        reconciliation = (await server._handle_daemon_status({}, None))["reconciliation"]
+        assert reconciliation["semantic_repair"]["queued"] == 1
+        assert reconciliation["enrichment_ready"] is False
+        assert "injected repair input failure" in reconciliation["enrichment_error"]
+
+        fail = False
+        state.semantic_repair_retry_at = 0.0
+        writer_call = server._enrichment_writer_call
+
+        async def pause_before_selection(work, label, *, affects_enrichment=True):
+            if label == "semantic repair snapshot":
+                await server._handle_daemon_pause({}, None)
+            return await writer_call(work, label, affects_enrichment=affects_enrichment)
+
+        with monkeypatch.context() as race:
+            race.setattr(server, "_enrichment_writer_call", pause_before_selection)
+            assert (await server._run_embed_batch(server._config, state)).repaired == 0
+        paused = (await server._handle_daemon_status({}, None))["reconciliation"]
+        assert paused["paused"] is True
+        assert paused["enrichment_error"] == reconciliation["enrichment_error"]
+        await server._handle_daemon_resume({}, None)
+
+        assert (await server._run_embed_batch(server._config, state)).repaired == 1
+        reconciliation = (await server._handle_daemon_status({}, None))["reconciliation"]
+        assert reconciliation["semantic_repair"]["queued"] == 0
+        assert reconciliation["enrichment_error"] is None
+
+    asyncio.run(scenario())
+
+
 async def complete_one_inventory_walk(server: RpcServer) -> None:
     task = asyncio.create_task(server._run_inventory_loop())
     try:

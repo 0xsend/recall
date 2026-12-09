@@ -174,8 +174,11 @@ complete, the repair queue has no admissible work, and no embed error is set
 `reconciliation.semantic_repair` reports audit progress and repair counts.
 `auditing` means a schema upgrade is still checking stored companions.
 `repairing` means admissible gaps remain after the audit. Repair fills missing
-vectors using stored context and preserves any existing sibling vector. Run
-`recall daemon --once --embed` to process queued repairs immediately.
+vectors using stored context and preserves any existing sibling vector.
+`recall daemon --once --embed` runs one bounded repair cycle on demand. After
+a recoverable repair error, ordinary enrichment continues and semantic repair
+retries after `embed_backoff`. `reconciliation.enrichment_error` shows the
+ordinary enrichment error when present, or the current semantic repair error.
 `complete` permits readiness even when oversized inputs are excluded. The
 status response returns the first eight exclusions and their reasons, and
 `excluded_next` continues the list. Pass that value to

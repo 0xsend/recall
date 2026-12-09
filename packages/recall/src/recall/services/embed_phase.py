@@ -254,11 +254,13 @@ class EmbedPhaseState:
     # only checkable against the host beside its own timestamp.
     _deferred_reason: str | None = None
     _deferred_at: float = 0.0
-    # Timer-loop liveness. A stalled loop and an idle loop both stop advancing
-    # `last_batch_at`, so the stage it last entered is what makes a stall
     semantic_audit_pending: bool = False
     semantic_audit_next_at: float = 0.0
     semantic_repair_pending: bool = False
+    semantic_repair_retry_at: float = 0.0
+    semantic_repair_error: str | None = None
+    # Timer-loop liveness. A stalled loop and an idle loop both stop advancing
+    # `last_batch_at`, so the stage it last entered is what makes a stall
     # diagnosable from `daemon status` alone. These fields belong to the timer:
     # the cycle count, stage, stage time and next interval describe its pacing
     # alone.
@@ -290,6 +292,10 @@ class EmbedPhaseState:
     _cooldown_lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
+
+    @property
+    def reported_error(self) -> str | None:
+        return self.last_error or self.semantic_repair_error
 
     @property
     def deferred_reason(self) -> str | None:

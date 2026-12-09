@@ -3543,7 +3543,7 @@ class RpcServer:
                     "embed_requested_stage_at": es.requested_stage_at or None,
                     "embed_deferred_reason": es.deferred_reason,
                     "embed_deferred_at": es.deferred_at or None,
-                    "embed_last_error": es.last_error,
+                    "embed_last_error": es.reported_error,
                     "embed_cooldown_sessions": cooldown_count,
                     "embed_cooldown_until": cooldown_until,
                 }
@@ -3639,10 +3639,10 @@ class RpcServer:
                 and result.embed_pending_held == 0
                 and semantic_repair is not None
                 and semantic_repair["state"] == "complete"
-                and self._embed_state.last_error is None
+                and self._embed_state.reported_error is None
             ),
             "semantic_repair": semantic_repair,
-            "enrichment_error": self._embed_state.last_error if self._embed_state else None,
+            "enrichment_error": self._embed_state.reported_error if self._embed_state else None,
             "enrichment_deferred": self._embed_state.deferred_reason if self._embed_state else None,
             "error": "; ".join(
                 error
@@ -6775,9 +6775,9 @@ class RpcServer:
         from recall.services.coordinator import is_paused
         from recall.services.embeddings import generate_semantic_repairs
 
-        def snapshot(lease: DbLease) -> RepairBatch:
+        def snapshot(lease: DbLease) -> RepairBatch | None:
             if is_paused(config) or self._shutdown_event.is_set():
-                return RepairBatch((), (), ())
+                return None
             batch = lease.call("semantic_repair:select", select_semantic_repairs)
             now = time.monotonic()
             if config.daemon.embed and now >= state.semantic_audit_next_at:
@@ -6791,8 +6791,11 @@ class RpcServer:
             "semantic repair snapshot",
             affects_enrichment=False,
         )
+        if batch is None:
+            return 0
         state.semantic_repair_pending = bool(batch.messages or batch.tools or batch.reclassify)
         if not state.semantic_repair_pending:
+            state.semantic_repair_error = None
             return 0
 
         if batch.messages or batch.tools:
@@ -6815,18 +6818,22 @@ class RpcServer:
         if is_paused(config) or self._shutdown_event.is_set():
             return 0
 
-        def commit(lease: DbLease) -> int:
+        def commit(lease: DbLease) -> int | None:
             # Pause takes the same writer turn. It may have won while this
             # generated batch was waiting for admission.
             if is_paused(config) or self._shutdown_event.is_set():
-                return 0
+                return None
             return publish_semantic_repairs(lease, generated)
 
         state.enter_stage("semantic-repair-commit")
-        return await self._enrichment_writer_call(
+        committed = await self._enrichment_writer_call(
             lambda: self._database.run("semantic_repair:commit", commit),
             "semantic repair commit",
         )
+        if committed is None:
+            return 0
+        state.semantic_repair_error = None
+        return committed
 
     async def _run_owned_embed_batch(
         self, config: AppConfig, state: EmbedPhaseState
@@ -6869,8 +6876,17 @@ class RpcServer:
             state.record_outcome("deferred")
             return EmbedBatchResult(-1)
 
-        repaired = await self._run_semantic_repair(config, state)
-        state.last_error = None
+        repaired = 0
+        if time.monotonic() >= state.semantic_repair_retry_at:
+            state.semantic_repair_retry_at = 0.0
+            try:
+                repaired = await self._run_semantic_repair(config, state)
+            except Exception as error:
+                if self._stop_on_fatal_db(error, "semantic repair"):
+                    raise
+                state.semantic_repair_error = f"{type(error).__name__}: {error}"
+                state.semantic_repair_retry_at = time.monotonic() + config.daemon.embed_backoff
+                logger.error("semantic repair failed: %s", error)
         state.enter_stage("snapshot")
         started = time.monotonic()
 
@@ -7121,7 +7137,10 @@ class RpcServer:
                     else:
                         self._set_enrichment_idle()
                     interval = step.interval
-                    if state.semantic_audit_pending or state.semantic_repair_pending:
+                    if state.semantic_repair_retry_at:
+                        retry_wait = max(0.0, state.semantic_repair_retry_at - time.monotonic())
+                        interval = min(interval, retry_wait)
+                    elif state.semantic_audit_pending or state.semantic_repair_pending:
                         interval = min(interval, _SEMANTIC_AUDIT_INTERVAL_SECONDS)
                 except asyncio.CancelledError:
                     raise
