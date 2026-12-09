@@ -1289,7 +1289,6 @@ def _commit_raw_content(
     from recall.db.source_files import source_key as catalog_key
     from recall.services.index_migration import (
         mark_captured_complete_in_tx,
-        maybe_complete_migration,
         migration_status,
         require_original_backup,
     )
@@ -1451,8 +1450,6 @@ def _commit_raw_content(
                     [catalog_key(item.source, item.source_path)],
                 )
             catalog.fail(item.source, item.source_path, str(err), details)
-    if migration_status(conn).phase == "running":
-        maybe_complete_migration(conn, config, observer=lease.observer)
     publication = turn.publish(attempt=attempt_publication)
     sources = tuple(_raw_source_outcome(catalog, capture.item) for capture in prepared)
     return RawCommitResult(
