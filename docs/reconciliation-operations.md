@@ -385,8 +385,11 @@ Two readings a minute apart establish whether it is stuck. If the count is flat:
 
 - `recall daemon status` — read-only, and the only command needed to diagnose a
   drain.
-- `recall daemon pause` / `recall daemon resume` — durable operator intent; the
-  pause holds work rather than discarding it.
+- `recall daemon pause` confirms a durable pause after the current writer turn
+  finishes. Status stays available while it waits. If the command returns a
+  writer-busy error, retry it after the writer finishes. The failed attempt has
+  no later effect. `recall daemon resume` clears the pause and supersedes any
+  pause that is still waiting.
 - `recall index` — asks the running daemon to index new and changed transcripts.
   It does not re-parse history.
 - `recall daemon restart` — safe, but it re-runs startup work; on a host with

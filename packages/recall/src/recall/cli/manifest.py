@@ -1171,7 +1171,14 @@ COMMANDS: dict[str, dict[str, Any]] = {
     },
     "daemon pause": {
         "command": "daemon pause",
-        "description": "Persistently pause reconciliation while keeping status reads available.",
+        "description": "Wait for the database writer, then pause reconciliation durably.",
+        "notes": [
+            "Status reads remain available while pause waits. Writer contention can return "
+            "LOCKED/exit 1 with details.kind=daemon_busy, phase=pause_writer, retryable=true. "
+            "The failed request has no later effect. Retry a new invocation.",
+            "A resume that supersedes a waiting pause can return LOCKED/exit 1 to the pause "
+            "caller with details.kind=reconciliation_pause_superseded, retryable=false.",
+        ],
         "args": [],
         "options": [
             {"name": "fields", "type": "string"},

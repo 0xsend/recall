@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,7 +72,9 @@ class DaemonLane:
         return next((row["id"] for row in rows if row["source_session_id"] == name), None)
 
     @contextmanager
-    def running(self, *, mode: str = "poll") -> Generator[subprocess.Popen, None, None]:
+    def running(
+        self, *, mode: str = "poll", setup: str = ""
+    ) -> Generator[subprocess.Popen, None, None]:
         env = {
             key: value
             for key, value in os.environ.items()
@@ -106,7 +109,8 @@ class DaemonLane:
                     "import faulthandler, signal; "
                     "signal.signal(signal.SIGUSR1, "
                     "lambda *_: faulthandler.cancel_dump_traceback_later()); "
-                    "faulthandler.dump_traceback_later(10, repeat=True); "
+                    "faulthandler.dump_traceback_later(10, repeat=True)\n"
+                    f"{setup}\n"
                     "from recall.cli.app import app; app()",
                     "daemon",
                     "--mode",
@@ -282,6 +286,52 @@ def test_maintenance_pause_survives_restart_and_read_clients(
             lambda: daemon_lane.session_id("paused-import") is not None,
             description="resume drains held work",
         )
+
+
+def test_pause_confirms_only_after_the_raw_transaction_commits(daemon_lane: DaemonLane) -> None:
+    signals = daemon_lane.config.parent
+    setup = f"""
+from pathlib import Path
+import time
+from recall.db.source_files import SourceCatalog
+from recall.services.rpc_server import RpcServer
+
+signals = Path({str(signals)!r})
+acknowledge = SourceCatalog.acknowledge
+pause = RpcServer._handle_daemon_pause
+
+def hold_acknowledgement(self, *args, **kwargs):
+    (signals / 'acknowledging').touch()
+    deadline = time.monotonic() + 10
+    while not (signals / 'release').exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError('test did not release acknowledgement')
+        time.sleep(0.01)
+    return acknowledge(self, *args, **kwargs)
+
+async def observe_pause(self, *args, **kwargs):
+    (signals / 'pausing').touch()
+    return await pause(self, *args, **kwargs)
+
+SourceCatalog.acknowledge = hold_acknowledgement
+RpcServer._handle_daemon_pause = observe_pause
+"""
+    daemon_lane.transcript("writer-barrier", "committed before pause")
+    with daemon_lane.running(setup=setup), ThreadPoolExecutor(max_workers=1) as client:
+        try:
+            daemon_lane.wait_for(
+                (signals / "acknowledging").exists, description="held raw acknowledgement"
+            )
+            pause = client.submit(daemon_lane.rpc, "recall.daemon_pause")
+            daemon_lane.wait_for((signals / "pausing").exists, description="pause request started")
+            assert daemon_lane.rpc("recall.daemon_status")["reconciliation"]["paused"] is False
+            assert daemon_lane.rpc("recall.stats")["messages"] == 0
+            assert not pause.done()
+        finally:
+            (signals / "release").touch()
+        assert pause.result(timeout=3) == {"paused": True}
+        assert daemon_lane.rpc("recall.daemon_status")["reconciliation"]["paused"] is True
+        assert daemon_lane.rpc("recall.stats")["messages"] == 1
 
 
 def test_same_size_rewrite_is_stale_before_reconciliation_and_resets_cursor(
