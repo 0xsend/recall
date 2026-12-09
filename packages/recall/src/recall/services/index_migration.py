@@ -25,12 +25,13 @@ from recall.db.connection import (
     storage_version,
 )
 from recall.db.lease import DbLifetime, StandaloneLifetime, owned_connection
+from recall.db.read_snapshot import SCHEMA_MISMATCH_ERRORS
 from recall.db.repair import FENCE_VERSION
 from recall.db.schema import INDEX_MIGRATION_VERSION, SCHEMA_VERSION
 from recall.db.source_files import SOURCE_PARKED_UNSUPPORTED_LIMIT, SourceCatalog
 from recall.parsers import all_parsers
 from recall.parsers.revision import parser_revision
-from recall.services.migration_backup import original_backup
+from recall.services.migration_backup import UnqualifiedBackup, access_backup, original_backup
 from recall.services.recovery_admission import RecoveryAdmission, offline_file_lifetime
 from recall.services.recreation import (
     consistent_backup,
@@ -566,6 +567,22 @@ def require_original_backup(conn: duckdb.DuckDBPyConnection, config: AppConfig) 
     """Requalify the recorded backup while the caller owns migration admission."""
     with original_backup(config, _job(conn)["backup_path"]):
         pass
+
+
+def failed_migration_has_unqualified_backup(
+    conn: duckdb.DuckDBPyConnection, config: AppConfig
+) -> bool:
+    """Classify a failed job for offline guidance without creating a job row."""
+    try:
+        row = conn.execute(
+            "SELECT backup_path FROM index_migration_jobs WHERE singleton AND phase = 'failed'"
+        ).fetchone()
+    except SCHEMA_MISMATCH_ERRORS:
+        return False
+    if row is None or not row[0]:
+        return False
+    with access_backup(config, row[0]) as backup:
+        return isinstance(backup, UnqualifiedBackup)
 
 
 def _captured_catalog_current(conn: duckdb.DuckDBPyConnection) -> bool:

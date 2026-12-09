@@ -96,13 +96,15 @@ def cta_for_daemon(summary: dict[str, Any]) -> list[Cta]:
     return ctas
 
 
-def cta_for_daemon_status(status: dict[str, Any] | None = None) -> list[Cta]:
+def cta_for_daemon_status(
+    status: dict[str, Any] | None = None, *, backup_refused: bool = False
+) -> list[Cta]:
     if status is not None and status.get("runtime_unavailable_reason") is not None:
         return []
-    ctas = [
-        Cta("recall daemon --once", "Run a single daemon cycle"),
-        Cta("recall list --since 1h", "View recent sessions"),
-    ]
+    ctas = []
+    if not backup_refused:
+        ctas.append(Cta("recall daemon --once", "Run a single daemon cycle"))
+    ctas.append(Cta("recall list --since 1h", "View recent sessions"))
     if status is not None and status.get("version_drift"):
         ctas.append(Cta("recall daemon restart", "Restart daemon to load upgraded binary"))
     return ctas

@@ -1564,7 +1564,12 @@ def status_command(
         except DaemonUnreachableError as err:
             from recall.services.daemon import offline_daemon_status
 
-            local_status, page = offline_daemon_status(config, limit=limit, cursor=cursor)
+            local_status, page, backup_refused = offline_daemon_status(
+                config,
+                limit=limit,
+                cursor=cursor,
+                backup_guidance=output_format == OutputFormat.TEXT,
+            )
             if page is None and page_requested:
                 raise DaemonUnreachableError(
                     code=ErrorCode.RUNTIME,
@@ -1578,6 +1583,9 @@ def status_command(
             }
         else:
             status = _scope_rpc_service_status(status, config)
+            backup_refused = output_format == OutputFormat.TEXT and _migration_backup_refused(
+                status
+            )
     except CliError as err:
         emit_error(err, output_format=output_format)
         raise typer.Exit(code=err.exit_code) from None
@@ -1603,7 +1611,9 @@ def status_command(
     status_dict: dict[str, Any] = dict(status)
     status_dict.setdefault("reconciliation", _unreached_reconciliation(None))
     ctas_list = (
-        cta_for_daemon_status(status_dict) if (cta or output_format == OutputFormat.TEXT) else []
+        cta_for_daemon_status(status_dict, backup_refused=backup_refused)
+        if (cta or output_format == OutputFormat.TEXT)
+        else []
     )
 
     if output_format != OutputFormat.TEXT:
@@ -1634,6 +1644,28 @@ def status_command(
 
     _print_daemon_status_text(status_dict, limit=limit, cursor=cursor)
     render_cta_hints(ctas_list)
+    if backup_refused:
+        typer.echo(
+            "  Recovery: Select the original installation. See "
+            "https://github.com/0xsend/recall/blob/main/docs/storage.md#migration-backup-recovery",
+            err=True,
+        )
+
+
+def _migration_backup_refused(status: dict[str, Any]) -> bool:
+    match status:
+        case {
+            "reconciliation": {
+                "index_migration": {
+                    "phase": "failed",
+                    "backup_path": str(path),
+                    "backup_path_present": None,
+                }
+            }
+        }:
+            return bool(path)
+        case _:
+            return False
 
 
 def _scope_rpc_service_status(status: dict[str, Any], config: AppConfig) -> dict[str, Any]:

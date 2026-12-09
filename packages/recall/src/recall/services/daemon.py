@@ -1221,17 +1221,20 @@ def _source_page(
 
 
 def offline_daemon_status(
-    config: AppConfig, *, limit: int, cursor: str | None
-) -> tuple[DaemonSchedulerStatus, SourcePage | None]:
-    """Detach runtime, pending and catalog readings from one owned snapshot."""
+    config: AppConfig, *, limit: int, cursor: str | None, backup_guidance: bool = False
+) -> tuple[DaemonSchedulerStatus, SourcePage | None, bool]:
+    """Detach status, catalog and optional backup guidance from one owned snapshot."""
     from recall.db.source_files import CatalogCursor
+    from recall.services.index_migration import failed_migration_has_unqualified_backup
 
     if cursor is not None:
         CatalogCursor.parse(cursor)
 
-    def read(conn: duckdb.DuckDBPyConnection) -> tuple[_LocalReads, SourcePage | None]:
-        return _read_beside_daemon(config, conn, snapshot=True), _source_page(
-            config, conn, limit=limit, cursor=cursor
+    def read(conn: duckdb.DuckDBPyConnection) -> tuple[_LocalReads, SourcePage | None, bool]:
+        return (
+            _read_beside_daemon(config, conn, snapshot=True),
+            _source_page(config, conn, limit=limit, cursor=cursor),
+            backup_guidance and failed_migration_has_unqualified_backup(conn, config),
         )
 
     try:
@@ -1241,10 +1244,10 @@ def offline_daemon_status(
             raise
         result = SnapshotUnavailable(_held_by_other_process(err))
     if isinstance(result, SnapshotUnavailable):
-        reads, page = _unavailable_reads(result.reason, gate_busy=result.gate_busy), None
-    else:
-        reads, page = result
-    return _daemon_status(config, reads), page
+        reads = _unavailable_reads(result.reason, gate_busy=result.gate_busy)
+        return _daemon_status(config, reads), None, False
+    reads, page, backup_refused = result
+    return _daemon_status(config, reads), page, backup_refused
 
 
 def read_source_page(config: AppConfig, *, limit: int, cursor: str | None) -> SourcePage | None:

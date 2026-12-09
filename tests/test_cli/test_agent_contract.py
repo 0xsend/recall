@@ -417,6 +417,7 @@ def test_daemon_status_falls_back_without_auto_fork(monkeypatch) -> None:
                 "embed_pending": 0,
             },
             None,
+            False,
         ),
     )
     monkeypatch.setattr(
