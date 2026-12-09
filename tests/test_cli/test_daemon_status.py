@@ -102,6 +102,40 @@ def test_daemon_status_json_includes_fts_sidecar_fields(monkeypatch: pytest.Monk
     assert payload["fts_rebuild_next_retry_at"] is None
 
 
+@pytest.mark.parametrize(
+    ("phase", "path", "presence", "expect_recovery"),
+    [
+        ("failed", "/foreign/backup", None, True),
+        ("running", "/foreign/backup", None, False),
+        ("failed", None, None, False),
+        ("failed", "local/backup", True, False),
+        ("failed", "local/backup", False, False),
+    ],
+)
+def test_daemon_status_guidance_for_migration_backup(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    path: str | None,
+    presence: bool | None,
+    expect_recovery: bool,
+) -> None:
+    status = _base_status()
+    status["reconciliation"] = {
+        "index_migration": {
+            "phase": phase,
+            "backup_path": path,
+            "backup_path_present": presence,
+        }
+    }
+    monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", lambda *_args, **_kw: status)
+
+    result = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    assert ("Select the original installation" in result.stderr) is expect_recovery
+    assert ("Next: recall daemon --once" in result.stderr) is not expect_recovery
+
+
 @pytest.mark.parametrize("measured_at", [None, 1793256290.0])
 def test_daemon_status_text_does_not_present_unknown_service_as_absent(
     monkeypatch: pytest.MonkeyPatch, measured_at: float | None
@@ -782,7 +816,8 @@ def test_daemon_status_default_page_still_falls_back_to_a_local_read(
 
     monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", fail_rpc)
     monkeypatch.setattr(
-        "recall.services.daemon.offline_daemon_status", lambda *_a, **_k: (_base_status(), None)
+        "recall.services.daemon.offline_daemon_status",
+        lambda *_a, **_k: (_base_status(), None, False),
     )
 
     result = CliRunner().invoke(app, ["daemon", "status", "--json"])

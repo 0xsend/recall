@@ -110,7 +110,7 @@ def _runtime(data: Path) -> tuple[int, str | None]:
     return sessions[0], kind[0] if kind else None
 
 
-def test_once_reports_foreign_migration_backup_without_a_traceback(poll_host: Path) -> None:
+def test_once_and_status_report_foreign_migration_backup(poll_host: Path) -> None:
     from recall.db.connection import connect
     from recall.services.index_migration import migration_status
 
@@ -131,6 +131,12 @@ def test_once_reports_foreign_migration_backup_without_a_traceback(poll_host: Pa
     assert "Traceback" not in result.stderr
     assert sum(reason in line for line in result.stderr.splitlines()) == 1
 
+    status = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+    assert status.exit_code == 0, status.output
+    assert "Select the original installation" in status.stderr
+    assert "docs/storage.md#migration-backup-recovery" in status.stderr
+    assert "Next: recall daemon --once" not in status.stderr
+
 
 def test_once_under_an_installed_service_runs_the_cycle_without_a_daemon(poll_host: Path) -> None:
     exit_code, payload = _once()
@@ -143,6 +149,10 @@ def test_once_under_an_installed_service_runs_the_cycle_without_a_daemon(poll_ho
     assert not (poll_host / "recall.sock").exists()
     assert not (poll_host / "recall.pid").exists()
     assert _runtime(poll_host) == (1, "daemon-once")
+
+    status = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+    assert status.exit_code == 0, status.output
+    assert "Next: recall daemon --once" in status.stderr
 
     exit_code, payload = _once()
 

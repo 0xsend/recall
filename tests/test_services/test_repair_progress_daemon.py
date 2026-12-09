@@ -105,7 +105,7 @@ def test_status_answers_within_two_seconds_while_the_capture_is_held_open(
         assert held.reached.wait(WAIT_SECONDS)
         _wait_for_phase(tmp_path, "capturing_reference")
         started = time.monotonic()
-        status, _ = offline_daemon_status(server._config, limit=1, cursor=None)
+        status, _, _ = offline_daemon_status(server._config, limit=1, cursor=None)
         assert time.monotonic() - started < 2.0
         assert status.daemon_pid is None
         assert status.recovery is not None and status.recovery["state"] == "running"
