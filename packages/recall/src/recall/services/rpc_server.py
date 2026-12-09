@@ -120,7 +120,7 @@ from recall.services.connection_owner import ConnectionOwner, ReadToken
 from recall.services.connection_owner import ReadAbandoned as _ReadAbandoned
 from recall.services.live import FreshReadResult
 from recall.services.live_events import SessionIndexedNotifier
-from recall.services.owned_jobs import DaemonJobs, JobLane, ObservedFailure
+from recall.services.owned_jobs import DaemonJobs, JobLane, ObservedFailure, WorkNotAdmitted
 from recall.services.reconciler import Admission, RefusedSource
 from recall.services.repair_progress import NO_PROGRESS, ProgressPublisher, RepairProgress
 from recall.services.run_completion import (
@@ -1199,7 +1199,7 @@ class RpcServer:
     def _publish_verification(self, err: BaseException, label: str) -> None:
         self._recovery_admission.publish_verification(err, label)
 
-    def _note_disk_full(self, err: BaseException, label: str) -> None:
+    def _note_disk_full(self, err: BaseException, label: str) -> bool:
         """Flag index verification for the next open after ENOSPC (REQ-RESIL-019).
 
         A checkpoint or WAL write that ran out of space can leave rows outside
@@ -1207,26 +1207,30 @@ class RpcServer:
         probe decides whether a rebuild is due.
         """
         if not is_disk_full_error(err):
-            return
-        from recall.services import self_repair
+            return False
 
         self._disk_full_epoch += 1
         self._last_index_probe = None
         self._index_verification_probe_reason = None
         self._jobs.observe(err, label)
-        # Durable publication is already observed at the inner failure boundary.
-        # This optional display flag runs only after the writer has rolled back;
-        # its own failure cannot replace the operation's original exception.
+        logger.warning(
+            "disk full in %s; index verification scheduled for the next daemon start", label
+        )
+        return True
+
+    def _persist_disk_full_verification(self) -> None:
+        """Fold the recorded event into runtime history under a writer turn."""
+        from recall.services import self_repair
+
+        # The separate recovery event is already observed. Failure to fold it
+        # into the database cannot replace the operation's original exception.
         try:
-            self._database.if_open(
+            self._database.call(
                 "disk_full_verification",
                 lambda conn: self_repair.set_needs_index_verification(conn, True),
             )
         except Exception:
             logger.debug("could not persist verification display flag", exc_info=True)
-        logger.warning(
-            "disk full in %s; index verification scheduled for the next daemon start", label
-        )
 
     def _note_oom(self, err: BaseException, label: str) -> None:
         """Surface a recoverable DuckDB memory-limit OOM as an actionable hint.
@@ -1264,11 +1268,13 @@ class RpcServer:
         """
         if self._stop_on_fatal_db(err, label):
             return
-        self._note_disk_full(err, label)
+        disk_full = self._note_disk_full(err, label)
         if self._shutdown_event.is_set():
             return
         self._note_oom(err, label)
         path = self._database.recover(discard=_is_oom_error(err))
+        if disk_full:
+            self._persist_disk_full_verification()
         logger.warning(
             'shared connection recovery label="%s" origin="%s: %s" path="%s"',
             label,
@@ -1487,7 +1493,7 @@ class RpcServer:
         except Exception as err:
             if completion_scope is not None:
                 completion_scope.incomplete(f"usage capture failed: {err}")
-            self._fail_soft_usage_harvest(err)
+            await self._fail_soft_usage_harvest(err)
             return None
         if batch is None:
             return None
@@ -1512,13 +1518,28 @@ class RpcServer:
         except Exception as err:
             if completion_scope is not None:
                 completion_scope.incomplete(f"usage capture failed: {err}")
-            self._fail_soft_usage_harvest(err)
+            await self._fail_soft_usage_harvest(err)
             return None
 
-    def _fail_soft_usage_harvest(self, err: Exception) -> None:
+    async def _fail_soft_usage_harvest(self, err: Exception) -> None:
         if self._stop_on_fatal_db(err, "usage_harvest"):
             return
-        self._note_disk_full(err, "usage_harvest")
+        if self._note_disk_full(err, "usage_harvest") and not self._storage_maintenance_running():
+            await self._write_lock.acquire(affects_enrichment=False)
+            try:
+                if not self._shutdown_event.is_set() and not self._storage_maintenance_running():
+                    await self._await_shared_conn_work(
+                        self._jobs.start(
+                            JobLane.WRITER,
+                            "disk-full verification",
+                            self._persist_disk_full_verification,
+                        ),
+                        "disk-full verification",
+                    )
+            except WorkNotAdmitted:
+                logger.debug("verification display flag writer was not admitted", exc_info=True)
+            finally:
+                self._write_lock.release()
         # Traceback included: `str(err)` alone hid which statement produced
         # `tuple index out of range` on two fleet hosts (REQ-RESIL-023).
         logger.warning("usage harvest failed: %s", err, exc_info=True)
