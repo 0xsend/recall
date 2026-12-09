@@ -186,70 +186,92 @@ class ManualRepair(RepairProtocol):
                     self._hold("the refusal marker is unreadable")
                 with owned_connection(owner, "manual:source", self._open) as lease:
                     was_refused = refusal_marker_path(self.data_dir).exists()
+                    self._ensure_schema_if_unarmed(lease)
+                    row = lease.call("manual:state", load_repair_row)
+                    marker = read_events(self.data_dir).classify(row)
+                    is_release_shortcut = (
+                        row.release_certificate is not None
+                        and marker.value in {"none", "replay"}
+                        and (was_refused or _records(read_events(self.data_dir)))
+                    )
+                    if not is_release_shortcut and row.phase == "idle":
+                        # Upgrade an idle pre-45 DB before writing `daemon-refused` so a
+                        # cleanly rolled-back `PendingBackfillBudgetError` never leaves a hold.
+                        self._ensure_schema_at_current(lease)
                     if not was_refused:
                         write_refusal_marker(
                             self.data_dir,
                             "explicit manual recovery owns this database; "
                             "verified release is required",
                         )
-                    row = lease.call("manual:state", load_repair_row)
-                    marker = read_events(self.data_dir).classify(row)
-                    if (
-                        row.release_certificate is not None
-                        and marker.value in {"none", "replay"}
-                        and (was_refused or _records(read_events(self.data_dir)))
-                    ):
+                    if is_release_shortcut:
                         if compact:
                             stats = estimate_bloat_ratio_on(lease, self.config.db_path)
                             self._compact_result = CompactResult(stats, stats, {}, 0, False, None)
                         self._release(lease, row)
-                        return IndexRebuildResult(
+                        released_result = IndexRebuildResult(
                             dropped=0, created=0, healed=(), elapsed_seconds=0
                         )
-                    require_replaceable_sidecar(self.config, lifetime=owner)
-                    row = self._select(lease, row)
-                    arm = self._arm_manual(lease, row)
-                    self._barrier("after_manual_arm_commit")
-                    if compact:
-                        before = estimate_bloat_ratio_on(lease, self.config.db_path)
-                        lease.call(
-                            "manual:source_checkpoint",
-                            lambda conn: conn.execute("CHECKPOINT").fetchone(),
-                        )
-                        rebuilt = None
+                        break_to_finalize = True
                     else:
-                        before = None
-                        rebuilt = self.rebuild(lease, arm)
-                if compact:
-                    assert before is not None
-                    started = time.monotonic()
-                    rebuilt, copied, after = self._replace_candidate(owner, arm)
-                    self._compact_result = CompactResult(
-                        before, after, copied, time.monotonic() - started, True, None
-                    )
-                else:
-                    assert rebuilt is not None
-                    with owned_connection(
-                        owner, "manual:fresh", lambda: self._open_rebuilt(rebuilt)
-                    ) as lease:
-                        self._verify_rebuild(lease, rebuilt)
-                        if self.config.fts.backend == "sqlite_sidecar":
-                            prepared = self._prepare_publication(lease, rebuilt)
-                            self._commit_prepared(lease, prepared)
-                    if self.config.fts.backend == "duckdb":
-                        self._replace_candidate(owner, arm, rebuilt=rebuilt)
-                with owned_connection(owner, "manual:release", self._open) as lease:
-                    self._release(lease, lease.call("manual:release_state", load_repair_row))
-                return rebuilt.result
+                        break_to_finalize = False
+                        require_replaceable_sidecar(self.config, lifetime=owner)
+                        row = self._select(lease, row)
+                        arm = self._arm_manual(lease, row)
+                        self._barrier("after_manual_arm_commit")
+                        if compact:
+                            before = estimate_bloat_ratio_on(lease, self.config.db_path)
+                            lease.call(
+                                "manual:source_checkpoint",
+                                lambda conn: conn.execute("CHECKPOINT").fetchone(),
+                            )
+                            rebuilt = None
+                        else:
+                            before = None
+                            rebuilt = self.rebuild(lease, arm)
+                if not break_to_finalize:
+                    if compact:
+                        assert before is not None
+                        started = time.monotonic()
+                        rebuilt, copied, after = self._replace_candidate(owner, arm)
+                        self._compact_result = CompactResult(
+                            before, after, copied, time.monotonic() - started, True, None
+                        )
+                    else:
+                        assert rebuilt is not None
+                        with owned_connection(
+                            owner, "manual:fresh", lambda: self._open_rebuilt(rebuilt)
+                        ) as lease:
+                            self._verify_rebuild(lease, rebuilt)
+                            if self.config.fts.backend == "sqlite_sidecar":
+                                prepared = self._prepare_publication(lease, rebuilt)
+                                self._commit_prepared(lease, prepared)
+                        if self.config.fts.backend == "duckdb":
+                            self._replace_candidate(owner, arm, rebuilt=rebuilt)
+                    with owned_connection(owner, "manual:release", self._open) as lease:
+                        self._release(lease, lease.call("manual:release_state", load_repair_row))
+                    released_result = rebuilt.result
             except SchemaTooNewError:
                 raise
             except DaemonStartupRefused:
                 raise
             except Exception as error:
+                from recall.db.pending_embeds import PendingBackfillBudgetError
+
+                if isinstance(error, PendingBackfillBudgetError):
+                    raise
                 if isinstance(error, duckdb.IOException) and is_lock_conflict(error):
                     raise
                 owner.observe(error, "manual:recovery")
                 self._hold(str(error))
+            else:
+                # Recovery is verified and released (refusal marker removed). Finalize any
+                # deferred schema upgrade or summary rebuild outside `_hold` so a transient
+                # post-release fault (e.g. checkpoint error) cannot re-arm a refusal marker
+                # against the pre-finalization oracle.
+                with owned_connection(owner, "manual:finalize", self._open) as lease:
+                    self._finalize_post_release(lease, compact=compact)
+                return released_result
             finally:
                 self._owner = None
                 self._file_admission = None
@@ -419,6 +441,57 @@ class ManualRepair(RepairProtocol):
             sync_directory(token.candidate.parent)
             self._barrier("after_manual_database_replace_sync")
 
+    def _ensure_schema_if_unarmed(self, lease: DbLease) -> None:
+        """Upgrade pre-fence databases immediately; fenced databases defer until recovery checks."""
+        from recall.db.schema import ensure_schema_on, get_schema_version
+
+        version = lease.call("manual:schema_version", get_schema_version)
+        if version is None or version < FENCE_VERSION:
+            ensure_schema_on(
+                lease,
+                embed_dim=self.config.embedding.dimensions,
+                lenient=True,
+            )
+
+    def _ensure_schema_at_current(self, lease: DbLease) -> None:
+        from recall.db.schema import SCHEMA_VERSION, ensure_schema_on, get_schema_version
+
+        version = lease.call("manual:schema_version", get_schema_version)
+        if version is None or version < SCHEMA_VERSION:
+            ensure_schema_on(
+                lease,
+                embed_dim=self.config.embedding.dimensions,
+                lenient=True,
+            )
+
+    def _finalize_post_release(self, lease: DbLease, *, compact: bool) -> None:
+        """Finish any deferred schema upgrade and rebuild durable pending counts after release."""
+        from recall.db.migrations import table_exists
+        from recall.db.pending_embeds import rebuild_session_pending_embeds
+        from recall.db.schema import SCHEMA_VERSION, ensure_schema_on, get_schema_version
+
+        version = lease.call("manual:post_release_version", get_schema_version)
+        changed = False
+        if version is None or version < SCHEMA_VERSION:
+            ensure_schema_on(
+                lease,
+                embed_dim=self.config.embedding.dimensions,
+                lenient=True,
+            )
+            changed = True
+        elif not compact and lease.call(
+            "manual:pending_embeds_exists",
+            lambda conn: table_exists(conn, "session_pending_embeds"),
+        ):
+            with lease.transaction("manual:rebuild_pending_embeds") as tx:
+                rebuild_session_pending_embeds(tx)
+            changed = True
+        if changed:
+            lease.call(
+                "manual:post_release_checkpoint",
+                lambda conn: conn.execute("CHECKPOINT").fetchone(),
+            )
+
     def _open(self) -> duckdb.DuckDBPyConnection:
         assert self._owner is not None
         wal = Path(str(self.config.db_path) + ".wal")
@@ -443,6 +516,7 @@ class ManualRepair(RepairProtocol):
                 lifetime=self._owner,
                 admission=precheck_admission,
                 lenient_schema=True,
+                ensure_schema=not self.config.db_path.is_file(),
             )
         except _DiagnoseHeldWal:
             return self._open_from_diagnosed_wal()

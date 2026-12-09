@@ -18,7 +18,7 @@ from .migrations import run_pending_migrations_on
 
 logger = logging.getLogger("recall.schema")
 
-SCHEMA_VERSION = 44
+SCHEMA_VERSION = 45
 INDEX_MIGRATION_VERSION = 2
 
 
@@ -90,22 +90,21 @@ def ensure_schema_on(
     previous = current
     if current >= FENCE_VERSION:
         _require_recovery_state(lease)
-    run_pending_migrations_on(lease, current)
+    migration_error = run_pending_migrations_on(lease, current)
     current = lease.call("postmigration_version", _get_schema_version)
     if current != SCHEMA_VERSION:
+        cause = f" (migration failed: {migration_error})" if migration_error is not None else ""
         if lenient:
             raise RuntimeError(
-                f"incomplete required schema (expected {SCHEMA_VERSION}, found {current}); "
+                f"incomplete required schema (expected {SCHEMA_VERSION}, found {current}){cause}; "
                 f"{UNFENCED_SCHEMA_REMEDY}"
-            )
+            ) from migration_error
         raise RuntimeError(
-            f"schema version mismatch (expected {SCHEMA_VERSION}, found {current}). "
+            f"schema version mismatch (expected {SCHEMA_VERSION}, found {current}){cause}. "
             f"{UNFENCED_SCHEMA_REMEDY}"
-        )
+        ) from migration_error
     _require_recovery_state(lease)
-    embedding_change = lease.call(
-        "schema_embedding_dimensions", lambda conn: _check_embedding_dimensions(conn, embed_dim)
-    )
+    embedding_change = _check_embedding_dimensions_on(lease, embed_dim)
     if current != previous or embedding_change is SchemaChange.CHANGED:
         return SchemaChange.CHANGED
     return SchemaChange.UNCHANGED
@@ -124,44 +123,61 @@ def _require_recovery_state(lease: DbLease) -> None:
         ) from error
 
 
+def recreate_embedding_tables_in(transaction: TransactionCapability, embed_dim: int) -> None:
+    """Drop, recreate embedding tables, and rebuild pending counts inside `transaction`."""
+    from recall.db.migrations import table_exists
+    from recall.db.pending_embeds import rebuild_session_pending_embeds
+
+    def ddl(conn: duckdb.DuckDBPyConnection) -> bool:
+        conn.execute("DROP TABLE IF EXISTS message_embeddings")
+        conn.execute("DROP TABLE IF EXISTS tool_call_embeddings")
+        conn.execute("DROP TABLE IF EXISTS embedding_cache")
+        conn.execute(
+            f"""
+            CREATE TABLE message_embeddings (
+                message_id TEXT PRIMARY KEY,
+                content_embedding FLOAT[{embed_dim}],
+                thinking_embedding FLOAT[{embed_dim}]
+            )
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE TABLE tool_call_embeddings (
+                tool_call_id TEXT PRIMARY KEY,
+                bash_embedding FLOAT[{embed_dim}]
+            )
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE TABLE embedding_cache (
+                cache_key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('content', 'thinking', 'bash')),
+                raw_text TEXT NOT NULL,
+                normalized_text TEXT NOT NULL,
+                embedding FLOAT[{embed_dim}] NOT NULL,
+                normalization_version INTEGER NOT NULL DEFAULT 1,
+                context_version INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_embedding_cache_kind ON embedding_cache(kind)")
+        _store_embedding_dimensions(conn, embed_dim)
+        return table_exists(conn, "session_pending_embeds")
+
+    if transaction.call("recreate_embedding_tables:ddl", ddl):
+        rebuild_session_pending_embeds(transaction)
+
+
 def recreate_embedding_tables(conn: duckdb.DuckDBPyConnection, embed_dim: int) -> None:
-    """Drop and recreate embedding tables with the given dimensions."""
-    conn.execute("DROP TABLE IF EXISTS message_embeddings")
-    conn.execute("DROP TABLE IF EXISTS tool_call_embeddings")
-    conn.execute("DROP TABLE IF EXISTS embedding_cache")
-    conn.execute(
-        f"""
-        CREATE TABLE message_embeddings (
-            message_id TEXT PRIMARY KEY,
-            content_embedding FLOAT[{embed_dim}],
-            thinking_embedding FLOAT[{embed_dim}]
-        )
-        """
-    )
-    conn.execute(
-        f"""
-        CREATE TABLE tool_call_embeddings (
-            tool_call_id TEXT PRIMARY KEY,
-            bash_embedding FLOAT[{embed_dim}]
-        )
-        """
-    )
-    conn.execute(
-        f"""
-        CREATE TABLE embedding_cache (
-            cache_key TEXT PRIMARY KEY,
-            kind TEXT NOT NULL CHECK (kind IN ('content', 'thinking', 'bash')),
-            raw_text TEXT NOT NULL,
-            normalized_text TEXT NOT NULL,
-            embedding FLOAT[{embed_dim}] NOT NULL,
-            normalization_version INTEGER NOT NULL DEFAULT 1,
-            context_version INTEGER NOT NULL DEFAULT 0,
-            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_embedding_cache_kind ON embedding_cache(kind)")
-    _store_embedding_dimensions(conn, embed_dim)
+    """Drop and recreate embedding tables atomically with the given dimensions."""
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("recreate_embedding_tables") as transaction,
+    ):
+        recreate_embedding_tables_in(transaction, embed_dim)
 
 
 def _schema_version_table_exists(conn: duckdb.DuckDBPyConnection) -> bool:
@@ -247,10 +263,18 @@ def _store_embedding_dimensions(conn: duckdb.DuckDBPyConnection, dimensions: int
     conn.execute("UPDATE runtime_state SET embedding_dimensions = ?", [dimensions])
 
 
-def _check_embedding_dimensions(conn: duckdb.DuckDBPyConnection, configured: int) -> SchemaChange:
-    row = conn.execute("SELECT embedding_dimensions FROM runtime_state WHERE singleton").fetchone()
+def _check_embedding_dimensions_on(lease: DbLease, configured: int) -> SchemaChange:
+    row = lease.call(
+        "schema_embedding_dimensions:read",
+        lambda conn: conn.execute(
+            "SELECT embedding_dimensions FROM runtime_state WHERE singleton"
+        ).fetchone(),
+    )
     if row is None or row[0] is None:
-        _store_embedding_dimensions(conn, configured)
+        lease.call(
+            "schema_embedding_dimensions:init",
+            lambda conn: _store_embedding_dimensions(conn, configured),
+        )
         return SchemaChange.UNCHANGED
     stored = int(row[0])
     if stored != configured:
@@ -259,6 +283,7 @@ def _check_embedding_dimensions(conn: duckdb.DuckDBPyConnection, configured: int
             stored,
             configured,
         )
-        recreate_embedding_tables(conn, configured)
+        with lease.transaction("recreate_embedding_tables") as transaction:
+            recreate_embedding_tables_in(transaction, configured)
         return SchemaChange.CHANGED
     return SchemaChange.UNCHANGED

@@ -123,12 +123,16 @@ def test_req_fts_sidecar_005_session_delete_reaches_sidecar_through_reconciliati
         )
         assert _matches(sidecar_conn, "message_fts", "delete") == ["msg-1"]
 
-        duckdb_conn.execute("BEGIN")
-        if deletion == "queued":
-            # Moves queue the session's deletes in the transaction that deletes it.
-            enqueue_session_sidecar_deletes(duckdb_conn, "session-1")
-        delete_session(duckdb_conn, "session-1")
-        duckdb_conn.execute("COMMIT")
+        from recall.db.lease import StandaloneLifetime
+
+        with (
+            StandaloneLifetime().lease(duckdb_conn) as lease,
+            lease.transaction("test:fts_sidecar_session_delete") as tx,
+        ):
+            if deletion == "queued":
+                # Moves queue the session's deletes in the transaction that deletes it.
+                enqueue_session_sidecar_deletes(duckdb_conn, "session-1")
+            delete_session(tx, "session-1")
         if deletion == "queued":
             repair_pending_batch(duckdb_conn, sidecar_conn)
         else:

@@ -815,7 +815,13 @@ def run_worker(
     if dimensions < 1:
         raise RuntimeError("embedding dimensions must be positive")
     vector = [1.0] + [0.0] * (dimensions - 1)
-    insert_message_embeddings(conn, [(seed_id, vector, None)])
+    from recall.db.lease import StandaloneLifetime
+
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("benchmark:seed_embedding") as transaction,
+    ):
+        insert_message_embeddings(transaction, [(seed_id, vector, None)])
     t0 = time.perf_counter()
     keyword_hits = search(
         query=APPEND_MARKER,

@@ -550,6 +550,7 @@ def connect_owned(
     lifetime: DbLifetime,
     admission: Callable[[DbLease, int | None], None],
     lenient_schema: bool = False,
+    ensure_schema: bool = True,
 ) -> duckdb.DuckDBPyConnection:
     """Open through a required owner before precheck, migration or cleanup can fail."""
     return _connect(
@@ -558,6 +559,7 @@ def connect_owned(
         recreate=False,
         lenient_schema=lenient_schema,
         admission=admission,
+        ensure_schema=ensure_schema,
     )
 
 
@@ -589,10 +591,13 @@ def _connect(
     recreate: bool,
     lenient_schema: bool,
     admission: Callable[[DbLease, int | None], None] | None = None,
+    ensure_schema: bool = True,
 ) -> duckdb.DuckDBPyConnection:
     from recall.core.keyword_maintenance import require_keyword_writes_enabled
 
     require_keyword_writes_enabled(config.data_dir)
+    if not ensure_schema and config.db_path.is_file():
+        return _open_database(config, lifetime=lifetime, admission=admission)
     create_private_dir(config.data_dir)
     if recreate:
         _backup_database(config.db_path)

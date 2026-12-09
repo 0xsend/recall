@@ -17,6 +17,8 @@ import pytest
 from recall import _native
 from recall.core.models import Message, ToolCall
 from recall.core.types import Role
+from recall.db.lease import StandaloneLifetime
+from recall.db.pending_embeds import SESSION_PENDING_EMBEDS_DDL
 from recall.db.queries import insert_messages, insert_tool_calls
 
 # The high half of U+1F680 ROCKET, left alone by a truncated pair.
@@ -97,7 +99,16 @@ def test_message_with_lone_surrogate_inserts_into_duckdb(field: str) -> None:
             )
             """
         )
-        insert_messages(conn, [message])
+        conn.execute(
+            "CREATE TABLE tool_call_embeddings "
+            "(tool_call_id TEXT PRIMARY KEY, bash_embedding FLOAT[384])"
+        )
+        conn.execute(SESSION_PENDING_EMBEDS_DDL)
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:lone_surrogate_messages") as tx,
+        ):
+            insert_messages(tx, [message])
 
         stored = conn.execute(f"SELECT {field} FROM message_state").fetchone()
         assert stored is not None
@@ -130,7 +141,16 @@ def test_tool_call_with_lone_surrogate_inserts_into_duckdb() -> None:
             )
             """
         )
-        insert_tool_calls(conn, [tool_call])
+        conn.execute(
+            "CREATE TABLE tool_call_embeddings "
+            "(tool_call_id TEXT PRIMARY KEY, bash_embedding FLOAT[384])"
+        )
+        conn.execute(SESSION_PENDING_EMBEDS_DDL)
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:lone_surrogate_tool_calls") as tx,
+        ):
+            insert_tool_calls(tx, [tool_call])
 
         stored = conn.execute("SELECT bash_command FROM tool_calls").fetchone()
         assert stored is not None

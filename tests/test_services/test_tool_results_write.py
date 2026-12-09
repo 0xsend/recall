@@ -195,7 +195,13 @@ def test_deleting_a_session_cascades_to_the_live_tables(
         session_id = session_row[0]
         assert conn.execute("SELECT COUNT(*) FROM tool_results").fetchone() == (1,)
 
-        delete_session(conn, session_id)
+        from recall.db.lease import StandaloneLifetime
+
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:tool_results_delete_session") as tx,
+        ):
+            delete_session(tx, session_id)
 
         assert conn.execute("SELECT COUNT(*) FROM tool_results").fetchone() == (0,)
         assert conn.execute("SELECT COUNT(*) FROM tool_use_ids").fetchone() == (0,)
@@ -323,7 +329,13 @@ def test_deleting_a_session_reaches_a_result_whose_tool_call_row_is_gone(
         session_id = session_row[0]
         conn.execute("DELETE FROM tool_calls")
 
-        delete_session(conn, session_id)
+        from recall.db.lease import StandaloneLifetime
+
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:tool_results_delete_session") as tx,
+        ):
+            delete_session(tx, session_id)
 
         assert conn.execute("SELECT COUNT(*) FROM tool_results").fetchone() == (0,)
         assert conn.execute("SELECT COUNT(*) FROM tool_use_ids").fetchone() == (0,)

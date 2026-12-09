@@ -49,6 +49,7 @@ from recall.db.ownership import (
     DatabaseOwnershipError,
     offline_writer_ownership,
 )
+from recall.db.pending_embeds import PendingBackfillBudgetError
 from recall.services.move_census import MoveCensus, census_moved_duplicates
 from recall.services.moves import MovedDuplicate, apply_moved_duplicates
 from recall.services.recovery_admission import RecoveryAdmission
@@ -264,7 +265,7 @@ def _rebuild_indexes_locally(
     try:
         with _translate_writer_lock_errors(lambda: _daemon_holds_message(config)):
             return ManualRepair(config, external_oracle=external_oracle).execute()
-    except SchemaTooNewError as err:
+    except (SchemaTooNewError, PendingBackfillBudgetError) as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=1) from err
     except DaemonStartupRefused as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=err.exit_code) from err
@@ -498,6 +499,11 @@ def _supersede_moved_locally(
             )
             superseded = 0
             if apply:
+                from recall.db.schema import SCHEMA_VERSION, ensure_schema_on, get_schema_version
+
+                version = lease.call("supersede_schema_version", get_schema_version)
+                if version is None or version < SCHEMA_VERSION:
+                    ensure_schema_on(lease, embed_dim=config.embedding.dimensions, lenient=True)
                 superseded = lease.call(
                     "supersede_apply",
                     lambda conn: apply_moved_duplicates(conn, plans, queue_sidecar_deletes=False),
@@ -506,7 +512,7 @@ def _supersede_moved_locally(
         raise CliError(
             code=ErrorCode.RUNTIME, message=str(error), exit_code=error.exit_code
         ) from error
-    except SchemaTooNewError as err:
+    except (SchemaTooNewError, PendingBackfillBudgetError) as err:
         raise CliError(code=ErrorCode.RUNTIME, message=str(err), exit_code=1) from err
     except duckdb.IOException as err:
         if is_lock_conflict(err):

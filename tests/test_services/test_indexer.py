@@ -2618,9 +2618,15 @@ def test_identity_rewrite_preserves_embeddings() -> None:
     )
     _write_session(conn, session_v1, tail_facts=TailFacts(), turn=without_keyword_index())
 
+    from recall.db.lease import StandaloneLifetime
+
     # Insert embeddings
-    insert_message_embeddings(conn, [("m1", embed_vec, None)])
-    insert_tool_call_embeddings(conn, [("tc1", embed_vec)])
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:identity_change_embed") as tx,
+    ):
+        insert_message_embeddings(tx, [("m1", embed_vec, None)])
+        insert_tool_call_embeddings(tx, [("tc1", embed_vec)])
 
     before_me = conn.execute("SELECT COUNT(*) FROM message_embeddings").fetchone()
     before_tce = conn.execute("SELECT COUNT(*) FROM tool_call_embeddings").fetchone()
@@ -2705,9 +2711,15 @@ def test_content_change_invalidates_stale_embeddings() -> None:
             )
         ],
     )
+    from recall.db.lease import StandaloneLifetime
+
     _write_session(conn, session_v1, tail_facts=TailFacts(), turn=without_keyword_index())
-    insert_message_embeddings(conn, [("m1", embed_vec, None)])
-    insert_tool_call_embeddings(conn, [("tc1", embed_vec)])
+    with (
+        StandaloneLifetime().lease(conn) as lease,
+        lease.transaction("test:content_change_embed") as tx,
+    ):
+        insert_message_embeddings(tx, [("m1", embed_vec, None)])
+        insert_tool_call_embeddings(tx, [("tc1", embed_vec)])
 
     # Verify embeddings exist
     assert conn.execute("SELECT COUNT(*) FROM message_embeddings").fetchone() == (1,)
@@ -2774,8 +2786,14 @@ def test_rewrite_reuses_vector_at_a_position_with_an_empty_processed_row() -> No
                 Message(id="m1", session_id="shift", idx=1, role=Role.ASSISTANT),
             ],
         )
+        from recall.db.lease import StandaloneLifetime
+
         _write_session(conn, old, tail_facts=TailFacts(), turn=without_keyword_index())
-        insert_message_embeddings(conn, [("m1", None, None)])
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:rewrite_empty_processed_row") as tx,
+        ):
+            insert_message_embeddings(tx, [("m1", None, None)])
         rewritten = old.model_copy(deep=True)
         rewritten.messages[0].content = "new leading message"
         rewritten.messages[0].content_embedding = None
@@ -2865,8 +2883,14 @@ def test_rewrite_removes_empty_processed_marker_when_embedding_input_changes() -
                 )
             ],
         )
+        from recall.db.lease import StandaloneLifetime
+
         _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())
-        insert_message_embeddings(conn, [("m", None, None)])
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:rewrite_empty_processed_marker") as tx,
+        ):
+            insert_message_embeddings(tx, [("m", None, None)])
         session.messages[0].content = "changed"
 
         _write_session(conn, session, tail_facts=TailFacts(), turn=without_keyword_index())

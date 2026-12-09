@@ -205,8 +205,14 @@ def test_indexer_does_not_preserve_stale_blank_body_content_embedding() -> None:
                 ),
             ],
         )
+        from recall.db.lease import StandaloneLifetime
+
         _write_session(conn, original, tail_facts=TailFacts(), turn=without_keyword_index())
-        insert_message_embeddings(conn, [("m0", [1.0, 0.0], [0.0, 1.0])])
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:blank_vec_embed") as tx,
+        ):
+            insert_message_embeddings(tx, [("m0", [1.0, 0.0], [0.0, 1.0])])
 
         rewritten = Session(
             id="s-blank-vec",
@@ -261,8 +267,14 @@ def test_move_carryover_drops_stale_blank_content_vector_and_keeps_thinking_vect
                 "'', '[repo] valid thought')",
                 [mid],
             )
+        from recall.db.lease import StandaloneLifetime
+
         # Predecessor has legacy stale blank-body content vector + valid thinking vector
-        insert_message_embeddings(conn, [("p0", [1.0, 0.0], [0.0, 1.0])])
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:move_carryover_embed") as tx,
+        ):
+            insert_message_embeddings(tx, [("p0", [1.0, 0.0], [0.0, 1.0])])
 
         _carry_stored_contexts(conn, predecessor_id="pred", successor_id="succ")
         _carry_stored_vectors(conn, predecessor_id="pred", successor_id="succ")
@@ -295,8 +307,14 @@ def test_same_id_rewrite_does_not_reuse_legacy_blank_body_vector() -> None:
                 ),
             ],
         )
+        from recall.db.lease import StandaloneLifetime
+
         _write_session(conn, original, tail_facts=TailFacts(), turn=without_keyword_index())
-        insert_message_embeddings(conn, [("m0", [1.0, 0.0], None)])
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:same_id_rewrite_embed") as tx,
+        ):
+            insert_message_embeddings(tx, [("m0", [1.0, 0.0], None)])
 
         # Same ID, context disabled, body equals old concatenation "[repo]  "
         rewritten = Session(

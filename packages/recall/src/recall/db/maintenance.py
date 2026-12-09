@@ -168,6 +168,17 @@ def rebuild_indexes(conn: duckdb.DuckDBPyConnection) -> IndexRebuildResult:
         created += 1
         healed.append(name)
 
+    from recall.db.lease import StandaloneLifetime
+    from recall.db.migrations import table_exists
+    from recall.db.pending_embeds import rebuild_session_pending_embeds
+
+    if table_exists(conn, "session_pending_embeds"):
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("rebuild_indexes:pending_embeds") as transaction,
+        ):
+            rebuild_session_pending_embeds(transaction)
+
     conn.execute("CHECKPOINT")
     elapsed = time.perf_counter() - start
     logger.info(

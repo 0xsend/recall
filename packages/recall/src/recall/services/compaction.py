@@ -59,6 +59,7 @@ DATA_TABLES = (
     "usage_log_cursors",
     "message_embeddings",
     "tool_call_embeddings",
+    "session_pending_embeds",
     "embedding_cache",
     "index_migration_scope",
 )
@@ -372,7 +373,12 @@ def _copy_database(conn: duckdb.DuckDBPyConnection, config: AppConfig) -> dict[s
     else:
         _drop_fts_shadow_schemas(conn)
 
+    from recall.db.schema import get_schema_version
+
+    copied_version = get_schema_version(conn)
     for table in (*DATA_TABLES, *SINGLETON_TABLES):
+        if table == "session_pending_embeds" and (copied_version is None or copied_version < 45):
+            continue
         row_count = _verify_table_count(conn, table)
         tables_copied[table] = row_count
         logger.info("verified copied table=%s rows=%d", table, row_count)

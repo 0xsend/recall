@@ -1421,19 +1421,28 @@ def test_status_does_not_mix_embedding_counts_with_later_raw_publication(
 
 
 def _admission_backend(server: RpcServer, monkeypatch: pytest.MonkeyPatch) -> EmbedPhaseState:
+    from recall.db.queries import insert_message_embeddings
+
     backend = DeterministicBackend(server._config.embedding.dimensions)
     state = EmbedPhaseState(_config=server._config, backend=backend)
     server._embed_state = state
     monkeypatch.setattr(server, "_get_embed_backend", lambda: backend)
-    server._database.call(
-        "fixture",
-        lambda conn: conn.execute(
-            "INSERT INTO message_embeddings(message_id, content_embedding) "
-            "SELECT m.id, ? FROM messages m JOIN sessions s ON s.id = m.session_id "
-            "WHERE s.source_session_id = 'live-mid-tool' ORDER BY m.idx LIMIT 1",
-            [[0.25] * backend.dimensions],
-        ).fetchall(),
-    )
+
+    def seed_embedding(lease) -> None:
+        rows = lease.call(
+            "fixture:select_msg",
+            lambda conn: conn.execute(
+                "SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id "
+                "WHERE s.source_session_id = 'live-mid-tool' ORDER BY m.idx LIMIT 1"
+            ).fetchall(),
+        )
+        if rows:
+            with lease.transaction("fixture:seed_embedding") as tx:
+                insert_message_embeddings(
+                    tx, [(str(rows[0][0]), [0.25] * backend.dimensions, None)]
+                )
+
+    server._database.run("fixture", seed_embedding)
     return state
 
 

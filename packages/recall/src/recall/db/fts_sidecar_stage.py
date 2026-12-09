@@ -76,6 +76,11 @@ class KeywordStage:
         self.rows: dict[KeywordKey, _StagedRow] = {}
         self.intents: Counter[KeywordKey] = Counter()
 
+    @property
+    def transaction(self) -> TransactionCapability:
+        """The active transaction capability owned by this keyword turn."""
+        return self._unit
+
     def messages(self, rows: Iterable[tuple[str, str, str]]) -> None:
         """Stage `(message_id, fts_content, fts_thinking)` rows."""
         self._stage(

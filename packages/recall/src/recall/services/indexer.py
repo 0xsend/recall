@@ -58,9 +58,13 @@ from recall.db.connection import batched_read_batches, registered_relation
 from recall.db.fatal import is_fatal_db_invalidation
 from recall.db.fts_sidecar import ensure_sidecar
 from recall.db.fts_sidecar_stage import KeywordStage, KeywordTurn, OwnedKeywordTurn, Publication
-from recall.db.lease import DbLease, StandaloneLifetime
+from recall.db.lease import DbLease, StandaloneLifetime, TransactionCapability
 from recall.db.mutations import execute_count
 from recall.db.queries import (
+    delete_message_embeddings,
+    delete_removed_messages,
+    delete_removed_tool_calls,
+    delete_tool_call_embeddings,
     delete_tool_call_tail_facts,
     fetch_tool_use_ids,
     id_set_predicate,
@@ -457,7 +461,7 @@ def _insert_messages(
         )
         for message in materialized
     }
-    insert_messages(conn, materialized, context_by_message=contexts)
+    insert_messages(stage.transaction, materialized, context_by_message=contexts)
     stage.messages(
         (
             message.id,
@@ -1341,12 +1345,9 @@ def _recompute_context_for_rows(
                         f"UPDATE message_state SET {set_sql} WHERE message_id = ?",
                         rows_for_cohort,
                     )
-                conn.execute(
-                    f"DELETE FROM message_embeddings WHERE message_id IN ({placeholders})",
-                    message_ids,
-                )
+                delete_message_embeddings(stage.transaction, message_ids)
                 if embedding_rows:
-                    insert_message_embeddings(conn, embedding_rows)
+                    insert_message_embeddings(stage.transaction, embedding_rows)
                 stage.messages(
                     (message_id, fts_content, fts_thinking)
                     for _context, _mode, fts_content, fts_thinking, message_id in updates
@@ -2368,10 +2369,10 @@ def _incremental_write_session(
             )
         tool_calls = list(_collect_tool_calls(session))
         if tool_calls:
-            insert_tool_calls(conn, tool_calls)
+            insert_tool_calls(stage.transaction, tool_calls)
             _stage_tool_calls(stage, tool_calls)
         _write_tail_facts(conn, session.id, tool_calls, tail_facts)
-        _insert_session_embeddings(conn, session.messages, tool_calls)
+        _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
         _publish_session_binding(conn, session)
         if on_commit is not None:
             on_commit()
@@ -2467,10 +2468,10 @@ def _insert_new_session(
             context_mode=context_mode,
         )
         tool_calls = list(_collect_tool_calls(session))
-        insert_tool_calls(conn, tool_calls)
+        insert_tool_calls(stage.transaction, tool_calls)
         _stage_tool_calls(stage, tool_calls)
         _write_tail_facts(conn, session.id, tool_calls, tail_facts)
-        _insert_session_embeddings(conn, session.messages, tool_calls)
+        _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
         _publish_session_binding(conn, session)
         if on_commit is not None:
             on_commit()
@@ -2540,7 +2541,7 @@ def _write_tail_facts(
 
 
 def _insert_session_embeddings(
-    conn: duckdb.DuckDBPyConnection,
+    transaction: TransactionCapability,
     messages: list[Message],
     tool_calls: list[ToolCall],
     *,
@@ -2565,7 +2566,7 @@ def _insert_session_embeddings(
             if msg.content_embedding is not None or msg.thinking_embedding is not None
         ]
     if msg_emb_rows:
-        insert_message_embeddings(conn, msg_emb_rows)
+        insert_message_embeddings(transaction, msg_emb_rows)
 
     tc_emb_rows: list[tuple[str, list[float] | None]]
     if mark_all:
@@ -2575,7 +2576,7 @@ def _insert_session_embeddings(
             (tc.id, tc.bash_embedding) for tc in tool_calls if tc.bash_embedding is not None
         ]
     if tc_emb_rows:
-        insert_tool_call_embeddings(conn, tc_emb_rows)
+        insert_tool_call_embeddings(transaction, tc_emb_rows)
 
 
 def _sync_existing_session(
@@ -2820,19 +2821,14 @@ def _delete_removed_rows(
     *,
     stage: KeywordStage,
 ) -> None:
+    del conn
     removed_ids = sorted(set(existing_ids) - set(desired_ids))
     if not removed_ids:
         return
     if table == "messages":
-        owned, params = id_set_predicate("message_id", removed_ids)
-        conn.execute(f"DELETE FROM message_embeddings WHERE {owned}", params)
-        conn.execute(f"DELETE FROM message_state WHERE {owned}", params)
+        delete_removed_messages(stage.transaction, removed_ids)
     elif table == "tool_calls":
-        owned, params = id_set_predicate("tool_call_id", removed_ids)
-        conn.execute(f"DELETE FROM tool_call_embeddings WHERE {owned}", params)
-        delete_tool_call_tail_facts(conn, removed_ids)
-    removed, params = id_set_predicate("id", removed_ids)
-    conn.execute(f"DELETE FROM {table} WHERE {removed}", params)
+        delete_removed_tool_calls(stage.transaction, removed_ids)
     stage.removed("message" if table == "messages" else "tool_call", removed_ids)
 
 
@@ -3181,11 +3177,10 @@ def _upsert_messages(
     # A per-message DELETE with nullable vector predicates scans the populated
     # embedding table repeatedly. Delete known-obsolete rows in bounded groups,
     # inside this transaction and before inserting any replacement vectors.
-    for batch in batched(obsolete_embedding_ids, 256):
-        obsolete, params = id_set_predicate("message_id", batch)
-        conn.execute(f"DELETE FROM message_embeddings WHERE {obsolete}", params)
+    if obsolete_embedding_ids:
+        delete_message_embeddings(stage.transaction, obsolete_embedding_ids)
     if emb_rows:
-        insert_message_embeddings(conn, emb_rows)
+        insert_message_embeddings(stage.transaction, emb_rows)
 
 
 def _upsert_tool_calls(
@@ -3223,13 +3218,12 @@ def _upsert_tool_calls(
     _update_tool_calls(conn, changed_tool_calls, existing_rows)
     _stage_tool_calls(stage, changed_tool_calls)
     if stale_tc_ids:
-        stale, params = id_set_predicate("tool_call_id", stale_tc_ids)
-        conn.execute(f"DELETE FROM tool_call_embeddings WHERE {stale}", params)
+        delete_tool_call_embeddings(stage.transaction, stale_tc_ids)
     if new_tool_calls:
-        insert_tool_calls(conn, new_tool_calls)
+        insert_tool_calls(stage.transaction, new_tool_calls)
         _stage_tool_calls(stage, new_tool_calls)
     if embedding_rows:
-        insert_tool_call_embeddings(conn, embedding_rows)
+        insert_tool_call_embeddings(stage.transaction, embedding_rows)
 
 
 _TOOL_CALL_UPDATE_ASSIGNMENTS = (
@@ -3285,6 +3279,9 @@ def _update_tool_calls(
         for tool_call in batch:
             values = _tool_call_row_values(tool_call)
             existing = _canonicalize_tool_call_row(existing_rows[tool_call.id][:15])
+            assert tool_call.session_id == existing[1], (
+                f"tool_call {tool_call.id} changed session_id during update"
+            )
             desired = _canonicalize_tool_call_row(values)
             changed_columns = _changed_column_mask(existing[1:], desired[1:])
             if changed_columns:
