@@ -395,6 +395,7 @@ class RawIndexRequest:
     parser: SessionParser
     full: bool = False
     host: str | None = None
+    respect_capture_limit_parks: bool = False
     changed: bool = False
     context: _ContextCounters = field(default_factory=_ContextCounters)
 

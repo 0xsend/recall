@@ -36,9 +36,9 @@ type KeywordMembership = SettledKeywords | PendingKeywords
 
 
 def keyword_membership(
-    path: SourcePath, *, bound: bool, pending: bool, unknown: bool
+    path: SourcePath, *, bound: bool, pending: bool, unknown: bool, requires_session: bool = True
 ) -> KeywordMembership:
-    if not bound:
+    if requires_session and not bound:
         return PendingKeywords(path, "captured source lacks its acknowledged canonical session")
     if unknown:
         return PendingKeywords(
@@ -54,6 +54,7 @@ def keyword_membership(
 @dataclass(frozen=True)
 class SourceSelection:
     paths: tuple[SourcePath, ...]
+    binding_optional: frozenset[SourcePath] = frozenset()
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.paths) <= SOURCE_SCOPE_LIMIT or len(set(self.paths)) != len(
@@ -80,9 +81,16 @@ class SourceSelection:
             [[path.source for path in self.paths], [path.path for path in self.paths]],
         ).fetchall()
         assert len(rows) == len(self.paths), "canonical source binding is not unique"
-        return tuple(
-            keyword_membership(
-                SourcePath(source, path), bound=bound, pending=pending, unknown=unknown
+        memberships = []
+        for source, source_path, bound, pending, unknown in rows:
+            path = SourcePath(source, source_path)
+            memberships.append(
+                keyword_membership(
+                    path,
+                    bound=bound,
+                    pending=pending,
+                    unknown=unknown,
+                    requires_session=path not in self.binding_optional,
+                )
             )
-            for source, path, bound, pending, unknown in rows
-        )
+        return tuple(memberships)
