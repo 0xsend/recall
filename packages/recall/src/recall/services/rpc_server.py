@@ -8,6 +8,7 @@ import os
 import signal
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from collections import deque
@@ -222,9 +223,12 @@ if TYPE_CHECKING:
     from recall.core.daemon_status import ReconciliationStatus
     from recall.db.fts_sidecar_stage import Publication
     from recall.db.source_files import SourceFile
+    from recall.parsers import SessionParser
+    from recall.parsers.discovery import DiscoveryScope
     from recall.services.coordinator import (
         GenerationReceipt,
         IndexRequestScope,
+        PreparedRawCycle,
         PreparedRawSource,
         RawCommitResult,
         RawIndexRequest,
@@ -233,6 +237,7 @@ if TYPE_CHECKING:
     )
     from recall.services.daemon import FtsSidecarSyncOutcome
     from recall.services.embed_phase import EmbedPhaseState, PendingEmbeds, PreparedEmbedCycle
+    from recall.services.index_migration import IndexMigrationStatus
     from recall.services.indexer import IndexSummary, SessionContextStats
     from recall.services.live import LiveCoverage, LivePage
     from recall.services.usage_harvest import HarvestResult
@@ -2439,7 +2444,6 @@ class RpcServer:
         from recall.db.source_files import PresentSource, SourceCatalog
         from recall.services.coordinator import (
             RawIndexRequest,
-            persist_prepared_inventory,
             prepare_raw_cycle,
             reconciliation_status,
         )
@@ -2532,19 +2536,18 @@ class RpcServer:
                     # the writer, so an unchanged batch costs no writer turn.
                     commit = replace(event, event=unobserved(event.event, present))
                 if not isinstance(commit.event, InventoryBatch) or commit.event.has_updates:
-                    generation, _ = await self._writer_call(
+                    generation, migration_pending = await self._writer_call(
                         lambda commit=commit, generation=generation: self._database.call(
                             "database_work",
-                            lambda conn: persist_prepared_inventory(
-                                commit,
-                                generation,
-                                conn=conn,
-                                on_enrichment_change=self._invalidate_moved_history,
+                            lambda conn: self._persist_inventory_event(
+                                conn, config, commit, generation
                             ),
                         ),
                         "requested inventory commit",
                         affects_enrichment=False,
                     )
+                    if migration_pending:
+                        self._raw_wakeup.set()
             if event.event is None:
                 # One read per root, taken before any batch of it is compared.
                 census = await self._run_readonly(
@@ -4070,7 +4073,13 @@ class RpcServer:
         self._keyword_dirty = was_dirty or searchable_changed(result)
         return result
 
-    def _finish_index_migration(self, conn: duckdb.DuckDBPyConnection, config: AppConfig) -> None:
+    def _finish_index_migration(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        config: AppConfig,
+        *,
+        inventory: tuple[SessionParser, DiscoveryScope] | None = None,
+    ) -> IndexMigrationStatus:
         from recall.services.daemon import FtsSidecarStartupResult
         from recall.services.index_migration import maybe_complete_migration
 
@@ -4085,7 +4094,43 @@ class RpcServer:
                 and startup.bootstrap_messages_done
                 and startup.bootstrap_tool_calls_done
             )
-        maybe_complete_migration(conn, config, keyword_index_ready=ready, observer=self._jobs)
+        return maybe_complete_migration(
+            conn, config, keyword_index_ready=ready, observer=self._jobs, inventory=inventory
+        )
+
+    def _persist_inventory_event(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        config: AppConfig,
+        prepared: PreparedRawCycle,
+        generation: int | None,
+        *,
+        confirmed_count: int | None = None,
+    ) -> tuple[int, bool]:
+        from recall.services.coordinator import persist_prepared_inventory
+        from recall.services.reconciler import InventoryResult
+
+        generation, _ = persist_prepared_inventory(
+            prepared,
+            generation,
+            conn=conn,
+            on_enrichment_change=self._invalidate_moved_history,
+            confirmed_count=confirmed_count,
+        )
+        event = prepared.event
+        if (
+            sys.platform == "darwin"
+            and isinstance(event, InventoryResult)
+            and event.complete
+            and event.finalize_scope
+            and event.scope is not None
+            and event.scope.source_wide
+        ):
+            status = self._finish_index_migration(
+                conn, config, inventory=(prepared.parser, event.scope)
+            )
+            return generation, status.phase == "running"
+        return generation, False
 
     @property
     def _keyword_sync_owed(self) -> bool:
@@ -5934,7 +5979,7 @@ class RpcServer:
 
     async def _run_inventory_loop(self) -> None:
         from recall.db.source_files import PresentSource, SourceCatalog
-        from recall.services.coordinator import persist_prepared_inventory, prepare_raw_cycle
+        from recall.services.coordinator import prepare_raw_cycle
         from recall.services.reconciler import InventoryBatch, unobserved
 
         while not self._shutdown_event.is_set():
@@ -5976,26 +6021,27 @@ class RpcServer:
                             conn: duckdb.DuckDBPyConnection,
                             event=event,
                             generation=generation,
+                            config=cfg,
                             expected_epoch: int = epoch,
                             confirmed_count: int = confirmed_count,
-                        ) -> tuple[int | None, tuple[str, ...]]:
+                        ) -> tuple[int | None, bool]:
                             if expected_epoch != self._database_epoch:
-                                return None, ()
-                            return persist_prepared_inventory(
+                                return None, False
+                            return self._persist_inventory_event(
+                                conn,
+                                config,
                                 event,
                                 generation,
-                                conn=conn,
-                                on_enrichment_change=self._invalidate_moved_history,
                                 confirmed_count=confirmed_count,
                             )
 
-                        generation, _ = await self._writer_call(
+                        generation, migration_pending = await self._writer_call(
                             persist_event, "inventory batch", affects_enrichment=False
                         )
                         # The catalog's modification time supplies inventory activity
                         # evidence. Observing old metadata changes is catch-up, not
                         # a live event, even when the source was captured before.
-                        if isinstance(event.event, InventoryBatch):
+                        if isinstance(event.event, InventoryBatch) or migration_pending:
                             # Only sources the catalog did not already hold reach
                             # this point, and a newly catalogued one is pending.
                             self._raw_wakeup.set()

@@ -366,6 +366,8 @@ INSERT OR IGNORE INTO index_migration_jobs (singleton, target_version, phase)
 VALUES (TRUE, 0, 'idle');
 
 CREATE TABLE IF NOT EXISTS index_migration_scope (
+    -- Keep the original captured key when an open obligation changes spelling.
+    -- Source and path identify the current catalog binding for verification.
     source_key TEXT PRIMARY KEY,
     source TEXT NOT NULL,
     source_path TEXT NOT NULL,
