@@ -6870,9 +6870,6 @@ class RpcServer:
             return EmbedBatchResult(-1)
 
         repaired = await self._run_semantic_repair(config, state)
-        if is_paused(config) or self._shutdown_event.is_set():
-            state.record_outcome("paused")
-            return EmbedBatchResult(0, repaired=repaired)
         state.last_error = None
         state.enter_stage("snapshot")
         started = time.monotonic()
