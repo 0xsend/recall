@@ -391,7 +391,7 @@ class IndexRequestScope:
 class RawIndexRequest:
     """Per-path options and results owned by a bounded shared-queue request."""
 
-    config: AppConfig
+    config: AppConfig | None
     parser: SessionParser
     full: bool = False
     host: str | None = None

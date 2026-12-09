@@ -2629,7 +2629,7 @@ class RpcServer:
                         self.index_session_now(
                             Path(captured.source_path),
                             request=RawIndexRequest(
-                                config=config,
+                                config=None,
                                 parser=event.parser,
                                 respect_capture_limit_parks=True,
                             ),
@@ -4295,7 +4295,9 @@ class RpcServer:
         from recall.services.coordinator import SettledGeneration, UnsettledGeneration, is_paused
 
         try:
-            cfg = request.config if request else self._load_runtime_config()
+            cfg = request.config if request is not None else None
+            if cfg is None:
+                cfg = self._load_runtime_config()
             if is_paused(cfg) or self._shutdown_event.is_set():
                 return
             epoch = self._database_epoch
@@ -4490,7 +4492,8 @@ class RpcServer:
                 )
                 request = self._raw_requests.get(SourcePath(item.source, item.source_path))
                 if request is not None:
-                    config = request.config
+                    if request.config is not None:
+                        config = request.config
                     parsers[item.source] = request.parser
             try:
                 prepared = await self._await_shared_conn_work(
