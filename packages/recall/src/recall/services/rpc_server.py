@@ -6767,6 +6767,7 @@ class RpcServer:
     async def _run_semantic_repair(self, config: AppConfig, state: EmbedPhaseState) -> int:
         from recall.db.semantic_repair import (
             GeneratedRepairs,
+            RepairBatch,
             advance_semantic_audit,
             publish_semantic_repairs,
             select_semantic_repairs,
@@ -6774,7 +6775,9 @@ class RpcServer:
         from recall.services.coordinator import is_paused
         from recall.services.embeddings import generate_semantic_repairs
 
-        def snapshot(lease: DbLease):
+        def snapshot(lease: DbLease) -> RepairBatch:
+            if is_paused(config) or self._shutdown_event.is_set():
+                return RepairBatch((), (), ())
             batch = lease.call("semantic_repair:select", select_semantic_repairs)
             now = time.monotonic()
             if config.daemon.embed and now >= state.semantic_audit_next_at:
@@ -6811,11 +6814,17 @@ class RpcServer:
 
         if is_paused(config) or self._shutdown_event.is_set():
             return 0
+
+        def commit(lease: DbLease) -> int:
+            # Pause takes the same writer turn. It may have won while this
+            # generated batch was waiting for admission.
+            if is_paused(config) or self._shutdown_event.is_set():
+                return 0
+            return publish_semantic_repairs(lease, generated)
+
         state.enter_stage("semantic-repair-commit")
         return await self._enrichment_writer_call(
-            lambda: self._database.run(
-                "semantic_repair:commit", lambda lease: publish_semantic_repairs(lease, generated)
-            ),
+            lambda: self._database.run("semantic_repair:commit", commit),
             "semantic repair commit",
         )
 
@@ -6861,6 +6870,9 @@ class RpcServer:
             return EmbedBatchResult(-1)
 
         repaired = await self._run_semantic_repair(config, state)
+        if is_paused(config) or self._shutdown_event.is_set():
+            state.record_outcome("paused")
+            return EmbedBatchResult(0, repaired=repaired)
         state.last_error = None
         state.enter_stage("snapshot")
         started = time.monotonic()

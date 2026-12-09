@@ -949,6 +949,77 @@ def test_req_adapt_022_enrichment_waits_for_semantic_repair(
     asyncio.run(scenario())
 
 
+def test_acknowledged_pause_keeps_a_generated_semantic_repair_queued(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from recall.db.semantic_repair import insert_message_embeddings
+    from recall.services import embeddings
+
+    generate = embeddings.generate_semantic_repairs
+    generated = threading.Event()
+    publish = threading.Event()
+
+    def held_generation(*args):
+        result = generate(*args)
+        generated.set()
+        assert publish.wait(10), "repair generation was not released"
+        return result
+
+    monkeypatch.setattr(embeddings, "generate_semantic_repairs", held_generation)
+    monkeypatch.setattr(
+        embeddings, "get_backend", lambda config: DeterministicBackend(config.dimensions)
+    )
+    state = EmbedPhaseState(_config=server._config)
+
+    @server._database.leased_unit("seed repair")
+    def seed(lease):
+        row = lease.call(
+            "target",
+            lambda conn: conn.execute(
+                "SELECT message_id FROM message_state WHERE content <> '' LIMIT 1"
+            ).fetchone(),
+        )
+        assert row is not None
+        with lease.transaction("seed gap") as tx:
+            insert_message_embeddings(tx, [(row[0], None, None)])
+        return row[0]
+
+    async def scenario() -> None:
+        target = await server._writer_call(seed, "seed repair")
+        cycle = asyncio.create_task(server._run_embed_batch(server._config, state))
+        pause_waiting = asyncio.Event()
+
+        async def pause():
+            pause_waiting.set()
+            return await server._handle_daemon_pause({}, None)
+
+        try:
+            assert await asyncio.to_thread(generated.wait, 5)
+            async with server._write_lock:
+                pause_requested = asyncio.create_task(pause())
+                await pause_waiting.wait()
+                publish.set()
+                await wait_until(lambda: state.stage == "semantic-repair-commit")
+                assert not pause_requested.done()
+            assert await pause_requested == {"paused": True}
+            assert (await cycle).repaired == 0
+            gap = await server._run_readonly(
+                lambda conn: conn.execute(
+                    """SELECT e.content_embedding IS NULL, q.excluded_reason
+                       FROM message_embeddings e
+                       JOIN semantic_repair_queue q ON q.target_id=e.message_id
+                       WHERE e.message_id=? AND q.kind='message'""",
+                    [target],
+                ).fetchone()
+            )
+            assert gap == (True, None)
+        finally:
+            publish.set()
+            await asyncio.gather(cycle, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 async def complete_one_inventory_walk(server: RpcServer) -> None:
     task = asyncio.create_task(server._run_inventory_loop())
     try:
