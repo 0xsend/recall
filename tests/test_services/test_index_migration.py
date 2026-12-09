@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
 import pytest
 from lane_harness import lane_config
-from recall.core.config import AppConfig
+from recall.core.config import AppConfig, SourceConfig
 from recall.db import connect
 from recall.db.fts_sidecar import ensure_sidecar
 from recall.db.lease import StandaloneLifetime
@@ -30,6 +32,7 @@ from recall.services.coordinator import (
     capture_path,
     commit_prepared_raw_sources,
     observe_path,
+    prepare_raw_cycle,
     prepare_raw_sources,
     set_paused,
 )
@@ -644,6 +647,99 @@ def test_unsupported_settlement_survives_interrupt_and_resume(
 
 
 _CODEX_RECORD = b'{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}\n'
+
+
+@pytest.mark.parametrize("both_captured", [False, True])
+@pytest.mark.parametrize("limit_parked", [False, True])
+def test_migration_settles_captured_spellings(
+    config: AppConfig,
+    conn: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    both_captured: bool,
+    limit_parked: bool,
+) -> None:
+    from recall.services.rpc_server import RpcServer
+
+    targets = tmp_path.resolve() / "targets"
+    targets.mkdir()
+    links = tmp_path.resolve() / "links"
+    links.mkdir()
+    suffix = ".jsonl.zst" if limit_parked else ".jsonl"
+    original = targets / f"rollout-Example{suffix}"
+    canonical = targets / f"rollout-example{suffix}"
+    original.write_bytes(zstd.compress(_CODEX_RECORD) if limit_parked else _CODEX_RECORD)
+    if not canonical.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    route = links / f"rollout-link{suffix}"
+    route.symlink_to(original)
+    parser = CodexParser(roots=(links,))
+    config = replace(config, sources={"codex": SourceConfig(roots=(links,))})
+    _reconcile(parser, route, config, conn)
+    original_path = original.with_suffix("") if limit_parked else original
+    original_indexed_at = _session_indexed_at(conn, parser, original_path)
+    messages = _message_snapshot(conn)
+    if both_captured:
+        # Older discovery could publish a second key for this same entry.
+        _, _, signature = capture_path(parser, route)
+        other = original_path.with_name("rollout-EXAMPLE.jsonl")
+        SourceCatalog(conn, clock=time.time).observe("codex", str(links), str(other), signature)
+    conn.execute("UPDATE runtime_state SET index_migration_version = 0 WHERE singleton")
+    started = begin_migration(conn, config, observer=StandaloneLifetime())
+    assert started.captured == (2 if both_captured else 1)
+    original.rename(canonical)
+    if limit_parked:
+        canonical.write_bytes(zstd.compress(_CODEX_RECORD * 50))
+        monkeypatch.setattr(
+            "recall.parsers.compressed.MAX_COMPRESSED_CAPTURE_BYTES", len(_CODEX_RECORD) * 2
+        )
+    _reconcile(parser, route, config, conn)
+    assert migration_status(conn).completed == 0
+    new_path = canonical.with_suffix("") if limit_parked else canonical
+    before_bind = _catalog_row(conn, parser, new_path)
+    server = RpcServer(config=config)
+    generation = None
+    for event in prepare_raw_cycle(config, source=parser.source):
+        generation, _ = server._persist_inventory_event(conn, config, event, generation)
+
+    if limit_parked:
+        # The unchanged park is already authoritative. Its prior history stays
+        # available and there is no additional full reparse or timestamp update.
+        parked = _catalog_row(conn, parser, new_path)
+        assert parked.desired_generation == before_bind.desired_generation
+        assert parked.last_error == "unsupported"
+        assert not parked.current
+        assert _session_indexed_at(conn, parser, original_path) == original_indexed_at
+        assert _message_snapshot(conn) == messages
+    else:
+        assert migration_status(conn).completed == 0
+        pending = _catalog_row(conn, parser, new_path)
+        assert pending.desired_generation == before_bind.desired_generation + 1
+        assert not pending.current
+        _reconcile(parser, route, config, conn)
+        assert _catalog_row(conn, parser, new_path).current
+        row = conn.execute(
+            "SELECT messages.id FROM messages JOIN source_files USING (session_id) "
+            "WHERE source_files.source_key = ?",
+            [source_key("codex", str(new_path))],
+        ).fetchone()
+        assert row is not None
+        conn.execute(
+            "INSERT INTO fts_sidecar_pending (kind, id, op) VALUES ('message', ?, 'upsert')",
+            [row[0]],
+        )
+        pending_keywords = _complete(conn, config)
+        assert pending_keywords.completed == started.captured
+        assert pending_keywords.applied_version == 0
+        conn.execute("DELETE FROM fts_sidecar_pending WHERE id = ?", [row[0]])
+
+    done = _complete(conn, config)
+    assert (done.phase, done.remaining, done.applied_version) == (
+        "idle",
+        0,
+        INDEX_MIGRATION_VERSION,
+    )
+    assert done.captured == done.completed == started.captured
 
 
 def _seed_limit_parked_migration(
