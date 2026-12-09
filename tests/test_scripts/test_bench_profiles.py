@@ -30,7 +30,14 @@ from recall import _native
 from scripts.recall_bench import load
 from scripts.recall_bench.daemon import Profile
 from scripts.recall_bench.evidence import JobFailed, Result
-from scripts.recall_bench.load import Appended, Call, Driver, ExitWatch, Freshness
+from scripts.recall_bench.load import (
+    Appended,
+    Call,
+    Driver,
+    ExitWatch,
+    Freshness,
+    LiveDrainObserver,
+)
 from scripts.recall_bench.turns import TURN_STAGES
 from scripts.recall_bench.visibility import Searchable, Visibility, Witness
 from scripts.recall_bench.workload import Appender, Workload, Write
@@ -1198,3 +1205,30 @@ def test_selective_show_hiding_the_searched_record_cannot_finish_freshness() -> 
         assert isinstance(show_at, float)
         assert show_at >= first_show + 31
         assert row["search_field"] == "content"
+
+
+def test_live_drain_follows_empty_pages_and_restarts_exhausted_traversals() -> None:
+    observer = LiveDrainObserver(256)
+
+    def reply(cursor: str | None) -> None:
+        observer.observe(
+            Call(
+                "observer-0",
+                "drain",
+                observer.next_command().argv,
+                0.0,
+                0.1,
+                0,
+                None,
+                {"sessions": [], "next_cursor": cursor},
+            )
+        )
+
+    assert observer.next_command().argv == ("live", "--json", "--limit", "256")
+    reply("page-two")
+    assert observer.next_command().argv[-2:] == ("--cursor", "page-two")
+    reply(None)
+    assert observer.next_command().argv == ("live", "--json", "--limit", "256")
+    reply("page-two")
+    with pytest.raises(JobFailed, match="continuation is invalid"):
+        reply("page-two")

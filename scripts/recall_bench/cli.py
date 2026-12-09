@@ -57,6 +57,9 @@ def _check_grammar(argv: tuple[str, ...]) -> None:
             _limit(limit)
         case ("live", "--json", "--limit", limit) | ("live", "--json", "--fresh", "--limit", limit):
             _limit(limit)
+        case ("live", "--json", "--limit", limit, "--cursor", cursor):
+            _limit(limit)
+            _value("cursor", cursor)
         case ("live", "--json", "--fresh"):
             pass
         case ("show", "--json", session) | ("show", "--json", "--tools", "--thinking", session):
@@ -102,8 +105,9 @@ class Command:
         return cls(("daemon", "status", "--json", "--limit", str(limit)))
 
     @classmethod
-    def live(cls, limit: int) -> Command:
-        return cls(("live", "--json", "--limit", str(limit)))
+    def live(cls, limit: int, *, cursor: str | None = None) -> Command:
+        argv = ("live", "--json", "--limit", str(limit))
+        return cls(argv if cursor is None else (*argv, "--cursor", cursor))
 
     @classmethod
     def live_fresh(cls, limit: int | None = None) -> Command:

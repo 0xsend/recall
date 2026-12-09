@@ -41,6 +41,7 @@ CHECK_SECONDS = 1.0
 SAMPLE_SECONDS = 1.0
 CALL_TIMEOUT_SECONDS = 60.0
 OUTPUT_TAIL_BYTES = 2000
+DRAIN_PAGE_MAX = 4096
 
 # A caller's next command, or None when it has no more.
 Next = Callable[[], Command | None]
@@ -71,6 +72,33 @@ class Call:
             "status": self.status,
             "error": self.error,
         }
+
+
+class LiveDrainObserver:
+    """Continue live pages until exhaustion, then start a fresh traversal."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.cursor: str | None = None
+        self.seen: set[str] = set()
+
+    def next_command(self) -> Command:
+        return Command.live(self.limit, cursor=self.cursor)
+
+    def observe(self, call: Call) -> None:
+        if not call.succeeded or call.document is None:
+            raise JobFailed("drain_call", "live drain observation failed", error=call.error)
+        if "next_cursor" not in call.document:
+            raise JobFailed("drain_page", "live drain response omitted next_cursor")
+        cursor = call.document["next_cursor"]
+        if cursor is None:
+            self.cursor = None
+            self.seen.clear()
+            return
+        if not isinstance(cursor, str) or cursor in self.seen or len(self.seen) >= DRAIN_PAGE_MAX:
+            raise JobFailed("drain_page", "live drain continuation is invalid or exhausted")
+        self.seen.add(cursor)
+        self.cursor = cursor
 
 
 @dataclass(frozen=True)
