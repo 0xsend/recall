@@ -20,9 +20,10 @@ from typing import Final, Literal
 
 import duckdb
 
-from recall.core.fts_text import sql_derive_fts, sql_is_non_blank
+from recall.core.fts_text import sql_derive_fts
 from recall.core.ids import message_id, tool_call_id
 from recall.core.models import ParseResult
+from recall.core.semantic_repair import RepairKind
 from recall.core.source_io import open_source
 from recall.core.time import to_naive_utc, to_utc, utcnow_naive
 from recall.core.transcripts import transcript_file, transcript_identity
@@ -33,6 +34,11 @@ from recall.db.pending_embeds import (
     recompute_session_pending_embeds,
 )
 from recall.db.queries import delete_session, enqueue_session_sidecar_deletes
+from recall.db.semantic_repair import (
+    adopt_move_embeddings,
+    carry_move_context_embeddings,
+    carry_move_embeddings,
+)
 
 __all__ = [
     "MovedDuplicate",
@@ -679,11 +685,12 @@ def supersede_moved_duplicate(
             active: duckdb.DuckDBPyConnection,
         ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
             _carry_stored_contexts(
-                active, predecessor_id=plan.predecessor_id, successor_id=plan.successor_id
+                transaction,
+                active,
+                predecessor_id=plan.predecessor_id,
+                successor_id=plan.successor_id,
             )
-            _carry_stored_vectors(
-                active, predecessor_id=plan.predecessor_id, successor_id=plan.successor_id
-            )
+            carry_move_embeddings(transaction, plan.predecessor_id, plan.successor_id)
             # Claude owns absolute nullable totals through the adopted content's
             # scope. Other sources retain predecessor usage when the copy omits it,
             # including Grok's harvested totals (REQ-USAGE-014).
@@ -733,11 +740,11 @@ def supersede_moved_duplicate(
 
         def adopt_identity(active: duckdb.DuckDBPyConnection) -> None:
             for kind, mappings, companions, owner in (
-                ("message", messages, ("message_state", "message_embeddings"), "message_id"),
+                (RepairKind.MESSAGE, messages, ("message_state",), "message_id"),
                 (
-                    "tool",
+                    RepairKind.TOOL_CALL,
                     tools,
-                    ("tool_results", "tool_use_ids", "tool_call_embeddings"),
+                    ("tool_results", "tool_use_ids"),
                     "tool_call_id",
                 ),
             ):
@@ -752,7 +759,8 @@ def supersede_moved_duplicate(
                         f"UPDATE {table} SET {owner} = m.id "
                         f"FROM move_ids m WHERE {owner} = m.old_id"
                     )
-                if kind == "message":
+                adopt_move_embeddings(transaction, kind, plan.predecessor_id)
+                if kind == RepairKind.MESSAGE:
                     active.execute(
                         "UPDATE tool_calls SET message_id = m.id FROM move_ids m"
                         " WHERE message_id = m.old_id"
@@ -818,67 +826,12 @@ CARRIED_CONTEXTS_SELECT: Final = """
 """
 
 
-_CARRIED_CONTENT_NON_BLANK: Final = sql_is_non_blank("ss.content")
-_CARRIED_THINKING_NON_BLANK: Final = sql_is_non_blank("ss.thinking")
-
-CARRIED_MESSAGE_VECTORS_SELECT: Final = f"""
-    SELECT
-        s.id AS successor_message,
-        CASE WHEN {_CARRIED_CONTENT_NON_BLANK} THEN e.content_embedding ELSE NULL END,
-        CASE WHEN {_CARRIED_THINKING_NON_BLANK} THEN e.thinking_embedding ELSE NULL END
-    FROM messages p
-    JOIN message_state ps ON ps.message_id = p.id
-    JOIN message_embeddings e ON e.message_id = p.id
-    JOIN messages s ON s.session_id = ? AND s.idx = p.idx
-    JOIN message_state ss ON ss.message_id = s.id
-    LEFT JOIN message_embeddings target ON target.message_id = s.id
-    WHERE p.session_id = ? AND target.message_id IS NULL
-      AND ss.role = ps.role
-      AND ss.content IS NOT DISTINCT FROM ps.content
-      AND ss.thinking IS NOT DISTINCT FROM ps.thinking
-      AND COALESCE(ss.context_text, '') = COALESCE(ps.context_text, '')
-      AND COALESCE(ss.context_mode, 'off') = COALESCE(ps.context_mode, 'off')
-      AND (
-          ({_CARRIED_CONTENT_NON_BLANK} AND e.content_embedding IS NOT NULL)
-          OR ({_CARRIED_THINKING_NON_BLANK} AND e.thinking_embedding IS NOT NULL)
-      )
-"""
-
-
-CARRIED_TOOL_VECTORS_SELECT: Final = """
-    SELECT s.id AS successor_tool_call, e.bash_embedding
-    FROM tool_calls p
-    JOIN tool_call_embeddings e ON e.tool_call_id = p.id
-    JOIN tool_calls s ON s.session_id = ? AND s.idx = p.idx
-    LEFT JOIN messages pm ON pm.id = p.message_id
-    LEFT JOIN messages sm ON sm.id = s.message_id
-    LEFT JOIN tool_call_embeddings target ON target.tool_call_id = s.id
-    WHERE p.session_id = ? AND target.tool_call_id IS NULL
-      AND s.bash_command IS NOT DISTINCT FROM p.bash_command
-      AND ((p.message_id IS NULL AND s.message_id IS NULL) OR pm.idx = sm.idx)
-"""
-
-
-def _carry_stored_vectors(
-    conn: duckdb.DuckDBPyConnection, *, predecessor_id: str, successor_id: str
-) -> None:
-    """Fill absent vector rows only for matching stored inputs at the same position.
-
-    Existing successor rows, including processed NULL markers, keep ownership.
-    Context transfer runs first so its vectors remain tied to the paid context.
-    """
-    conn.execute(
-        "INSERT INTO message_embeddings " + CARRIED_MESSAGE_VECTORS_SELECT,
-        [successor_id, predecessor_id],
-    )
-    conn.execute(
-        "INSERT INTO tool_call_embeddings " + CARRIED_TOOL_VECTORS_SELECT,
-        [successor_id, predecessor_id],
-    )
-
-
 def _carry_stored_contexts(
-    conn: duckdb.DuckDBPyConnection, *, predecessor_id: str, successor_id: str
+    transaction: TransactionCapability,
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    predecessor_id: str,
+    successor_id: str,
 ) -> None:
     """Give the survivor's messages the LLM context the predecessor paid for.
 
@@ -928,26 +881,7 @@ def _carry_stored_contexts(
               AND ({diff_pred})
             """
         )
-    conn.execute(
-        "DELETE FROM message_embeddings"
-        " WHERE message_id IN (SELECT successor_message FROM carried_contexts)"
-    )
-    content_non_blank = sql_is_non_blank("ms.content")
-    thinking_non_blank = sql_is_non_blank("ms.thinking")
-    conn.execute(
-        f"""
-        INSERT INTO message_embeddings (message_id, content_embedding, thinking_embedding)
-        SELECT
-            c.successor_message,
-            CASE WHEN {content_non_blank} THEN e.content_embedding ELSE NULL END,
-            CASE WHEN {thinking_non_blank} THEN e.thinking_embedding ELSE NULL END
-        FROM carried_contexts c
-        JOIN message_embeddings e ON e.message_id = c.predecessor_message
-        JOIN message_state ms ON ms.message_id = c.successor_message
-        WHERE ({content_non_blank} AND e.content_embedding IS NOT NULL)
-           OR ({thinking_non_blank} AND e.thinking_embedding IS NOT NULL)
-        """
-    )
+    carry_move_context_embeddings(transaction)
     conn.execute(
         "INSERT INTO fts_sidecar_pending(kind, id, op, queued_at)"
         " SELECT DISTINCT 'message', successor_message, 'upsert', ? FROM carried_contexts",

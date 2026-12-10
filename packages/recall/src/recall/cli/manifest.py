@@ -1096,8 +1096,9 @@ COMMANDS: dict[str, dict[str, Any]] = {
             " explicit pages; retry a new invocation, with no offline fallback. "
             "`enrichment_ready` is true when "
             "embedding is disabled, or when an embed phase is running, `raw_indexing_ready` "
-            "is true, both fresh counts are 0 and no embed error is set, so it is the drain "
-            "signal; "
+            "is true, both fresh counts are 0, semantic repair is complete and no embed error "
+            "is set. `reconciliation.enrichment_error` reports an ordinary enrichment error "
+            "when present, or the current semantic repair error. "
             "`embed_pending_eligible == 0` alone means only live sessions wait. `coverage[]` "
             "breaks the backlog down per source with `oldest_pending_age`; `source_page`/"
             "`next_cursor` page the per-file records; pass `next_cursor` back exactly as "
@@ -1105,12 +1106,16 @@ COMMANDS: dict[str, dict[str, Any]] = {
             "validation error. With no "
             "daemon, `--limit`/`--cursor` page the local catalog. `--fields reconciliation` "
             "projects the whole object and `--fields reconciliation.<key>` one of its keys, "
-            "e.g. `reconciliation.enrichment_ready`. See docs/reconciliation-operations.md."
+            "e.g. `reconciliation.enrichment_ready`. Page semantic repair exclusions "
+            "with `--excluded-after` and the returned "
+            "`reconciliation.semantic_repair.excluded_next`. "
+            "See docs/reconciliation-operations.md."
         ),
         "args": [],
         "options": [
             {"name": "limit", "type": "integer", "default": 10, "minimum": 1, "maximum": 256},
             {"name": "cursor", "type": "string"},
+            {"name": "excluded_after", "type": "string"},
             {"name": "fields", "type": "string"},
             {"name": "format", "type": "string", "enum": ["auto", "text", "json", "jsonl", "toon"]},
             {"name": "json", "type": "boolean", "default": False},

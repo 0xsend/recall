@@ -222,7 +222,7 @@ def test_migration_0045_upgrades_schema_44_preserves_rows_and_replays(
 
         ensure_schema(conn, embed_dim=4)
 
-        assert get_schema_version(conn) == SCHEMA_VERSION == 45
+        assert get_schema_version(conn) == SCHEMA_VERSION == 46
         assert _stored_pending(conn) == expected
         assert conn.execute("SELECT * FROM sessions ORDER BY id").fetchall() == before_sessions
         assert conn.execute("SELECT * FROM messages ORDER BY id").fetchall() == before_messages
@@ -258,7 +258,7 @@ def test_migration_0045_upgrades_schema_44_preserves_rows_and_replays(
 def test_migration_0045_sigkill_mid_backfill_rolls_back_atomically_and_retries(
     tmp_path: Path,
 ) -> None:
-    """SIGKILL after bucket 0 before COMMIT leaves schema 44 untouched; retry reaches 45."""
+    """A kill before COMMIT leaves schema 44 untouched and permits retry."""
     db_path = tmp_path / "sigkill_v44.duckdb"
     conn = _build_schema_44_db(db_path)
     try:
@@ -353,11 +353,11 @@ ensure_schema(conn, embed_dim=4)
     finally:
         ro.close()
 
-    # Retry succeeds atomically to schema 45 with exact counts and single audit row.
+    # Retry succeeds with exact counts and single audit row.
     rw = _native.duckdb_connect(str(db_path))
     try:
         ensure_schema(rw, embed_dim=4)
-        assert get_schema_version(rw) == 45
+        assert get_schema_version(rw) == SCHEMA_VERSION
         assert _stored_pending(rw) == expected
         assert rw.execute(
             "SELECT COUNT(*) FROM schema_migrations "
@@ -479,7 +479,7 @@ def test_bounded_backfill_45k_pending_at_24mb_and_10k_k_gt_1_at_16mb(tmp_path: P
     try:
         _configure_spill_and_limit(conn, "24MB", tmp_path / "spill_45k")
         ensure_schema(conn, embed_dim=2)
-        assert get_schema_version(conn) == 45
+        assert get_schema_version(conn) == SCHEMA_VERSION
     finally:
         conn.close()
 
@@ -515,7 +515,7 @@ def test_bounded_backfill_45k_pending_at_24mb_and_10k_k_gt_1_at_16mb(tmp_path: P
     try:
         _configure_spill_and_limit(conn, "16MB", tmp_path / "spill_10k")
         ensure_schema(conn, embed_dim=2)
-        assert get_schema_version(conn) == 45
+        assert get_schema_version(conn) == SCHEMA_VERSION
     finally:
         conn.close()
 
@@ -555,7 +555,7 @@ def test_backfill_handles_skewed_buckets_and_densely_embedded_source(
     try:
         _configure_spill_and_limit(conn, "16MB", tmp_path / "spill_dense")
         ensure_schema(conn, embed_dim=2)
-        assert get_schema_version(conn) == 45
+        assert get_schema_version(conn) == SCHEMA_VERSION
         assert conn.execute("SELECT COUNT(*) FROM session_pending_embeds").fetchone() == (0,)
     finally:
         conn.close()
@@ -577,7 +577,7 @@ def test_backfill_handles_skewed_buckets_and_densely_embedded_source(
         expected = _independent_oracle(conn)
         monkeypatch.setattr(pe, "_bucket_budget_bytes", lambda _c: (6_000, "16.0 MiB"))
         ensure_schema(conn, embed_dim=2)
-        assert get_schema_version(conn) == 45
+        assert get_schema_version(conn) == SCHEMA_VERSION
         assert _stored_pending(conn) == expected
     finally:
         conn.close()
@@ -752,11 +752,11 @@ def test_combined_leaves_and_grouping_slices_respect_max_backfill_buckets(
         conn.close()
 
 
-def test_interrupted_schema_44_manual_rebuild_recovers_before_upgrading_to_45(
+def test_interrupted_schema_44_manual_rebuild_recovers_before_upgrading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An interrupted schema-44 armed rebuild completes verification against its saved
-    schema-44 content oracle before upgrading to schema 45."""
+    schema-44 content oracle before upgrading."""
     import recall.db.schema as schema_mod
     from recall.db.fts_sidecar import open_sidecar, sidecar_path
     from recall.db.repair import load_repair_row
@@ -811,15 +811,15 @@ def test_interrupted_schema_44_manual_rebuild_recovers_before_upgrading_to_45(
         ro.close()
     assert (data_dir / "daemon-refused").exists()
 
-    # Now the candidate schema-45 build completes recovery against the saved schema-44 oracle,
-    # releases recovery, upgrades 44 -> 45, and populates exact `session_pending_embeds`.
+    # The candidate completes recovery against the saved schema-44 oracle,
+    # releases recovery, upgrades the schema, and populates exact `session_pending_embeds`.
     result = ManualRepair(config).execute()
     assert result.created > 0
     assert not (data_dir / "daemon-refused").exists()
 
     ro2 = _native.duckdb_connect(str(db_path), read_only=True)
     try:
-        assert get_schema_version(ro2) == 45
+        assert get_schema_version(ro2) == SCHEMA_VERSION
         assert load_repair_row(ro2).phase == "verified"
         assert _stored_pending(ro2) == expected
     finally:
@@ -901,12 +901,12 @@ def test_offline_rebuild_budget_error_propagates_without_refusal_hold_and_allows
             asyncio.run(server._run_startup_self_repair())
     assert not (data_dir / "daemon-refused").exists()
 
-    # After raising the limit (restoring normal budget), ordinary startup succeeds to schema 45.
+    # With the normal budget restored, startup reaches the current schema.
     asyncio.run(server._run_startup_self_repair())
     server._database.close()
     reopened = connect(config)
     try:
-        assert get_schema_version(reopened) == 45
+        assert get_schema_version(reopened) == SCHEMA_VERSION
         assert _stored_pending(reopened) == {"s-idle": (10, 0)}
     finally:
         reopened.close()
@@ -914,7 +914,7 @@ def test_offline_rebuild_budget_error_propagates_without_refusal_hold_and_allows
 
 def test_supersede_moved_apply_upgrades_schema_44_cleanly(tmp_path: Path) -> None:
     """`recall db supersede-moved --apply` on an unupgraded schema-44 database upgrades
-    cleanly to schema 45, executes `supersede_moved_duplicate` (`delete_session` against
+    cleanly to the current schema, executes `supersede_moved_duplicate` (`delete_session` against
     `session_pending_embeds`), and matches the independent recount."""
     import hashlib
 
@@ -1006,7 +1006,7 @@ def test_supersede_moved_apply_upgrades_schema_44_cleanly(tmp_path: Path) -> Non
 
     ro = _native.duckdb_connect(str(db_path), read_only=True)
     try:
-        assert get_schema_version(ro) == 45
+        assert get_schema_version(ro) == SCHEMA_VERSION
         assert _stored_pending(ro) == _independent_oracle(ro)
         assert "s-v44-succ" not in _stored_pending(ro)
     finally:

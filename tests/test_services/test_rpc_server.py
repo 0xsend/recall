@@ -388,6 +388,46 @@ def test_rpc_server_status_names_the_serving_daemon_pid(
     assert result["daemon_pid"] == os.getpid()
 
 
+def test_daemon_status_passes_exclusion_continuation_over_socket(
+    monkeypatch: pytest.MonkeyPatch, socket_dir: Path
+) -> None:
+    from recall.core.rpc_client import RpcClient
+    from recall.db.schema import ensure_schema
+
+    config = replace(
+        AppConfig.load(),
+        data_dir=socket_dir,
+        db_path=socket_dir / "recall.duckdb",
+        lock_path=socket_dir / "recall.lock",
+        daemon=DaemonConfig(embed=False),
+    )
+    with duckdb.connect(str(config.db_path)) as conn:
+        ensure_schema(conn, embed_dim=config.embedding.dimensions)
+        conn.execute(
+            """INSERT INTO semantic_repair_queue
+               VALUES ('message', 'shared:id', 's', current_timestamp, 'capacity'),
+                      ('tool_call', 'shared:id', 's', current_timestamp, 'capacity')"""
+        )
+
+    server = RpcServer(config)
+
+    def fetch():
+        with RpcClient(config) as client:
+            client.connect(auto_fork=False)
+            return client.call("recall.daemon_status", {"excluded_after": "message:shared:id"})
+
+    async def scenario() -> None:
+        async with _running_server(server, monkeypatch, watch=False, shutdown_timeout=10):
+            status = await asyncio.to_thread(fetch)
+            repair = status["reconciliation"]["semantic_repair"]
+            assert repair["excluded"] == 2
+            assert [(row["kind"], row["id"]) for row in repair["excluded_items"]] == [
+                ("tool_call", "shared:id")
+            ]
+
+    asyncio.run(scenario())
+
+
 def _package_missing(_name: str) -> str:
     raise importlib.metadata.PackageNotFoundError("recall")
 

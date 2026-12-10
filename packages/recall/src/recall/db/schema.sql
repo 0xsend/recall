@@ -271,6 +271,15 @@ CREATE TABLE IF NOT EXISTS session_pending_embeds (
     CHECK (pending_messages > 0 OR pending_tool_calls > 0)
 );
 
+CREATE TABLE IF NOT EXISTS semantic_repair_queue (
+    kind TEXT NOT NULL CHECK (kind IN ('message', 'tool_call')),
+    target_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    queued_at TIMESTAMP NOT NULL,
+    excluded_reason TEXT,
+    PRIMARY KEY (kind, target_id)
+);
+
 CREATE TABLE IF NOT EXISTS embedding_cache (
     cache_key TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('content', 'thinking', 'bash')),
@@ -332,7 +341,9 @@ CREATE TABLE IF NOT EXISTS runtime_state (
     -- Applied INDEX_MIGRATION_VERSION. 0 means never applied (existing DBs).
     -- Fresh databases are initialized to the package version in ensure_schema.
     claude_usage_incarnation BIGINT DEFAULT 0,
-    index_migration_version INTEGER DEFAULT 0
+    index_migration_version INTEGER DEFAULT 0,
+    semantic_audit_version INTEGER DEFAULT 0,
+    semantic_audit_cursor TEXT
 );
 
 INSERT OR IGNORE INTO runtime_state (singleton) VALUES (TRUE);

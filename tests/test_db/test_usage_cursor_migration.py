@@ -13,6 +13,7 @@ def _v31_cursor_db(path: Path, *, reject_version: bool = False) -> duckdb.DuckDB
     constraint = " CHECK (version <= 31)" if reject_version else ""
     conn.execute(f"CREATE TABLE schema_version (version INTEGER PRIMARY KEY{constraint})")
     conn.execute("INSERT INTO schema_version VALUES (31)")
+    conn.execute("CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY)")
     conn.execute(
         """CREATE TABLE usage_log_cursors (
             path TEXT PRIMARY KEY, byte_offset BIGINT NOT NULL DEFAULT 0,

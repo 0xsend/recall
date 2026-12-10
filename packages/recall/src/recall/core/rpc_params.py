@@ -121,6 +121,7 @@ class ResponsiveReadParams(Params):
 class StatusParams(ResponsiveReadParams):
     limit: int = 100
     cursor: str | None = None
+    excluded_after: str | None = None
 
 
 class StorageParams(Params):

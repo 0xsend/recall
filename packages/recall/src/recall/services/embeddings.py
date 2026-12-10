@@ -12,9 +12,16 @@ import duckdb
 
 from recall.core.config import EmbeddingConfig
 from recall.core.embeddings import BackendDescriptor, EmbeddingBackend, set_backend_probe
+from recall.core.enrichment_capacity import ITEM_BYTES_MAX, UTF8_BYTES_PER_CHARACTER
 from recall.core.fts_text import has_non_whitespace
 from recall.core.models import Message, Session, ToolCall
 from recall.core.types import EmbedKind
+from recall.db.semantic_repair import (
+    GeneratedRepairs,
+    MessageRepairResult,
+    RepairBatch,
+    ToolRepairResult,
+)
 
 logger = logging.getLogger("recall.embeddings")
 
@@ -240,6 +247,38 @@ def embed_session(
 
     for tc, emb in zip(bash_refs, bash_embeddings, strict=True):
         tc.bash_embedding = emb
+
+
+def generate_semantic_repairs(
+    batch: RepairBatch, backend: EmbeddingBackend, batch_size: int
+) -> GeneratedRepairs:
+    """Embed only missing fields using the exact stored context and command input."""
+    documents: list[str] = []
+    for item in batch.messages:
+        if item.missing_content:
+            assert item.content is not None
+            documents.append(item.context_text + item.content)
+        if item.missing_thinking:
+            assert item.thinking is not None
+            documents.append(item.context_text + item.thinking)
+    commands = [normalize_bash_command(item.command) for item in batch.tools]
+    admitted = [UTF8_BYTES_PER_CHARACTER * len(cmd) <= ITEM_BYTES_MAX for cmd in commands]
+    documents.extend(cmd for cmd, fits in zip(commands, admitted, strict=True) if fits)
+    vectors = iter(_batch_embed(backend, documents, batch_size))
+    messages = tuple(
+        MessageRepairResult(
+            item,
+            next(vectors) if item.missing_content else None,
+            next(vectors) if item.missing_thinking else None,
+        )
+        for item in batch.messages
+    )
+    tools = tuple(
+        ToolRepairResult(item, next(vectors) if fits else None)
+        for item, fits in zip(batch.tools, admitted, strict=True)
+    )
+    assert next(vectors, None) is None
+    return GeneratedRepairs(messages, tools, batch.reclassify)
 
 
 def _effective_message_context(

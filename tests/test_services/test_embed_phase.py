@@ -23,12 +23,12 @@ from recall.core.types import DaemonMode, Role, Source
 from recall.db.fts_sidecar import ensure_sidecar, open_sidecar
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.queries import (
-    delete_message_embeddings,
     delete_session,
     insert_message_embeddings,
     insert_tool_call_embeddings,
 )
 from recall.db.schema import ensure_schema
+from recall.db.semantic_repair import invalidate_message_embeddings, invalidate_tool_call_embeddings
 from recall.services.embed_phase import (
     EmbedPhaseState,
     PendingSplit,
@@ -1250,7 +1250,7 @@ def test_oversized_inputs_do_not_starve_admissible_targets(
         StandaloneLifetime().lease(conn) as lease,
         lease.transaction("test:oversized_delete_embeds") as tx,
     ):
-        delete_message_embeddings(tx, ["big-0", "healthy"])
+        invalidate_message_embeddings(tx, ["big-0", "healthy"])
     server = RpcServer(config)
     server._database._connection = conn
     server._embed_state = state
@@ -2055,9 +2055,7 @@ def test_idle_snapshot_selects_work_after_committed_changes(tmp_path: Path, chan
     from recall.db import connect
     from recall.db.lease import StandaloneLifetime
     from recall.db.queries import (
-        delete_message_embeddings,
         delete_removed_messages,
-        delete_tool_call_embeddings,
         insert_message_embeddings,
         insert_messages,
         insert_tool_call_embeddings,
@@ -2075,7 +2073,7 @@ def test_idle_snapshot_selects_work_after_committed_changes(tmp_path: Path, chan
         msg_ids = [str(r[0]) for r in conn.execute("SELECT id FROM messages").fetchall()]
         tc_ids = [str(r[0]) for r in conn.execute("SELECT id FROM tool_calls").fetchall()]
         with StandaloneLifetime().lease(conn) as lease, lease.transaction("test:embed_seed") as tx:
-            insert_message_embeddings(tx, [(mid, None, None) for mid in msg_ids])
+            insert_message_embeddings(tx, [(mid, [0.25] * 384, None) for mid in msg_ids])
             insert_tool_call_embeddings(tx, [(tid, None) for tid in tc_ids])
         state = EmbedPhaseState(_config=config)
         driver = _IdleSnapshotDriver(config, conn)
@@ -2089,9 +2087,9 @@ def test_idle_snapshot_selects_work_after_committed_changes(tmp_path: Path, chan
                 wlease.transaction(f"test:mutate:{change}") as tx,
             ):
                 if change == "repair-message":
-                    delete_message_embeddings(tx, msg_ids)
+                    invalidate_message_embeddings(tx, msg_ids)
                 elif change == "repair-tool":
-                    delete_tool_call_embeddings(tx, tc_ids)
+                    invalidate_tool_call_embeddings(tx, tc_ids)
                 elif change == "tool":
                     insert_tool_calls(
                         tx,

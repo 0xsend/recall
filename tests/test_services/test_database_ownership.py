@@ -227,7 +227,7 @@ def pause(conn):
     assert sys.stdin.readline().strip() == 'release'
     return original(conn)
 runtime_state.load_runtime_status_from_conn = pause
-status, page, _ = offline_daemon_status(AppConfig.load(), limit=10, cursor=None)
+status, page, _, _ = offline_daemon_status(AppConfig.load(), limit=10, cursor=None)
 assert status.embed_pending_measured_at is not None
 assert page is not None
 print('snapshot-closed', flush=True)

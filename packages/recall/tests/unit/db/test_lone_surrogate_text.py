@@ -20,6 +20,7 @@ from recall.core.types import Role
 from recall.db.lease import StandaloneLifetime
 from recall.db.pending_embeds import SESSION_PENDING_EMBEDS_DDL
 from recall.db.queries import insert_messages, insert_tool_calls
+from recall.db.schema import ensure_schema
 
 # The high half of U+1F680 ROCKET, left alone by a truncated pair.
 LONE_HIGH_SURROGATE = "\ud83d"
@@ -84,26 +85,7 @@ def test_message_with_lone_surrogate_inserts_into_duckdb(field: str) -> None:
 
     conn = _native.duckdb_connect()
     try:
-        conn.execute("CREATE TABLE messages (id TEXT, session_id TEXT, idx INTEGER, agent_id TEXT)")
-        conn.execute(
-            "CREATE TABLE message_embeddings ("
-            "message_id TEXT PRIMARY KEY, "
-            "content_embedding FLOAT[384], thinking_embedding FLOAT[384])"
-        )
-        conn.execute(
-            """
-            CREATE TABLE message_state (
-                message_id TEXT PRIMARY KEY, role TEXT, content TEXT, thinking TEXT,
-                timestamp TIMESTAMP, has_thinking BOOLEAN, context_text TEXT,
-                context_mode TEXT, fts_content TEXT, fts_thinking TEXT
-            )
-            """
-        )
-        conn.execute(
-            "CREATE TABLE tool_call_embeddings "
-            "(tool_call_id TEXT PRIMARY KEY, bash_embedding FLOAT[384])"
-        )
-        conn.execute(SESSION_PENDING_EMBEDS_DDL)
+        ensure_schema(conn)
         with (
             StandaloneLifetime().lease(conn) as lease,
             lease.transaction("test:lone_surrogate_messages") as tx,

@@ -41,6 +41,7 @@ from recall.core.rpc_client import (
     RpcClient,
     RpcConnectionError,
 )
+from recall.core.semantic_repair import RepairKey, SemanticRepairStatus
 from recall.core.telemetry import Stage, measured
 from recall.core.types import DaemonMode, SchedulerKind, Source
 from recall.db import (
@@ -1221,20 +1222,29 @@ def _source_page(
 
 
 def offline_daemon_status(
-    config: AppConfig, *, limit: int, cursor: str | None, backup_guidance: bool = False
-) -> tuple[DaemonSchedulerStatus, SourcePage | None, bool]:
+    config: AppConfig,
+    *,
+    limit: int,
+    cursor: str | None,
+    backup_guidance: bool = False,
+    excluded_after: RepairKey | None = None,
+) -> tuple[DaemonSchedulerStatus, SourcePage | None, bool, SemanticRepairStatus | None]:
     """Detach status, catalog and optional backup guidance from one owned snapshot."""
+    from recall.db.semantic_repair import read_semantic_repair_status
     from recall.db.source_files import CatalogCursor
     from recall.services.index_migration import failed_migration_has_unqualified_backup
 
     if cursor is not None:
         CatalogCursor.parse(cursor)
 
-    def read(conn: duckdb.DuckDBPyConnection) -> tuple[_LocalReads, SourcePage | None, bool]:
+    def read(conn: duckdb.DuckDBPyConnection):
         return (
             _read_beside_daemon(config, conn, snapshot=True),
             _source_page(config, conn, limit=limit, cursor=cursor),
             backup_guidance and failed_migration_has_unqualified_backup(conn, config),
+            read_semantic_repair_status(
+                conn, enabled=config.daemon.embed, after=excluded_after, offline=True
+            ),
         )
 
     try:
@@ -1245,9 +1255,9 @@ def offline_daemon_status(
         result = SnapshotUnavailable(_held_by_other_process(err))
     if isinstance(result, SnapshotUnavailable):
         reads = _unavailable_reads(result.reason, gate_busy=result.gate_busy)
-        return _daemon_status(config, reads), None, False
-    reads, page, backup_refused = result
-    return _daemon_status(config, reads), page, backup_refused
+        return _daemon_status(config, reads), None, False, None
+    reads, page, backup_refused, semantic_repair = result
+    return _daemon_status(config, reads), page, backup_refused, semantic_repair
 
 
 def read_source_page(config: AppConfig, *, limit: int, cursor: str | None) -> SourcePage | None:

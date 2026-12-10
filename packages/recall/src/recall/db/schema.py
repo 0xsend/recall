@@ -18,7 +18,7 @@ from .migrations import run_pending_migrations_on
 
 logger = logging.getLogger("recall.schema")
 
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 46
 INDEX_MIGRATION_VERSION = 2
 
 
@@ -127,6 +127,7 @@ def recreate_embedding_tables_in(transaction: TransactionCapability, embed_dim: 
     """Drop, recreate embedding tables, and rebuild pending counts inside `transaction`."""
     from recall.db.migrations import table_exists
     from recall.db.pending_embeds import rebuild_session_pending_embeds
+    from recall.db.semantic_repair import restore_queue_companions_after_resize
 
     def ddl(conn: duckdb.DuckDBPyConnection) -> bool:
         conn.execute("DROP TABLE IF EXISTS message_embeddings")
@@ -167,7 +168,9 @@ def recreate_embedding_tables_in(transaction: TransactionCapability, embed_dim: 
         _store_embedding_dimensions(conn, embed_dim)
         return table_exists(conn, "session_pending_embeds")
 
-    if transaction.call("recreate_embedding_tables:ddl", ddl):
+    has_pending_counts = transaction.call("recreate_embedding_tables:ddl", ddl)
+    restore_queue_companions_after_resize(transaction)
+    if has_pending_counts:
         rebuild_session_pending_embeds(transaction)
 
 
@@ -202,6 +205,7 @@ def _initialize_schema_on(lease: DbLease, embed_dim: int) -> None:
 def initialize_schema_in(transaction: TransactionCapability, embed_dim: int) -> None:
     """Create table, logical version and audit inside the caller's fence transaction."""
     from recall.db.repair import initialize_repair_in
+    from recall.db.semantic_repair import initialize_semantic_audit
 
     transaction.call("schema_body", lambda conn: _apply_schema(conn, embed_dim))
     initialize_repair_in(transaction)
@@ -210,6 +214,7 @@ def initialize_schema_in(transaction: TransactionCapability, embed_dim: int) -> 
         "schema_embedding_dimensions", lambda conn: _store_embedding_dimensions(conn, embed_dim)
     )
     transaction.call("schema_index_migration", _initialize_fresh_index_migration)
+    transaction.call("schema_semantic_audit", initialize_semantic_audit)
 
 
 def _initialize_fresh_index_migration(conn: duckdb.DuckDBPyConnection) -> None:

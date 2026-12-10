@@ -11,6 +11,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, TypedDict
 
+from recall.core.semantic_repair import SemanticRepairStatus
 from recall.core.types import DaemonMode, RunKind, SchedulerKind
 
 
@@ -313,6 +314,7 @@ class ReconciliationStatus(ReconciliationCoverage):
     live_observation_ready: bool
     active_observation_error: str | None
     enrichment_ready: bool
+    semantic_repair: SemanticRepairStatus | None
     enrichment_error: str | None
     enrichment_deferred: str | None
     error: str | None

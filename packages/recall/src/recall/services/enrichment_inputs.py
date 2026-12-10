@@ -7,6 +7,21 @@ from typing import Final
 
 import duckdb
 
+from recall.core.enrichment_capacity import (
+    BATCH_BYTES_MAX as BATCH_BYTES_MAX,
+)
+from recall.core.enrichment_capacity import (
+    CONTEXT_BYTES_MAX as CONTEXT_BYTES_MAX,
+)
+from recall.core.enrichment_capacity import (
+    CONTEXT_ROWS_MAX as CONTEXT_ROWS_MAX,
+)
+from recall.core.enrichment_capacity import (
+    ITEM_BYTES_MAX as ITEM_BYTES_MAX,
+)
+from recall.core.enrichment_capacity import (
+    TARGET_ROWS_MAX as TARGET_ROWS_MAX,
+)
 from recall.core.models import Session
 from recall.db.queries import id_set_predicate
 from recall.services.sessions import (
@@ -15,12 +30,6 @@ from recall.services.sessions import (
     resolve_session_header,
     tool_call_from_row,
 )
-
-TARGET_ROWS_MAX: Final = 128
-BATCH_BYTES_MAX: Final = 8 * 1024 * 1024
-ITEM_BYTES_MAX: Final = 64 * 1024 * 1024
-CONTEXT_BYTES_MAX: Final = 128 * 1024 * 1024
-CONTEXT_ROWS_MAX: Final = 65536
 
 
 def selected_predicate(column: str, identifiers: tuple[str, ...]) -> tuple[str, list[str]]:

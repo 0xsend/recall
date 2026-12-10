@@ -48,10 +48,8 @@ from recall.db import (
     claude_usage,
     create_fts_indexes,
     fts_sidecar,
-    insert_message_embeddings,
     insert_messages,
     insert_session,
-    insert_tool_call_embeddings,
     insert_tool_calls,
 )
 from recall.db.connection import batched_read_batches, registered_relation
@@ -61,10 +59,8 @@ from recall.db.fts_sidecar_stage import KeywordStage, KeywordTurn, OwnedKeywordT
 from recall.db.lease import DbLease, StandaloneLifetime, TransactionCapability
 from recall.db.mutations import execute_count
 from recall.db.queries import (
-    delete_message_embeddings,
     delete_removed_messages,
     delete_removed_tool_calls,
-    delete_tool_call_embeddings,
     delete_tool_call_tail_facts,
     fetch_tool_use_ids,
     id_set_predicate,
@@ -73,6 +69,13 @@ from recall.db.queries import (
     resolve_tool_call_ids,
     retire_stop_markers,
     upsert_stop_markers,
+)
+from recall.db.semantic_repair import (
+    insert_message_embeddings,
+    insert_tool_call_embeddings,
+    invalidate_message_embeddings,
+    invalidate_tool_call_embeddings,
+    reclassify_message_embeddings,
 )
 from recall.parsers import SessionParser, all_parsers, get_parser
 from recall.services.context import resolve_message_contexts_on
@@ -1345,9 +1348,10 @@ def _recompute_context_for_rows(
                         f"UPDATE message_state SET {set_sql} WHERE message_id = ?",
                         rows_for_cohort,
                     )
-                delete_message_embeddings(stage.transaction, message_ids)
                 if embedding_rows:
-                    insert_message_embeddings(stage.transaction, embedding_rows)
+                    insert_message_embeddings(stage.transaction, embedding_rows, replace=True)
+                else:
+                    invalidate_message_embeddings(stage.transaction, message_ids)
                 stage.messages(
                     (message_id, fts_content, fts_thinking)
                     for _context, _mode, fts_content, fts_thinking, message_id in updates
@@ -2546,6 +2550,7 @@ def _insert_session_embeddings(
     tool_calls: list[ToolCall],
     *,
     mark_all: bool = False,
+    replace_messages: frozenset[str] = frozenset(),
 ) -> None:
     """Insert embedding rows for messages and tool_calls.
 
@@ -2565,8 +2570,13 @@ def _insert_session_embeddings(
             for msg in messages
             if msg.content_embedding is not None or msg.thinking_embedding is not None
         ]
-    if msg_emb_rows:
-        insert_message_embeddings(transaction, msg_emb_rows)
+    if replace_messages:
+        insert_message_embeddings(
+            transaction, [row for row in msg_emb_rows if row[0] in replace_messages], replace=True
+        )
+    insert_message_embeddings(
+        transaction, [row for row in msg_emb_rows if row[0] not in replace_messages]
+    )
 
     tc_emb_rows: list[tuple[str, list[float] | None]]
     if mark_all:
@@ -3062,7 +3072,7 @@ def _upsert_messages(
     new_messages: list[Message] = []
     keyword_rows: list[tuple[str, str, str]] = []
     emb_rows: list[tuple[str, list[float] | None, list[float] | None]] = []
-    obsolete_embedding_ids: list[str] = []
+    reclassify: list[str] = []
     state_updates: list[_MessageStateUpdate] = []
     invalidated: list[tuple[str, tuple[object, ...], tuple[object, ...], str]] = []
     for message_id, message in desired_messages.items():
@@ -3090,7 +3100,6 @@ def _upsert_messages(
         desired_pair = (message.content_embedding, message.thinking_embedding)
         if _canonicalize_scalar_row(existing_row[:11]) == _canonicalize_scalar_row(state_values):
             if has_emb and not _same_vectors(stored_pair, desired_pair):
-                obsolete_embedding_ids.append(message_id)
                 emb_rows.append(
                     (
                         message_id,
@@ -3127,12 +3136,9 @@ def _upsert_messages(
                 derive_fts_text(message_context_text, message.thinking),
             )
         )
-        # Preservation already resolved the complete valid vector pair. Replace
-        # a different pair together: INSERT OR IGNORE cannot fill a NULL field
-        # in an existing processed row, including one retained for its sibling.
+        # Preservation already resolved both fields for each replacement pair.
         if has_emb:
             if not _same_vectors(stored_pair, desired_pair):
-                obsolete_embedding_ids.append(message_id)
                 emb_rows.append(
                     (
                         message_id,
@@ -3140,6 +3146,8 @@ def _upsert_messages(
                         message.thinking_embedding,
                     )
                 )
+            elif _embedding_inputs_changed(existing_row, values, message_context_text):
+                reclassify.append(message_id)
         else:
             invalidated.append((message_id, existing_row, values, message_context_text))
     # Only rows whose embedding input changed need to know what they store.
@@ -3155,16 +3163,22 @@ def _upsert_messages(
             if isinstance(reference, StoredVector)
         ),
     )
+    invalidation_groups: dict[tuple[bool, bool, bool], list[str]] = {}
     for message_id, existing_row, values, message_context_text in invalidated:
-        if _invalidate_changed_message_embeddings(
-            conn,
-            message_id,
-            _with_read_vectors(existing_row, (11, 12), stored),
-            values,
-            context_text=message_context_text,
-        ):
-            obsolete_embedding_ids.append(message_id)
+        content, thinking = _embedding_input_changes(existing_row, values, message_context_text)
+        own = _with_read_vectors(existing_row, (11, 12), stored)
+        retire_unqueued = (content or own[11] is None) and (thinking or own[12] is None)
+        invalidation_groups.setdefault((content, thinking, retire_unqueued), []).append(message_id)
     _update_message_states(conn, state_updates)
+    reclassify_message_embeddings(stage.transaction, reclassify)
+    for (content, thinking, retire_unqueued), ids in invalidation_groups.items():
+        invalidate_message_embeddings(
+            stage.transaction,
+            ids,
+            content=content,
+            thinking=thinking,
+            retire_unqueued=retire_unqueued,
+        )
     stage.messages(keyword_rows)
     if new_messages:
         _insert_messages(
@@ -3174,13 +3188,7 @@ def _upsert_messages(
             context_text=context_text,
             context_mode=context_mode,
         )
-    # A per-message DELETE with nullable vector predicates scans the populated
-    # embedding table repeatedly. Delete known-obsolete rows in bounded groups,
-    # inside this transaction and before inserting any replacement vectors.
-    if obsolete_embedding_ids:
-        delete_message_embeddings(stage.transaction, obsolete_embedding_ids)
-    if emb_rows:
-        insert_message_embeddings(stage.transaction, emb_rows)
+    insert_message_embeddings(stage.transaction, emb_rows, replace=True)
 
 
 def _upsert_tool_calls(
@@ -3218,7 +3226,7 @@ def _upsert_tool_calls(
     _update_tool_calls(conn, changed_tool_calls, existing_rows)
     _stage_tool_calls(stage, changed_tool_calls)
     if stale_tc_ids:
-        delete_tool_call_embeddings(stage.transaction, stale_tc_ids)
+        invalidate_tool_call_embeddings(stage.transaction, stale_tc_ids)
     if new_tool_calls:
         insert_tool_calls(stage.transaction, new_tool_calls)
         _stage_tool_calls(stage, new_tool_calls)
@@ -3647,43 +3655,6 @@ def _embedding_inputs_changed(
     existing_row: tuple[object, ...], new_values: tuple[object, ...], context_text: str
 ) -> bool:
     return any(_embedding_input_changes(existing_row, new_values, context_text))
-
-
-def _invalidate_changed_message_embeddings(
-    conn: duckdb.DuckDBPyConnection,
-    message_id: str,
-    existing_row: tuple[object, ...],
-    new_values: tuple[object, ...],
-    *,
-    context_text: str = "",
-) -> bool:
-    """Clear changed fields; return whether the entire row needs batch deletion."""
-    # Row indices: 11=content_embedding, 12=thinking_embedding, read.
-    assert not isinstance(existing_row[11], StoredVector)
-    assert not isinstance(existing_row[12], StoredVector)
-    content_changed, thinking_changed = _embedding_input_changes(
-        existing_row, new_values, context_text
-    )
-    if not content_changed and not thinking_changed:
-        return False
-    # An all-NULL row also marks this input processed. Retire that marker when
-    # the input changes so a later enrichment pass can select the new content.
-    if (content_changed or existing_row[11] is None) and (
-        thinking_changed or existing_row[12] is None
-    ):
-        return True
-    updates: list[str] = []
-    if content_changed and existing_row[11] is not None:
-        updates.append("content_embedding = NULL")
-    if thinking_changed and existing_row[12] is not None:
-        updates.append("thinking_embedding = NULL")
-    if not updates:
-        return False
-    conn.execute(
-        f"UPDATE message_embeddings SET {', '.join(updates)} WHERE message_id = ?",
-        [message_id],
-    )
-    return False
 
 
 def _message_payload_signature(values: tuple[object, ...]) -> tuple[object, ...]:

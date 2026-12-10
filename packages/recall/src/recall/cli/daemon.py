@@ -70,6 +70,7 @@ from recall.core.poll_snapshot import PollSnapshot, PollSnapshotSelected
 from recall.core.read_scope import current_invocation
 from recall.core.rpc_types import RpcConnectionError, serialize_rpc_value
 from recall.core.schema_version import UNFENCED_SCHEMA_REMEDY, SchemaTooNewError
+from recall.core.semantic_repair import RepairKey, SemanticRepairStatus
 from recall.core.types import SOURCE_HELP, parse_scheduler_kind
 from recall.read_budget import ReadBudget
 
@@ -1473,7 +1474,9 @@ def uninstall_command(
 DEFAULT_SOURCE_PAGE_LIMIT = 10
 
 
-def _unreached_reconciliation(page: SourcePage | None) -> dict[str, object]:
+def _unreached_reconciliation(
+    page: SourcePage | None, semantic_repair: SemanticRepairStatus | None = None
+) -> dict[str, object]:
     """The reconciliation block when no daemon RPC answered.
 
     Readiness is runtime state only a daemon reports, so every flag is false;
@@ -1486,6 +1489,7 @@ def _unreached_reconciliation(page: SourcePage | None) -> dict[str, object]:
         "raw_indexing_ready": False,
         "keyword_search_ready": False,
         "enrichment_ready": False,
+        "semantic_repair": semantic_repair,
         "coverage": None,
         "source_page": page["source_page"] if page is not None else [],
         "next_cursor": page["next_cursor"] if page is not None else None,
@@ -1502,6 +1506,9 @@ def status_command(
         help="Maximum source coverage rows per page (1..256)",
     ),
     cursor: str | None = typer.Option(None, "--cursor", help="Continue source coverage"),
+    excluded_after: str | None = typer.Option(
+        None, "--excluded-after", help="Continue semantic exclusions after <kind>:<id>"
+    ),
     format_name: str | None = typer.Option(
         None, "--format", help="Output format: auto, text, json, jsonl, toon"
     ),
@@ -1529,10 +1536,11 @@ def status_command(
     try:
         payload = parse_params(
             params,
-            allowed={"fields", "format", "json", "cta", "limit", "cursor"},
+            allowed={"fields", "format", "json", "cta", "limit", "cursor", "excluded_after"},
             types={
                 "limit": "integer",
                 "cursor": "string",
+                "excluded_after": "string",
                 "fields": "string",
                 "format": "string",
                 "json": "boolean",
@@ -1552,7 +1560,11 @@ def status_command(
         if not 1 <= limit <= 256:
             raise ValueError("limit must be 1..256")
         cursor = resolve_param(ctx, payload, "cursor", cursor)
+        token = resolve_param(ctx, payload, "excluded_after", excluded_after)
+        exclusion_key = RepairKey.parse(token) if token is not None else None
         rpc_params: dict[str, object] = {"limit": limit}
+        if exclusion_key is not None:
+            rpc_params["excluded_after"] = exclusion_key.token()
         if cursor is not None:
             rpc_params["cursor"] = cursor
         # A caller who named a page gets that page or an error, even when its
@@ -1568,10 +1580,11 @@ def status_command(
         except DaemonUnreachableError as err:
             from recall.services.daemon import offline_daemon_status
 
-            local_status, page, backup_refused = offline_daemon_status(
+            local_status, page, backup_refused, semantic_repair = offline_daemon_status(
                 config,
                 limit=limit,
                 cursor=cursor,
+                excluded_after=exclusion_key,
                 backup_guidance=output_format == OutputFormat.TEXT,
             )
             if page is None and page_requested:
@@ -1583,7 +1596,7 @@ def status_command(
                 ) from err
             status = {
                 **serialize_data(local_status),
-                "reconciliation": _unreached_reconciliation(page),
+                "reconciliation": _unreached_reconciliation(page, semantic_repair),
             }
         else:
             status = _scope_rpc_service_status(status, config)
@@ -2377,6 +2390,12 @@ def _print_daemon_status_text(
         embed_line += f" last_batch={last_batch_at} items={last_batch_size}"
         if last_batch_duration:
             embed_line += f" duration={last_batch_duration:.1f}s"
+    repair = (s.get("reconciliation") or {}).get("semantic_repair")
+    if repair and (repair["state"] != "complete" or repair["excluded"] > 0):
+        embed_line += (
+            f" semantic-repair={repair['state']} queued={repair['queued']}"
+            f" excluded={repair['excluded']}"
+        )
     typer.echo(embed_line)
 
     stage = s.get("embed_loop_stage")

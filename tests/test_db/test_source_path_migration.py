@@ -13,6 +13,7 @@ def _legacy(path, *, reject_version=False):
     version_constraint = "CHECK (version <= 32)" if reject_version else ""
     conn.execute(f"CREATE TABLE schema_version (version INTEGER PRIMARY KEY {version_constraint})")
     conn.execute("INSERT INTO schema_version VALUES (32)")
+    conn.execute("CREATE TABLE runtime_state (singleton BOOLEAN PRIMARY KEY)")
     conn.execute(
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, "
         "source_path TEXT UNIQUE NOT NULL, source_session_id TEXT)"
@@ -54,6 +55,7 @@ def test_source_path_migration_preserves_rows_and_source_uniqueness_after_restar
             ("0043_utc_timestamps",),
             ("0044_session_lineage",),
             ("0045_session_pending_embeds",),
+            ("0046_semantic_repair",),
         ]
     with _native.duckdb_connect(str(path)) as reopened:
         reopened.execute(

@@ -249,7 +249,8 @@ def test_indexer_does_not_preserve_stale_blank_body_content_embedding() -> None:
 
 
 def test_move_carryover_drops_stale_blank_content_vector_and_keeps_thinking_vector() -> None:
-    from recall.services.moves import _carry_stored_contexts, _carry_stored_vectors
+    from recall.db.semantic_repair import carry_move_embeddings
+    from recall.services.moves import _carry_stored_contexts
 
     with duckdb.connect(":memory:") as conn:
         ensure_schema(conn, embed_dim=2)
@@ -276,8 +277,9 @@ def test_move_carryover_drops_stale_blank_content_vector_and_keeps_thinking_vect
         ):
             insert_message_embeddings(tx, [("p0", [1.0, 0.0], [0.0, 1.0])])
 
-        _carry_stored_contexts(conn, predecessor_id="pred", successor_id="succ")
-        _carry_stored_vectors(conn, predecessor_id="pred", successor_id="succ")
+        with StandaloneLifetime().lease(conn) as lease, lease.transaction("test:move") as tx:
+            _carry_stored_contexts(tx, conn, predecessor_id="pred", successor_id="succ")
+            carry_move_embeddings(tx, "pred", "succ")
 
         carried = conn.execute(
             "SELECT content_embedding, thinking_embedding "
