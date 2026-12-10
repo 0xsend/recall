@@ -407,6 +407,24 @@ def test_req_adapt_024_audit_resumes_from_cursor_after_restart(
         assert [row[2] for row in _queue(conn)] == ["a", "b", "a", "b"]
 
 
+def test_req_adapt_024_audit_page_ends_between_sessions_at_its_text_bound(
+    conn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _history(conn, "a")
+    _history(conn, "b")
+    # Each session's NULL companions sit beside 38 bytes of stored text.
+    monkeypatch.setattr(semantic_repair, "AUDIT_TEXT_BYTES_PER_PAGE", 50)
+    with StandaloneLifetime().lease(conn) as lease:
+        assert advance_semantic_audit(lease)
+        assert [row[2] for row in _queue(conn)] == ["a", "a"]
+        status = read_semantic_repair_status(conn, enabled=True)
+        assert status is not None
+        assert status["audited_sessions"] == 1
+        assert advance_semantic_audit(lease)
+        assert not advance_semantic_audit(lease)
+    assert [row[2] for row in _queue(conn)] == ["a", "b", "a", "b"]
+
+
 def test_req_sem_020_repair_work_stays_within_memory_on_a_large_index(tmp_path: Path) -> None:
     # Shipped bug: classification joined every message row to every companion row before
     # applying its key scope, so one companion write ran out of memory on a large index.

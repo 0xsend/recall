@@ -139,34 +139,6 @@ def registered_relation(
 
 
 @contextmanager
-def session_setting(
-    conn: duckdb.DuckDBPyConnection, name: str, value: int
-) -> Generator[None, None, None]:
-    """Apply a DuckDB setting to conn's session only, restoring the default on exit.
-
-    A plain ``SET`` of a global-scope setting changes every connection of the database.
-    DuckDB rejects the reset inside an aborted transaction; the setting then stays on conn
-    until its next scope ends, which changes only plan choice, never results.
-    """
-    assert re.fullmatch(r"[a-z_]+", name)
-    finish_pending_result(conn)
-    conn.execute(f"SET SESSION {name} = {int(value)}")
-    primary: BaseException | None = None
-    try:
-        yield
-    except BaseException as exc:
-        primary = exc
-        raise
-    finally:
-
-        def _reset() -> None:
-            finish_pending_result(conn)
-            conn.execute(f"RESET SESSION {name}")
-
-        _run_cleanup_preserving_primary(_reset, primary_error=primary)
-
-
-@contextmanager
 def batched_read_batches(
     conn: duckdb.DuckDBPyConnection,
     sql: str,
