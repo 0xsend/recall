@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from typing import Final
@@ -43,111 +43,249 @@ CREATE TABLE IF NOT EXISTS semantic_repair_queue (
 )
 """
 AUDIT_SESSIONS_PER_PAGE: Final = 16
+# An audit page takes whole sessions in order while it stays within both bounds below, and
+# always its first session, because REQ-ADAPT-024 commits a session's enqueues with the
+# cursor. Messages plus tool calls per page:
+AUDIT_TARGETS_PER_PAGE: Final = 32768
+# Stored input text the page examines for gaps. Testing text for non-blank characters runs
+# at about 1.6 GB/s when it is all leading whitespace; the largest aem5 page holds 35 MB.
+AUDIT_TEXT_BYTES_PER_PAGE: Final = 64 * 1024 * 1024
 EXCLUSION_PAGE_SIZE: Final = 8
 EXCLUDED_CAPACITY_REASON: Final = f"enrichment input exceeds the {ITEM_BYTES_MAX} byte capacity"
 _COMPANION_WRITE_BATCH: Final = 256
+# Keys per semi-join statement. Each statement scans the key column once (about 0.01-0.15 s
+# on aem5's 5.1M-row tables), so the batch is as large as an audit page.
+KEY_BATCH: Final = AUDIT_TARGETS_PER_PAGE
+# Largest key list read through the index. DuckDB index-scans a key list while it matches at
+# most `index_scan_max_count` rows (default 2,048, or 0.1% of the table).
+_INDEX_KEYS_MAX: Final = 2048
+_MESSAGE_PAYLOAD_BYTES: Final = f"""{UTF8_BYTES_PER_CHARACTER} * (
+    COALESCE(length(content), 0) + COALESCE(length(thinking), 0)
+    + COALESCE(length(context_text), 0)
+)"""
+_MESSAGE_TEXT_BYTES: Final = """
+    COALESCE(strlen(content), 0) + COALESCE(strlen(thinking), 0)
+    + COALESCE(strlen(context_text), 0)
+"""
+_TOOL_PAYLOAD_BYTES: Final = f"{UTF8_BYTES_PER_CHARACTER} * COALESCE(length(bash_command), 0)"
+_TOOL_TEXT_BYTES: Final = "COALESCE(strlen(bash_command), 0)"
+
+
+def _lookup(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    key: str,
+    columns: Sequence[str],
+    ids: Iterable[str],
+) -> list[tuple]:
+    """Read keys, flags and sizes, never text, of the rows whose `key` is in `ids`.
+
+    Up to `_INDEX_KEYS_MAX` keys go through the index, which touches only those rows: on a
+    busy aem5 daemon an audit page read that way held the writer 0.2-0.3 s, against 0.9-1.3 s
+    through semi-joins. Index-scan fetches cost more per row than a scan, so larger key
+    sets (23,745 vector flags: 7.1 s in 1,024-key lists, 0.14 s by semi-join) use `_scan`.
+    """
+    ids = list(ids)
+    if len(ids) > _INDEX_KEYS_MAX:
+        return _scan(conn, table, key, columns, ids)
+    if not ids:
+        return []
+    from recall.db.queries import id_set_predicate
+
+    predicate, parameters = id_set_predicate(key, ids)
+    return conn.execute(
+        f"SELECT {key}, {', '.join(columns)} FROM {table} WHERE {predicate}", parameters
+    ).fetchall()
+
+
+def _scan(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    key: str,
+    columns: Sequence[str],
+    ids: Iterable[str],
+) -> list[tuple]:
+    """Read the rows whose `key` is in `ids` through a semi-join; text is read only this way.
+
+    An index scan fetches rows one at a time, and a fetch of large compressible text is
+    slow: 1,920 rows of 96 KiB took 5.3 s. A semi-join scans the key column and reads the
+    other columns once per stored block (the same rows in 0.2 s), so its worst case is one
+    scan of the table (all 5.3 GB of aem5's message text in 0.9 s). Filters on other columns
+    stay in Python, because a join on one makes DuckDB read that column for the whole table.
+    """
+    import pyarrow as pa
+
+    rows: list[tuple] = []
+    for batch in batched(ids, KEY_BATCH):
+        keys = pa.table({"id": pa.array(batch, type=pa.string())})
+        with registered_relation(conn, "_semantic_repair_keys", keys):
+            rows += conn.execute(
+                f"SELECT {key}, {', '.join(columns)} FROM {table} "
+                f"WHERE {key} IN (SELECT id FROM _semantic_repair_keys)"
+            ).fetchall()
+    return rows
 
 
 @dataclass(frozen=True)
-class _Companion:
-    table: str
-    id_column: str
-    target: str
-    joins: str
-    missing: tuple[str, ...]
+class _Gap:
+    """A companion field that is NULL beside non-blank input."""
+
+    session_id: str
+    payload_bytes: int
+
+    @property
+    def excluded_reason(self) -> str | None:
+        return EXCLUDED_CAPACITY_REASON if self.payload_bytes > ITEM_BYTES_MAX else None
+
+
+# Companions with a NULL field, mapped to which of their fields are NULL.
+type _Empty = dict[str, tuple[bool, ...]]
+
+
+@dataclass(frozen=True)
+class _Classifier:
+    """How one kind's gaps are found: NULL fields, then non-blank input beside them."""
+
+    targets: str
+    companions: str
+    companion_key: str
+    null_fields: tuple[str, ...]
+    inputs: str
+    input_key: str
+    # Per input row: whether each field's input is non-blank, aligned with `null_fields`.
+    non_blank: tuple[str, ...]
     payload_bytes: str
+    text_bytes: str
 
-    def gaps(self, scope: str) -> str:
-        return f"""
-            SELECT {self.target}.id AS target_id, {self.target}.session_id,
-                   {self.payload_bytes} AS payload_bytes
-            {self.joins}
-            WHERE ({scope}) AND ({" OR ".join(self.missing)})
-        """
+    def empty(self, conn: duckdb.DuckDBPyConnection, ids: Iterable[str]) -> _Empty:
+        return {
+            row[0]: tuple(row[1:])
+            for row in _lookup(
+                conn,
+                self.companions,
+                self.companion_key,
+                tuple(f"{field} IS NULL" for field in self.null_fields),
+                ids,
+            )
+            if any(row[1:])
+        }
+
+    def text_bytes_by_id(self, conn: duckdb.DuckDBPyConnection, empty: _Empty) -> dict[str, int]:
+        return dict(_scan(conn, self.inputs, self.input_key, (self.text_bytes,), empty))
+
+    def payloads(self, conn: duckdb.DuckDBPyConnection, empty: _Empty) -> dict[str, int]:
+        """Return the payload size of each empty companion whose missing field has input."""
+        payloads: dict[str, int] = {}
+        for row in _scan(
+            conn, self.inputs, self.input_key, (*self.non_blank, self.payload_bytes), empty
+        ):
+            identifier, *has_input, payload_bytes = row
+            if any(
+                missing and present
+                for missing, present in zip(empty[identifier], has_input, strict=True)
+            ):
+                payloads[identifier] = payload_bytes
+        return payloads
+
+    def gaps(self, conn: duckdb.DuckDBPyConnection, payloads: dict[str, int]) -> dict[str, _Gap]:
+        return {
+            identifier: _Gap(session_id, payloads[identifier])
+            for identifier, session_id in _lookup(
+                conn, self.targets, "id", ("session_id",), payloads
+            )
+        }
 
 
-_MESSAGE = _Companion(
-    table="message_embeddings",
-    id_column="message_id",
-    target="m",
-    joins="""
-        FROM messages m
-        JOIN message_state ms ON ms.message_id = m.id
-        JOIN message_embeddings e ON e.message_id = m.id
-    """,
-    missing=(
-        f"e.content_embedding IS NULL AND {sql_is_non_blank('ms.content')}",
-        f"e.thinking_embedding IS NULL AND {sql_is_non_blank('ms.thinking')}",
+_CLASSIFIERS: Final = {
+    RepairKind.MESSAGE: _Classifier(
+        targets="messages",
+        companions="message_embeddings",
+        companion_key="message_id",
+        null_fields=("content_embedding", "thinking_embedding"),
+        inputs="message_state",
+        input_key="message_id",
+        non_blank=(sql_is_non_blank("content"), sql_is_non_blank("thinking")),
+        payload_bytes=_MESSAGE_PAYLOAD_BYTES,
+        text_bytes=_MESSAGE_TEXT_BYTES,
     ),
-    payload_bytes=f"""{UTF8_BYTES_PER_CHARACTER} * (
-        COALESCE(length(ms.content), 0) + COALESCE(length(ms.thinking), 0)
-        + COALESCE(length(ms.context_text), 0)
-    )""",
-)
-_TOOL_CALL = _Companion(
-    table="tool_call_embeddings",
-    id_column="tool_call_id",
-    target="t",
-    joins="FROM tool_calls t JOIN tool_call_embeddings e ON e.tool_call_id = t.id",
-    missing=(f"e.bash_embedding IS NULL AND {sql_is_non_blank('t.bash_command')}",),
-    payload_bytes=f"{UTF8_BYTES_PER_CHARACTER} * COALESCE(length(t.bash_command), 0)",
-)
-_COMPANIONS: Final = {RepairKind.MESSAGE: _MESSAGE, RepairKind.TOOL_CALL: _TOOL_CALL}
+    RepairKind.TOOL_CALL: _Classifier(
+        targets="tool_calls",
+        companions="tool_call_embeddings",
+        companion_key="tool_call_id",
+        null_fields=("bash_embedding",),
+        inputs="tool_calls",
+        input_key="id",
+        non_blank=(sql_is_non_blank("bash_command"),),
+        payload_bytes=_TOOL_PAYLOAD_BYTES,
+        text_bytes=_TOOL_TEXT_BYTES,
+    ),
+}
 
 
-def _classify(conn: duckdb.DuckDBPyConnection, kind: RepairKind, scope: str) -> int:
-    """Discover historical gaps without changing rows the writer already classified."""
-    companion = _COMPANIONS[kind]
-    gaps = companion.gaps(f"{companion.target}.{scope}")
-    return execute_count(
-        conn,
-        f"""
-        INSERT INTO semantic_repair_queue (kind, target_id, session_id, queued_at, excluded_reason)
-        SELECT ?, target_id, session_id, ?,
-               CASE WHEN payload_bytes > ? THEN ? END
-        FROM ({gaps})
-        ON CONFLICT (kind, target_id) DO NOTHING
-        """,
-        [kind.value, utcnow_naive(), ITEM_BYTES_MAX, EXCLUDED_CAPACITY_REASON],
+_COMPANION_TABLES: Final = {
+    kind: (classifier.companions, classifier.companion_key)
+    for kind, classifier in _CLASSIFIERS.items()
+}
+
+
+def _gaps(conn: duckdb.DuckDBPyConnection, kind: RepairKind, ids: Iterable[str]) -> dict[str, _Gap]:
+    classifier = _CLASSIFIERS[kind]
+    return classifier.gaps(conn, classifier.payloads(conn, classifier.empty(conn, ids)))
+
+
+def _queue_source(ids: Sequence[str], gaps: dict[str, _Gap]) -> object:
+    import pyarrow as pa
+
+    found = [gaps.get(identifier) for identifier in ids]
+    return pa.table(
+        {
+            "target_id": pa.array(ids, type=pa.string()),
+            "session_id": pa.array([gap and gap.session_id for gap in found], type=pa.string()),
+            "excluded_reason": pa.array(
+                [gap and gap.excluded_reason for gap in found], type=pa.string()
+            ),
+        }
     )
 
 
-def _reconcile(
-    conn: duckdb.DuckDBPyConnection,
-    kind: RepairKind,
-    keys: str,
-    parameters: Sequence[object] = (),
-) -> None:
-    companion = _COMPANIONS[kind]
-    gaps = companion.gaps(f"{companion.target}.id IN (SELECT target_id FROM affected)")
-    conn.execute(
-        f"""
-        MERGE INTO semantic_repair_queue q
-        USING (
-            WITH affected(target_id) AS ({keys}), gaps AS ({gaps})
-            SELECT affected.target_id, gaps.session_id,
-                   CASE WHEN gaps.payload_bytes > ? THEN ? END AS excluded_reason
-            FROM affected LEFT JOIN gaps USING (target_id)
-        ) s
-        ON q.kind = ? AND q.target_id = s.target_id
-        WHEN MATCHED AND s.session_id IS NULL THEN DELETE
-        WHEN MATCHED AND (
-            q.session_id IS DISTINCT FROM s.session_id
-            OR q.excluded_reason IS DISTINCT FROM s.excluded_reason
-        ) THEN UPDATE SET session_id = s.session_id, excluded_reason = s.excluded_reason
-        WHEN NOT MATCHED AND s.session_id IS NOT NULL THEN
-            INSERT (kind, target_id, session_id, queued_at, excluded_reason)
-            VALUES (?, s.target_id, s.session_id, ?, s.excluded_reason)
-        """,
-        [
-            *parameters,
-            ITEM_BYTES_MAX,
-            EXCLUDED_CAPACITY_REASON,
-            kind.value,
-            kind.value,
-            utcnow_naive(),
-        ],
-    )
+def _enqueue(conn: duckdb.DuckDBPyConnection, kind: RepairKind, gaps: dict[str, _Gap]) -> int:
+    """Queue historical gaps without changing rows the writer already classified."""
+    if not gaps:
+        return 0
+    with registered_relation(conn, "_semantic_repair_found", _queue_source(list(gaps), gaps)):
+        return execute_count(
+            conn,
+            """
+            INSERT INTO semantic_repair_queue
+                (kind, target_id, session_id, queued_at, excluded_reason)
+            SELECT ?, target_id, session_id, ?, excluded_reason FROM _semantic_repair_found
+            ON CONFLICT (kind, target_id) DO NOTHING
+            """,
+            [kind.value, utcnow_naive()],
+        )
+
+
+def _reconcile(conn: duckdb.DuckDBPyConnection, kind: RepairKind, ids: Iterable[str]) -> None:
+    """Make each id's queue row match its current gap: insert, reclassify or delete."""
+    for batch in batched(dict.fromkeys(ids), KEY_BATCH):
+        source = _queue_source(batch, _gaps(conn, kind, batch))
+        with registered_relation(conn, "_semantic_repair_classified", source):
+            conn.execute(
+                """
+                MERGE INTO semantic_repair_queue q
+                USING _semantic_repair_classified s
+                ON q.kind = ? AND q.target_id = s.target_id
+                WHEN MATCHED AND s.session_id IS NULL THEN DELETE
+                WHEN MATCHED AND (
+                    q.session_id IS DISTINCT FROM s.session_id
+                    OR q.excluded_reason IS DISTINCT FROM s.excluded_reason
+                ) THEN UPDATE SET session_id = s.session_id, excluded_reason = s.excluded_reason
+                WHEN NOT MATCHED AND s.session_id IS NOT NULL THEN
+                    INSERT (kind, target_id, session_id, queued_at, excluded_reason)
+                    VALUES (?, s.target_id, s.session_id, ?, s.excluded_reason)
+                """,
+                [kind.value, kind.value, utcnow_naive()],
+            )
 
 
 def reclassify_message_embeddings(
@@ -158,8 +296,7 @@ def reclassify_message_embeddings(
         return
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
-        for batch in batched(message_ids, _COMPANION_WRITE_BATCH):
-            _reconcile(conn, RepairKind.MESSAGE, "SELECT unnest(?::VARCHAR[])", [list(batch)])
+        _reconcile(conn, RepairKind.MESSAGE, message_ids)
 
     transaction.call("semantic_repair:reclassify_messages", work)
 
@@ -188,7 +325,7 @@ def insert_message_embeddings(
         with registered_relation(conn, "_emb_batch", columns):
             conflict = "REPLACE" if replace else "IGNORE"
             conn.execute(f"INSERT OR {conflict} INTO message_embeddings SELECT * FROM _emb_batch")
-            _reconcile(conn, RepairKind.MESSAGE, "SELECT message_id FROM _emb_batch")
+        _reconcile(conn, RepairKind.MESSAGE, ids)
 
     with track_pending_embeds(transaction, message_ids=ids):
         transaction.call("semantic_repair:insert_message", work)
@@ -228,7 +365,7 @@ def insert_tool_call_embeddings(
                 """,
                 parameters,
             )
-            _reconcile(conn, RepairKind.TOOL_CALL, "SELECT tool_call_id FROM _tc_emb_batch")
+        _reconcile(conn, RepairKind.TOOL_CALL, ids)
 
     with track_pending_embeds(transaction, tool_call_ids=ids):
         transaction.call("semantic_repair:insert_tool_call", work)
@@ -272,9 +409,9 @@ def _invalidate(
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
         for batch in batched(keys, _COMPANION_WRITE_BATCH):
-            scope, parameters = id_set_predicate(_COMPANIONS[kind].id_column, batch)
+            scope, parameters = id_set_predicate(_COMPANION_TABLES[kind][1], batch)
             _clear_companion_fields(conn, kind, scope, parameters, fields, retire_unqueued)
-            _reconcile(conn, kind, "SELECT unnest(?::VARCHAR[])", [list(batch)])
+        _reconcile(conn, kind, keys)
 
     if retire_unqueued:
         with track_pending_embeds(
@@ -295,12 +432,12 @@ def _clear_companion_fields(
     fields: tuple[str, ...],
     retire_unqueued: bool,
 ) -> None:
-    companion = _COMPANIONS[kind]
+    table, id_column = _COMPANION_TABLES[kind]
     if retire_unqueued:
         conn.execute(
             f"""
-            DELETE FROM {companion.table}
-            WHERE {scope} AND {companion.id_column} NOT IN (
+            DELETE FROM {table}
+            WHERE {scope} AND {id_column} NOT IN (
                 SELECT target_id FROM semantic_repair_queue WHERE kind = '{kind.value}'
             )
             """,
@@ -309,7 +446,7 @@ def _clear_companion_fields(
     assignments = ", ".join(f"{field} = NULL" for field in fields)
     has_vector = " OR ".join(f"{field} IS NOT NULL" for field in fields)
     conn.execute(
-        f"UPDATE {companion.table} SET {assignments} WHERE {scope} AND ({has_vector})",
+        f"UPDATE {table} SET {assignments} WHERE {scope} AND ({has_vector})",
         parameters,
     )
 
@@ -329,39 +466,152 @@ def _audit_state(conn: duckdb.DuckDBPyConnection) -> tuple[bool, str | None]:
     return int(row[0] or 0) >= SEMANTIC_AUDIT_VERSION, row[1]
 
 
+@dataclass(frozen=True)
+class _AuditPage:
+    sessions: tuple[str, ...]
+    target_count: int
+    text_bytes: int
+    gaps: dict[RepairKind, dict[str, _Gap]]
+
+    @property
+    def above_bounds(self) -> bool:
+        return (
+            self.target_count > AUDIT_TARGETS_PER_PAGE
+            or self.text_bytes > AUDIT_TEXT_BYTES_PER_PAGE
+        )
+
+
+def _session_targets(
+    conn: duckdb.DuckDBPyConnection, sessions: Sequence[str]
+) -> dict[str, dict[RepairKind, list[str]]]:
+    found: dict[str, dict[RepairKind, list[str]]] = {
+        session_id: {kind: [] for kind in RepairKind} for session_id in sessions
+    }
+    for kind, classifier in _CLASSIFIERS.items():
+        for session_id, identifier in _lookup(
+            conn, classifier.targets, "session_id", ("id",), sessions
+        ):
+            found[session_id][kind].append(identifier)
+    return found
+
+
+def _leading_sessions(
+    sessions: Sequence[str], size: Callable[[str], int], bound: int
+) -> tuple[list[str], int]:
+    """Return the longest prefix of `sessions` within `bound`, at least the first, and its size."""
+    taken: list[str] = []
+    total = 0
+    for session_id in sessions:
+        session_size = size(session_id)
+        if taken and total + session_size > bound:
+            break
+        taken.append(session_id)
+        total += session_size
+    return taken, total
+
+
+def _audit_page(conn: duckdb.DuckDBPyConnection, candidates: Sequence[str]) -> _AuditPage:
+    """Take whole sessions in order while the page stays within both bounds."""
+    # WAIVER(audit writer bound): REQ-ADAPT-024 commits one session's enqueues with the
+    # cursor, so a session above AUDIT_TARGETS_PER_PAGE or AUDIT_TEXT_BYTES_PER_PAGE is one
+    # transaction whose hold grows with it. The largest aem5 session (30,726 targets) and
+    # the most text-heavy (32 MB) each classify in about a second. Approved by the
+    # maintainer at plan review, 2026-12-10T13:58:42Z. Debt: removed by amending
+    # REQ-ADAPT-024 to let one session span consecutive transactions, the cursor advancing
+    # in the last.
+    assert candidates
+    targets = _session_targets(conn, candidates)
+    admitted, target_count = _leading_sessions(
+        candidates,
+        lambda session_id: sum(len(ids) for ids in targets[session_id].values()),
+        AUDIT_TARGETS_PER_PAGE,
+    )
+    empty = {
+        kind: classifier.empty(
+            conn,
+            [identifier for session_id in admitted for identifier in targets[session_id][kind]],
+        )
+        for kind, classifier in _CLASSIFIERS.items()
+    }
+    text_bytes = {
+        kind: classifier.text_bytes_by_id(conn, empty[kind])
+        for kind, classifier in _CLASSIFIERS.items()
+    }
+    sessions, page_text_bytes = _leading_sessions(
+        admitted,
+        lambda session_id: sum(
+            text_bytes[kind].get(identifier, 0)
+            for kind, ids in targets[session_id].items()
+            for identifier in ids
+        ),
+        AUDIT_TEXT_BYTES_PER_PAGE,
+    )
+    if len(sessions) < len(admitted):
+        target_count = sum(
+            len(ids) for session_id in sessions for ids in targets[session_id].values()
+        )
+    gaps: dict[RepairKind, dict[str, _Gap]] = {}
+    for kind, classifier in _CLASSIFIERS.items():
+        page_empty = {
+            identifier: empty[kind][identifier]
+            for session_id in sessions
+            for identifier in targets[session_id][kind]
+            if identifier in empty[kind]
+        }
+        gaps[kind] = classifier.gaps(conn, classifier.payloads(conn, page_empty))
+    return _AuditPage(tuple(sessions), target_count, page_text_bytes, gaps)
+
+
 def advance_semantic_audit(lease: DbLease) -> bool:
     """Classify one page and its cursor atomically. Return whether a page ran."""
     complete, cursor = lease.call("semantic_repair:audit_state", _audit_state)
     if complete:
         return False
 
-    def audit(conn: duckdb.DuckDBPyConnection) -> tuple[int, int]:
-        page = conn.execute(
-            "SELECT id FROM sessions WHERE ? IS NULL OR id > ? ORDER BY id LIMIT ?",
-            [cursor, cursor, AUDIT_SESSIONS_PER_PAGE],
-        ).fetchall()
-        if not page:
+    def audit(conn: duckdb.DuckDBPyConnection) -> tuple[_AuditPage | None, int]:
+        candidates = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM sessions WHERE ? IS NULL OR id > ? ORDER BY id LIMIT ?",
+                [cursor, cursor, AUDIT_SESSIONS_PER_PAGE],
+            ).fetchall()
+        ]
+        if not candidates:
             initialize_semantic_audit(conn)
-            return 0, 0
-        import pyarrow as pa
-
-        with registered_relation(
-            conn,
-            "_semantic_audit_sessions",
-            pa.table({"id": pa.array([row[0] for row in page], type=pa.string())}),
-        ):
-            scope = "session_id IN (SELECT id FROM _semantic_audit_sessions)"
-            classified = sum(_classify(conn, kind, scope) for kind in RepairKind)
+            return None, 0
+        page = _audit_page(conn, candidates)
+        classified = sum(_enqueue(conn, kind, gaps) for kind, gaps in page.gaps.items())
         conn.execute(
             "UPDATE runtime_state SET semantic_audit_cursor = ? WHERE singleton",
-            [page[-1][0]],
+            [page.sessions[-1]],
         )
-        return len(page), classified
+        return page, classified
 
     with lease.transaction("semantic_repair:audit_page") as tx:
-        sessions, classified = tx.call("semantic_repair:audit_page", audit)
-    logger.info("semantic audit page sessions=%d classified=%d", sessions, classified)
-    return bool(sessions)
+        page, classified = tx.call("semantic_repair:audit_page", audit)
+    if page is None:
+        logger.info("semantic audit complete")
+        return False
+    if page.above_bounds:
+        logger.warning(
+            "semantic audit session %s has %d targets and %d text bytes, above the page"
+            " bounds of %d targets and %d bytes",
+            page.sessions[0],
+            page.target_count,
+            page.text_bytes,
+            AUDIT_TARGETS_PER_PAGE,
+            AUDIT_TEXT_BYTES_PER_PAGE,
+        )
+    logger.info(
+        "semantic audit page sessions=%d targets=%d text_bytes=%d classified=%d first=%s last=%s",
+        len(page.sessions),
+        page.target_count,
+        page.text_bytes,
+        classified,
+        page.sessions[0],
+        page.sessions[-1],
+    )
+    return True
 
 
 def read_semantic_repair_status(
@@ -463,13 +713,6 @@ class RepairBatch:
     reclassify: tuple[RepairKey, ...]
 
 
-def _repair_scope(ids: Sequence[str], alias: str) -> tuple[str, list[str]]:
-    from recall.db.queries import id_set_predicate
-
-    assert len(ids) <= TARGET_ROWS_MAX
-    return id_set_predicate(f"{alias}.id", ids)
-
-
 def select_semantic_repairs(conn: duckdb.DuckDBPyConnection) -> RepairBatch:
     """Limit identities and payload bytes before reading text into Python."""
     rows = conn.execute(
@@ -482,14 +725,10 @@ def select_semantic_repairs(conn: duckdb.DuckDBPyConnection) -> RepairBatch:
     ).fetchall()
     keys = [RepairKey(RepairKind(kind), identifier) for kind, identifier in rows]
     sizes: dict[RepairKey, int] = {}
-    for kind, companion in _COMPANIONS.items():
+    for kind in RepairKind:
         identifiers = [key.id for key in keys if key.kind == kind]
-        if identifiers:
-            scope, parameters = _repair_scope(identifiers, companion.target)
-            for identifier, _session, size in conn.execute(
-                companion.gaps(scope), parameters
-            ).fetchall():
-                sizes[RepairKey(kind, identifier)] = size
+        for identifier, gap in _gaps(conn, kind, identifiers).items():
+            sizes[RepairKey(kind, identifier)] = gap.payload_bytes
 
     admitted: dict[RepairKind, list[str]] = {kind: [] for kind in RepairKind}
     reclassify: list[RepairKey] = []
@@ -516,18 +755,55 @@ def _read_message_repairs(
 ) -> tuple[MessageRepair, ...]:
     if not ids:
         return ()
-    scope, parameters = _repair_scope(ids, _MESSAGE.target)
-    missing_content, missing_thinking = _MESSAGE.missing
-    rows = conn.execute(
-        f"""
-        SELECT m.id, m.session_id, ms.content, ms.thinking,
-               COALESCE(ms.context_text, ''), COALESCE(ms.context_mode, 'off'),
-               ({missing_content}), ({missing_thinking})
-        {_MESSAGE.joins} WHERE {scope}
-        """,
-        parameters,
-    ).fetchall()
-    return tuple(MessageRepair(*row) for row in rows)
+    sessions = dict(_lookup(conn, "messages", "id", ("session_id",), ids))
+    inputs = {
+        row[0]: row[1:]
+        for row in _scan(
+            conn,
+            "message_state",
+            "message_id",
+            (
+                "content",
+                "thinking",
+                "COALESCE(context_text, '')",
+                "COALESCE(context_mode, 'off')",
+                sql_is_non_blank("content"),
+                sql_is_non_blank("thinking"),
+            ),
+            ids,
+        )
+    }
+    empty = {
+        row[0]: row[1:]
+        for row in _lookup(
+            conn,
+            "message_embeddings",
+            "message_id",
+            ("content_embedding IS NULL", "thinking_embedding IS NULL"),
+            ids,
+        )
+    }
+    repairs = []
+    for message_id in ids:
+        if message_id not in sessions or message_id not in inputs or message_id not in empty:
+            continue
+        content, thinking, context_text, context_mode, has_content, has_thinking = inputs[
+            message_id
+        ]
+        content_empty, thinking_empty = empty[message_id]
+        repairs.append(
+            MessageRepair(
+                message_id,
+                sessions[message_id],
+                content,
+                thinking,
+                context_text,
+                context_mode,
+                content_empty and has_content,
+                thinking_empty and has_thinking,
+            )
+        )
+    return tuple(repairs)
 
 
 def _read_tool_repairs(
@@ -535,15 +811,29 @@ def _read_tool_repairs(
 ) -> tuple[ToolRepair, ...]:
     if not ids:
         return ()
-    scope, parameters = _repair_scope(ids, _TOOL_CALL.target)
-    rows = conn.execute(
-        f"""
-        SELECT t.id, t.session_id, t.bash_command
-        {_TOOL_CALL.joins} WHERE {scope} AND ({_TOOL_CALL.missing[0]})
-        """,
-        parameters,
-    ).fetchall()
-    return tuple(ToolRepair(*row) for row in rows)
+    empty = {
+        tool_call_id
+        for tool_call_id, missing in _lookup(
+            conn, "tool_call_embeddings", "tool_call_id", ("bash_embedding IS NULL",), ids
+        )
+        if missing
+    }
+    calls = {
+        tool_call_id: (session_id, command)
+        for tool_call_id, session_id, command, has_command in _scan(
+            conn,
+            "tool_calls",
+            "id",
+            ("session_id", "bash_command", sql_is_non_blank("bash_command")),
+            ids,
+        )
+        if has_command and tool_call_id in empty
+    }
+    return tuple(
+        ToolRepair(tool_call_id, *calls[tool_call_id])
+        for tool_call_id in ids
+        if tool_call_id in calls
+    )
 
 
 @dataclass(frozen=True)
@@ -566,80 +856,222 @@ class GeneratedRepairs:
     reclassify: tuple[RepairKey, ...]
 
 
+_MESSAGE_FIELDS: Final = ("content_embedding", "thinking_embedding")
+
+
+def _queue_rows(
+    conn: duckdb.DuckDBPyConnection, kind: RepairKind, ids: Sequence[str]
+) -> dict[str, tuple[str, str | None]]:
+    """Return each queued id's session and exclusion reason."""
+    from recall.db.queries import id_set_predicate
+
+    predicate, parameters = id_set_predicate("target_id", ids)
+    return {
+        target_id: (session_id, excluded_reason)
+        for target_id, session_id, excluded_reason in conn.execute(
+            f"""
+            SELECT target_id, session_id, excluded_reason FROM semantic_repair_queue
+            WHERE kind = '{kind.value}' AND {predicate}
+            """,
+            parameters,
+        ).fetchall()
+    }
+
+
+def _matching_inputs(
+    conn: duckdb.DuckDBPyConnection, query: str, key: str, snapshot: object
+) -> list[tuple]:
+    """Compare stored input with the snapshot inside DuckDB, through a semi-join (`_scan`).
+
+    No current text is copied out under the writer: the query projects only the comparison.
+    """
+    with registered_relation(conn, "_semantic_repair_snapshot", snapshot):
+        return conn.execute(
+            f"{query} WHERE {key} IN (SELECT id FROM _semantic_repair_snapshot)"
+        ).fetchall()
+
+
+def _publish_messages(conn: duckdb.DuckDBPyConnection, items: Sequence[MessageRepairResult]) -> int:
+    import pyarrow as pa
+
+    if not items:
+        return 0
+    ids = [item.input.id for item in items]
+    snapshot = pa.table(
+        {
+            "id": pa.array(ids, type=pa.string()),
+            "content": pa.array([item.input.content for item in items], type=pa.string()),
+            "thinking": pa.array([item.input.thinking for item in items], type=pa.string()),
+            "context_text": pa.array([item.input.context_text for item in items], type=pa.string()),
+            "context_mode": pa.array([item.input.context_mode for item in items], type=pa.string()),
+        }
+    )
+    unchanged = {
+        message_id
+        for message_id, same in _matching_inputs(
+            conn,
+            """
+            SELECT ms.message_id,
+                   ms.content IS NOT DISTINCT FROM s.content
+                   AND ms.thinking IS NOT DISTINCT FROM s.thinking
+                   AND COALESCE(ms.context_text, '') = s.context_text
+                   AND COALESCE(ms.context_mode, 'off') = s.context_mode
+            FROM message_state ms JOIN _semantic_repair_snapshot s ON s.id = ms.message_id
+            """,
+            "ms.message_id",
+            snapshot,
+        )
+        if same
+    }
+    sessions = dict(_lookup(conn, "messages", "id", ("session_id",), ids))
+    queued = _queue_rows(conn, RepairKind.MESSAGE, ids)
+    empty = {
+        row[0]: dict(zip(_MESSAGE_FIELDS, row[1:], strict=True))
+        for row in _lookup(
+            conn,
+            "message_embeddings",
+            "message_id",
+            tuple(f"{f} IS NULL" for f in _MESSAGE_FIELDS),
+            ids,
+        )
+    }
+    by_fields: dict[tuple[str, ...], list[tuple[str, dict[str, list[float]]]]] = {}
+    for item in items:
+        original = item.input
+        vectors = {
+            field: vector
+            for field, vector in zip(_MESSAGE_FIELDS, (item.content, item.thinking), strict=True)
+            if vector is not None
+        }
+        assert vectors
+        current = empty.get(original.id)
+        queue_row = queued.get(original.id)
+        valid = (
+            original.id in unchanged
+            and sessions.get(original.id) == original.session_id
+            and queue_row is not None
+            and queue_row[1] is None
+            and current is not None
+            and all(current[field] for field in vectors)
+        )
+        if valid:
+            by_fields.setdefault(tuple(vectors), []).append((original.id, vectors))
+    committed = 0
+    for fields, group in by_fields.items():
+        committed += _update_vectors(conn, "message_embeddings", "message_id", fields, group)
+    return committed
+
+
+def _publish_tools(conn: duckdb.DuckDBPyConnection, items: Sequence[ToolRepairResult]) -> int:
+    import pyarrow as pa
+
+    if not items:
+        return 0
+    ids = [item.input.id for item in items]
+    snapshot = pa.table(
+        {
+            "id": pa.array(ids, type=pa.string()),
+            "command": pa.array([item.input.command for item in items], type=pa.string()),
+        }
+    )
+    stored = {
+        tool_call_id: session_id
+        for tool_call_id, session_id, same in _matching_inputs(
+            conn,
+            """
+            SELECT t.id, t.session_id, t.bash_command = s.command
+            FROM tool_calls t JOIN _semantic_repair_snapshot s ON s.id = t.id
+            """,
+            "t.id",
+            snapshot,
+        )
+        if same
+    }
+    queued = _queue_rows(conn, RepairKind.TOOL_CALL, ids)
+    empty = {
+        tool_call_id
+        for tool_call_id, missing in _lookup(
+            conn, "tool_call_embeddings", "tool_call_id", ("bash_embedding IS NULL",), ids
+        )
+        if missing
+    }
+    oversized: list[str] = []
+    filled: list[tuple[str, dict[str, list[float]]]] = []
+    for item in items:
+        original = item.input
+        if original.id not in stored or original.id not in empty or original.id not in queued:
+            continue
+        queue_session, excluded_reason = queued[original.id]
+        if item.embedding is None:
+            if queue_session == original.session_id:
+                oversized.append(original.id)
+        elif stored[original.id] == original.session_id and excluded_reason is None:
+            filled.append((original.id, {"bash_embedding": item.embedding}))
+    if oversized:
+        from recall.db.queries import id_set_predicate
+
+        predicate, parameters = id_set_predicate("target_id", oversized)
+        conn.execute(
+            f"""
+            UPDATE semantic_repair_queue SET excluded_reason = ?
+            WHERE kind = '{RepairKind.TOOL_CALL.value}' AND {predicate}
+            """,
+            [EXCLUDED_CAPACITY_REASON, *parameters],
+        )
+    if not filled:
+        return 0
+    return _update_vectors(
+        conn, "tool_call_embeddings", "tool_call_id", ("bash_embedding",), filled
+    )
+
+
+def _update_vectors(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    key: str,
+    fields: tuple[str, ...],
+    rows: Sequence[tuple[str, dict[str, list[float]]]],
+) -> int:
+    """Set exactly these fields on these rows in one statement."""
+    import pyarrow as pa
+
+    from recall.db.queries import id_set_predicate
+
+    ids = [identifier for identifier, _vectors in rows]
+    columns = {"id": pa.array(ids, type=pa.string())} | {
+        field: pa.array([vectors[field] for _id, vectors in rows], type=pa.list_(pa.float32()))
+        for field in fields
+    }
+    predicate, parameters = id_set_predicate(f"e.{key}", ids)
+    setters = ", ".join(f"{field} = v.{field}" for field in fields)
+    with registered_relation(conn, "_semantic_repair_vectors", pa.table(columns)):
+        return execute_count(
+            conn,
+            f"UPDATE {table} e SET {setters} FROM _semantic_repair_vectors v "
+            f"WHERE {predicate} AND e.{key} = v.id",
+            parameters,
+        )
+
+
 def publish_semantic_repairs(lease: DbLease, repairs: GeneratedRepairs) -> int:
     """Fill only NULL fields whose text, context and ownership still match."""
     if not (repairs.messages or repairs.tools or repairs.reclassify):
         return 0
 
     def publish(conn: duckdb.DuckDBPyConnection) -> int:
-        reconcile: dict[RepairKind, list[str]] = {kind: [] for kind in RepairKind}
-        for key in repairs.reclassify:
-            reconcile[key.kind].append(key.id)
-        committed = 0
-        for item in repairs.messages:
-            original = item.input
-            values = {
-                field: embedding
-                for field, embedding in (
-                    ("content_embedding", item.content),
-                    ("thinking_embedding", item.thinking),
-                )
-                if embedding is not None
-            }
-            assert values
-            setters = ", ".join(f"{field} = ?" for field in values)
-            needs_vector = " AND ".join(f"e.{field} IS NULL" for field in values)
-            committed += execute_count(
-                conn,
-                f"""
-                UPDATE message_embeddings e SET {setters}
-                FROM messages m JOIN message_state ms ON ms.message_id = m.id
-                JOIN semantic_repair_queue q ON q.target_id = m.id AND q.kind = 'message'
-                WHERE e.message_id = ? AND m.id = e.message_id AND m.session_id = ?
-                  AND q.excluded_reason IS NULL AND ({needs_vector})
-                  AND ms.content IS NOT DISTINCT FROM ? AND ms.thinking IS NOT DISTINCT FROM ?
-                  AND COALESCE(ms.context_text, '') = ? AND COALESCE(ms.context_mode, 'off') = ?
-                """,
-                [
-                    *values.values(),
-                    original.id,
-                    original.session_id,
-                    original.content,
-                    original.thinking,
-                    original.context_text,
-                    original.context_mode,
-                ],
-            )
-            reconcile[RepairKind.MESSAGE].append(original.id)
-        for item in repairs.tools:
-            original = item.input
-            if item.embedding is None:
-                conn.execute(
-                    """
-                    UPDATE semantic_repair_queue q SET excluded_reason = ?
-                    FROM tool_calls t JOIN tool_call_embeddings e ON e.tool_call_id = t.id
-                    WHERE q.kind = 'tool_call' AND q.target_id = ? AND q.target_id = t.id
-                      AND q.session_id = ? AND t.bash_command = ? AND e.bash_embedding IS NULL
-                    """,
-                    [EXCLUDED_CAPACITY_REASON, original.id, original.session_id, original.command],
-                )
-            else:
-                committed += execute_count(
-                    conn,
-                    """
-                    UPDATE tool_call_embeddings e SET bash_embedding = ?
-                    FROM tool_calls t
-                    JOIN semantic_repair_queue q ON q.target_id = t.id AND q.kind = 'tool_call'
-                    WHERE e.tool_call_id = ? AND t.id = e.tool_call_id AND t.session_id = ?
-                      AND q.excluded_reason IS NULL AND e.bash_embedding IS NULL
-                      AND t.bash_command = ?
-                    """,
-                    [item.embedding, original.id, original.session_id, original.command],
-                )
-                reconcile[RepairKind.TOOL_CALL].append(original.id)
+        reconcile: dict[RepairKind, list[str]] = {
+            kind: [key.id for key in repairs.reclassify if key.kind == kind] for kind in RepairKind
+        }
+        # A tool result without a vector marks its row excluded; reclassifying it from input
+        # size alone would undo that, so only filled tool calls are reconciled.
+        reconcile[RepairKind.MESSAGE] += [item.input.id for item in repairs.messages]
+        reconcile[RepairKind.TOOL_CALL] += [
+            item.input.id for item in repairs.tools if item.embedding is not None
+        ]
+        committed = _publish_messages(conn, repairs.messages)
+        committed += _publish_tools(conn, repairs.tools)
         for kind, ids in reconcile.items():
-            if ids:
-                _reconcile(conn, kind, "SELECT DISTINCT unnest(?::VARCHAR[])", [ids])
+            _reconcile(conn, kind, ids)
         return committed
 
     with lease.transaction("semantic_repair:publish") as tx:
@@ -715,8 +1147,8 @@ def carry_move_embeddings(
             "INSERT INTO tool_call_embeddings " + CARRIED_TOOL_VECTORS_SELECT,
             [successor_id, predecessor_id],
         )
-        for kind, table in ((RepairKind.MESSAGE, "messages"), (RepairKind.TOOL_CALL, "tool_calls")):
-            _reconcile(conn, kind, f"SELECT id FROM {table} WHERE session_id = ?", [successor_id])
+        for kind, ids in _session_targets(conn, [successor_id])[successor_id].items():
+            _reconcile(conn, kind, ids)
 
     transaction.call("semantic_repair:carry_move_embeddings", carry)
 
@@ -753,7 +1185,8 @@ def carry_move_context_embeddings(transaction: TransactionCapability) -> None:
                )
             """
         )
-        _reconcile(conn, RepairKind.MESSAGE, keys)
+        successors = [row[0] for row in conn.execute(keys).fetchall()]
+        _reconcile(conn, RepairKind.MESSAGE, successors)
 
     transaction.call("semantic_repair:carry_move_context_embeddings", carry)
 
@@ -762,13 +1195,13 @@ def adopt_move_embeddings(
     transaction: TransactionCapability, kind: RepairKind, session_id: str
 ) -> None:
     """Move companion and queue keys together into the predecessor's namespace."""
-    companion = _COMPANIONS[kind]
+    table, id_column = _COMPANION_TABLES[kind]
 
     def adopt(conn: duckdb.DuckDBPyConnection) -> None:
         conn.execute(
             f"""
-            UPDATE {companion.table} SET {companion.id_column} = m.id
-            FROM move_ids m WHERE {companion.id_column} = m.old_id
+            UPDATE {table} SET {id_column} = m.id
+            FROM move_ids m WHERE {id_column} = m.old_id
             """
         )
         conn.execute(
@@ -789,9 +1222,10 @@ def restore_queue_companions_after_resize(transaction: TransactionCapability) ->
         from recall.db.migrations import table_exists
 
         if table_exists(conn, "semantic_repair_queue"):
-            for kind, companion in _COMPANIONS.items():
+            for kind, (table, id_column) in _COMPANION_TABLES.items():
                 keys = f"SELECT target_id FROM semantic_repair_queue WHERE kind = '{kind.value}'"
-                conn.execute(f"INSERT INTO {companion.table} ({companion.id_column}) {keys}")
-                _reconcile(conn, kind, keys)
+                conn.execute(f"INSERT INTO {table} ({id_column}) {keys}")
+                queued = [row[0] for row in conn.execute(keys).fetchall()]
+                _reconcile(conn, kind, queued)
 
     transaction.call("semantic_repair:restore_queue_companions_after_resize", restore)
