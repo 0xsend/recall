@@ -56,6 +56,9 @@ _COMPANION_WRITE_BATCH: Final = 256
 # Keys per semi-join statement. Each statement scans the key column once (about 0.01-0.15 s
 # on aem5's 5.1M-row tables), so the batch is as large as an audit page.
 KEY_BATCH: Final = AUDIT_TARGETS_PER_PAGE
+# Largest key list read through the index. DuckDB index-scans a key list while it matches at
+# most `index_scan_max_count` rows (default 2,048, or 0.1% of the table).
+_INDEX_KEYS_MAX: Final = 2048
 _MESSAGE_PAYLOAD_BYTES: Final = f"""{UTF8_BYTES_PER_CHARACTER} * (
     COALESCE(length(content), 0) + COALESCE(length(thinking), 0)
     + COALESCE(length(context_text), 0)
@@ -75,13 +78,40 @@ def _lookup(
     columns: Sequence[str],
     ids: Iterable[str],
 ) -> list[tuple]:
-    """Read the rows of a large table whose `key` is in `ids`, through a semi-join.
+    """Read keys, flags and sizes, never text, of the rows whose `key` is in `ids`.
 
-    DuckDB plans a key list of up to 2,048 matches as an index scan, which fetches rows one
-    at a time: 1,920 rows of 96 KiB text took 5.3 s, and 23,745 vector pairs 7.1 s. A
-    semi-join scans the key column and reads only the matching rows' other columns (the
-    same text in 0.2 s; 24,742 aem5 vector pairs in 0.25 s). Filters on other columns stay
-    in Python, because a join on one makes DuckDB read that column for the whole table.
+    Up to `_INDEX_KEYS_MAX` keys go through the index, which touches only those rows: on a
+    busy aem5 daemon an audit page read that way held the writer 0.2-0.3 s, against 0.9-1.3 s
+    through semi-joins. Index-scan fetches cost more per row than a scan, so larger key
+    sets (23,745 vector flags: 7.1 s in 1,024-key lists, 0.14 s by semi-join) use `_scan`.
+    """
+    ids = list(ids)
+    if len(ids) > _INDEX_KEYS_MAX:
+        return _scan(conn, table, key, columns, ids)
+    if not ids:
+        return []
+    from recall.db.queries import id_set_predicate
+
+    predicate, parameters = id_set_predicate(key, ids)
+    return conn.execute(
+        f"SELECT {key}, {', '.join(columns)} FROM {table} WHERE {predicate}", parameters
+    ).fetchall()
+
+
+def _scan(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    key: str,
+    columns: Sequence[str],
+    ids: Iterable[str],
+) -> list[tuple]:
+    """Read the rows whose `key` is in `ids` through a semi-join; text is read only this way.
+
+    An index scan fetches rows one at a time, and a fetch of large compressible text is
+    slow: 1,920 rows of 96 KiB took 5.3 s. A semi-join scans the key column and reads the
+    other columns once per stored block (the same rows in 0.2 s), so its worst case is one
+    scan of the table (all 5.3 GB of aem5's message text in 0.9 s). Filters on other columns
+    stay in Python, because a join on one makes DuckDB read that column for the whole table.
     """
     import pyarrow as pa
 
@@ -141,12 +171,12 @@ class _Classifier:
         }
 
     def text_bytes_by_id(self, conn: duckdb.DuckDBPyConnection, empty: _Empty) -> dict[str, int]:
-        return dict(_lookup(conn, self.inputs, self.input_key, (self.text_bytes,), empty))
+        return dict(_scan(conn, self.inputs, self.input_key, (self.text_bytes,), empty))
 
     def payloads(self, conn: duckdb.DuckDBPyConnection, empty: _Empty) -> dict[str, int]:
         """Return the payload size of each empty companion whose missing field has input."""
         payloads: dict[str, int] = {}
-        for row in _lookup(
+        for row in _scan(
             conn, self.inputs, self.input_key, (*self.non_blank, self.payload_bytes), empty
         ):
             identifier, *has_input, payload_bytes = row
@@ -728,7 +758,7 @@ def _read_message_repairs(
     sessions = dict(_lookup(conn, "messages", "id", ("session_id",), ids))
     inputs = {
         row[0]: row[1:]
-        for row in _lookup(
+        for row in _scan(
             conn,
             "message_state",
             "message_id",
@@ -790,7 +820,7 @@ def _read_tool_repairs(
     }
     calls = {
         tool_call_id: (session_id, command)
-        for tool_call_id, session_id, command, has_command in _lookup(
+        for tool_call_id, session_id, command, has_command in _scan(
             conn,
             "tool_calls",
             "id",
@@ -849,18 +879,16 @@ def _queue_rows(
 
 
 def _matching_inputs(
-    conn: duckdb.DuckDBPyConnection, query: str, key: str, snapshot: object, ids: Sequence[str]
+    conn: duckdb.DuckDBPyConnection, query: str, key: str, snapshot: object
 ) -> list[tuple]:
-    """Compare stored input with the snapshot inside DuckDB, by primary key.
+    """Compare stored input with the snapshot inside DuckDB, through a semi-join (`_scan`).
 
     No current text is copied out under the writer: the query projects only the comparison.
-    The primary-key list keeps the read an index scan; the join only supplies the snapshot.
     """
-    from recall.db.queries import id_set_predicate
-
-    predicate, parameters = id_set_predicate(key, ids)
     with registered_relation(conn, "_semantic_repair_snapshot", snapshot):
-        return conn.execute(f"{query} WHERE {predicate}", parameters).fetchall()
+        return conn.execute(
+            f"{query} WHERE {key} IN (SELECT id FROM _semantic_repair_snapshot)"
+        ).fetchall()
 
 
 def _publish_messages(conn: duckdb.DuckDBPyConnection, items: Sequence[MessageRepairResult]) -> int:
@@ -892,7 +920,6 @@ def _publish_messages(conn: duckdb.DuckDBPyConnection, items: Sequence[MessageRe
             """,
             "ms.message_id",
             snapshot,
-            ids,
         )
         if same
     }
@@ -957,7 +984,6 @@ def _publish_tools(conn: duckdb.DuckDBPyConnection, items: Sequence[ToolRepairRe
             """,
             "t.id",
             snapshot,
-            ids,
         )
         if same
     }
