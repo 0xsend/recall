@@ -456,7 +456,10 @@ def test_req_sem_020_repair_work_stays_within_memory_on_a_large_index(tmp_path: 
         conn.execute("CHECKPOINT")
 
     # The text alone is about 80 MB; without spilling, the bound is the memory limit.
-    with duckdb.connect(db, config={"memory_limit": "48MB", "temp_directory": ""}) as conn:
+    # The daemon runs at most 4 threads; each thread holds its own working memory.
+    with duckdb.connect(
+        db, config={"memory_limit": "48MB", "temp_directory": "", "threads": 4}
+    ) as conn:
         with StandaloneLifetime().lease(conn) as lease:
             with lease.transaction("plant companion") as tx:
                 insert_message_embeddings(tx, [("m7", None, None)], replace=True)
