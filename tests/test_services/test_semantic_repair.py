@@ -292,6 +292,34 @@ def test_req_adapt_023_stale_repair_is_discarded(conn) -> None:
     assert _queue(conn) == [("message", "s:msg", "s", None)]
 
 
+def test_req_adapt_023_stale_items_leave_the_rest_of_a_batch_published(conn) -> None:
+    sessions = {sid: _session(sid) for sid in ("a", "b")}
+    for session in sessions.values():
+        _seed_pair(conn, session)
+    with StandaloneLifetime().lease(conn) as lease, lease.transaction("plant companions") as tx:
+        insert_message_embeddings(
+            tx, [(f"{sid}:msg", None, _THINKING) for sid in sessions], replace=True
+        )
+        insert_tool_call_embeddings(tx, [(f"{sid}:tool", None) for sid in sessions])
+    repairs = generate_semantic_repairs(select_semantic_repairs(conn), RecordingBackend(), 16)
+    for session in sessions.values():
+        _clear_vectors(session)
+    sessions["a"].messages[0].content = "changed while the backend was working"
+    _write(conn, sessions["a"])
+    sessions["b"].orphan_tool_calls[0].bash_command = "echo changed meanwhile"
+    _write(conn, sessions["b"])
+
+    with StandaloneLifetime().lease(conn) as lease:
+        assert publish_semantic_repairs(lease, repairs) == 2
+    assert _pair(conn, "a:msg") == (None, tuple(_THINKING))
+    assert _pair(conn, "b:msg") == ((1.0,) * 384, tuple(_THINKING))
+    tools = conn.execute(
+        "SELECT tool_call_id, bash_embedding FROM tool_call_embeddings ORDER BY tool_call_id"
+    ).fetchall()
+    assert tools == [("a:tool", (1.0,) * 384), ("b:tool", None)]
+    assert _queue(conn) == [("message", "a:msg", "a", None), ("tool_call", "b:tool", "b", None)]
+
+
 def test_req_adapt_023_oversized_repair_is_excluded_with_reason(
     conn, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -377,6 +405,51 @@ def test_req_adapt_024_audit_resumes_from_cursor_after_restart(
         assert status is not None
         assert (status["audited_sessions"], status["state"]) == (2, "repairing")
         assert [row[2] for row in _queue(conn)] == ["a", "b", "a", "b"]
+
+
+def test_req_sem_020_repair_work_stays_within_memory_on_a_large_index(tmp_path: Path) -> None:
+    # Shipped bug: classification joined every message row to every companion row before
+    # applying its key scope, so one companion write ran out of memory on a large index.
+    db = str(tmp_path / "recall.duckdb")
+    messages = 40_000
+    with duckdb.connect(db) as conn:
+        ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path) "
+            "SELECT 's' || i, 'codex', '/owned/' || i FROM range(?) t(i)",
+            [messages // 500],
+        )
+        conn.execute(
+            "INSERT INTO messages (id, session_id, idx) "
+            "SELECT 'm' || i, 's' || (i // 500), i FROM range(?) t(i)",
+            [messages],
+        )
+        conn.execute(
+            "INSERT INTO message_state (message_id, role, content) "
+            "SELECT 'm' || i, 'user', repeat(md5(i::VARCHAR), 64) FROM range(?) t(i)",
+            [messages],
+        )
+        conn.execute(
+            "INSERT INTO message_embeddings "
+            "SELECT 'm' || i, repeat([0.5::FLOAT], 384)::FLOAT[384], NULL FROM range(?) t(i)",
+            [messages],
+        )
+        conn.execute("UPDATE runtime_state SET semantic_audit_version = 0")
+        conn.execute("CHECKPOINT")
+
+    # The text alone is about 80 MB; without spilling, the bound is the memory limit.
+    with duckdb.connect(db, config={"memory_limit": "48MB", "temp_directory": ""}) as conn:
+        with StandaloneLifetime().lease(conn) as lease:
+            with lease.transaction("plant companion") as tx:
+                insert_message_embeddings(tx, [("m7", None, None)], replace=True)
+            assert _queue(conn) == [("message", "m7", "s0", None)]
+            assert advance_semantic_audit(lease)
+            repairs = generate_semantic_repairs(
+                select_semantic_repairs(conn), RecordingBackend(), 16
+            )
+            assert publish_semantic_repairs(lease, repairs) == 1
+        assert _pair(conn, "m7") == ((1.0,) * 384, None)
+        assert _queue(conn) == []
 
 
 def test_req_adapt_022_excluded_items_page_by_kind_and_id(
