@@ -3543,9 +3543,13 @@ TurnState
   named stop field still surfaces a marker when its own protocol
   distinguishes mid-turn from end-of-turn. Derivation is generic over
   `Message`/`ToolCall`: an assistant tool_use with no paired result →
-  `working` with `running_tool`; a last stop with `ends_turn=False` and no
+  `working` with `running_tool`, except an unanswered `AskUserQuestion` →
+  `awaiting_input` with `running_tool` (the turn pauses for the user's answer;
+  once its result is paired while the turn remains open, it reads `working`
+  again); a last stop with `ends_turn=False` and no
   later user record → `working` (the harness left the turn open, even after
-  the tool result landed); a subagent message stream (`agent_id`) with no
+  the tool result landed; a tool-result envelope with no user text is not a
+  user turn); a subagent message stream (`agent_id`) with no
   terminal marker → `subagents_running`; a final assistant message with an
   end-of-turn stop reason and no later user record → `awaiting_input`; a
   session-end marker → `ended`. A harness that emits none of these resolves
@@ -3665,8 +3669,11 @@ TurnState
 - `recall show <id> --tail 3 --json` returns the last three messages by `idx`;
   `--after <cursor>` twice in a row returns a delta then an empty delta.
 - A session whose last record is an unpaired tool_use reports
-  `turn.state = working` with `running_tool.name`; after the result lands it
-  reports `awaiting_input` when the assistant ended the turn.
+  `turn.state = working` with `running_tool.name`, except an unpaired
+  `AskUserQuestion`, which reports `turn.state = awaiting_input` with
+  `running_tool.name = AskUserQuestion`; after the result lands it reports
+  `working` while the turn stays open and `awaiting_input` when the assistant
+  ended the turn.
 - `--fresh` against a stopped daemon exits nonzero with a stable code.
 - Fixture-driven: `tests/fixtures/` gains a live Claude Code transcript cut
   mid-tool, one cut after end_turn, and one with subagent records.

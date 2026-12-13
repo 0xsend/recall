@@ -749,6 +749,12 @@ def live_fresh_catch_up_paths(sessions: Sequence[LiveSession]) -> tuple[SourcePa
     )
 
 
+# Tools that pause the turn for a human answer rather than executing
+# autonomously. An unanswered call to one of these means the user owes the next
+# move, not the agent (REQ-LIVE-005).
+_USER_INPUT_TOOLS = frozenset({"AskUserQuestion"})
+
+
 def derive_turn_state(
     messages: Sequence[Message | _TurnMessage],
     *,
@@ -762,12 +768,14 @@ def derive_turn_state(
 
     Precedence is most-terminal to least: an observed end marker settles the
     session; a subagent that is itself mid-tool is the specific reading of the
-    parent's open `Agent` call, so it outranks the generic `working`; any other
-    open tool call is `working`; a last stop with `ends_turn=False` and no
-    later user record is still `working` (the harness left the turn open,
-    even after the tool result landed); an end-of-turn stop with no later
-    user record is `awaiting_input`. Anything else — including a harness
-    that emits no markers at all — is `unknown`, never a guess.
+    parent's open `Agent` call, so it outranks the generic `working`; an open
+    user-input tool call (`AskUserQuestion`) pauses for the human and reads
+    `awaiting_input` with `running_tool` still populated; any other open tool
+    call is `working`; a last stop with `ends_turn=False` and no later user
+    message is still `working` (the harness left the turn open, even after the
+    tool result landed); an end-of-turn stop with no later user message is
+    `awaiting_input`. Anything else — including a harness that emits no markers
+    at all — is `unknown`, never a guess.
     """
     if text_budget <= 0:
         raise ValueError(f"text_budget must be positive, got {text_budget}")
@@ -793,7 +801,12 @@ def derive_turn_state(
     if subagents_active:
         return TurnState(state=TurnPhase.SUBAGENTS_RUNNING, **facts)
     if running_tool is not None:
-        return TurnState(state=TurnPhase.WORKING, **facts)
+        state = (
+            TurnPhase.AWAITING_INPUT
+            if running_tool.name in _USER_INPUT_TOOLS
+            else TurnPhase.WORKING
+        )
+        return TurnState(state=state, **facts)
     if last_stop_ends_turn and not _user_spoke_last(messages):
         return TurnState(state=TurnPhase.AWAITING_INPUT, **facts)
     if last_stop_reason is not None and not last_stop_ends_turn and not _user_spoke_last(messages):
@@ -813,10 +826,17 @@ def _last_message(
 
 
 def _user_spoke_last(messages: Sequence[Message | _TurnMessage]) -> bool:
+    """Whether the newest main-thread message is a user turn, not a tool-result envelope.
+
+    Claude Code carries `tool_result` blocks inside a `role: "user"` message
+    with no text content (`content is None`). Treating that envelope as a user
+    turn would hide an open mid-turn stop right after a tool result lands.
+    """
     main_thread = [message for message in messages if not message.agent_id]
     if not main_thread:
         return False
-    return max(main_thread, key=lambda message: message.idx).role is Role.USER
+    last = max(main_thread, key=lambda message: message.idx)
+    return last.role is Role.USER and bool(last.content)
 
 
 def _running_tool(
