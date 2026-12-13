@@ -368,8 +368,131 @@ def test_an_incremental_watch_write_persists_the_tail_facts_it_parsed(
 
     assert _counts(config)["tool_results"] == 1
     rows = _rows(config)
+    assert rows[0].turn.state is TurnPhase.WORKING
     assert rows[0].turn.running_tool is None
     assert rows[0].liveness is Liveness.IDLE
+
+
+def test_pending_ask_user_question_reads_awaiting_input_and_resumes_working_on_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unanswered AskUserQuestion awaits input; pairing its result resumes working."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    lane = tmp_path / "lane"
+    (lane / "proj").mkdir(parents=True)
+    transcript = lane / "proj" / "ask-user-question.jsonl"
+    session_id = "live-ask-user-question"
+    tool_use_id = "toolu_ask_q1"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "parentUuid": None,
+                        "isSidechain": False,
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "help me choose a target"}],
+                        },
+                        "uuid": "ask-u1",
+                        "timestamp": "2026-09-07T18:00:00Z",
+                        "cwd": "/home/dev/project",
+                        "sessionId": session_id,
+                        "version": "2.1.80",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "parentUuid": "ask-u1",
+                        "isSidechain": False,
+                        "type": "assistant",
+                        "message": {
+                            "model": "claude-opus-5",
+                            "id": "msg_ask_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": tool_use_id,
+                                    "name": "AskUserQuestion",
+                                    "input": {
+                                        "questions": [
+                                            {
+                                                "question": "Which target?",
+                                                "header": "Target",
+                                                "options": [
+                                                    {"label": "staging", "description": "Staging"},
+                                                    {"label": "prod", "description": "Production"},
+                                                ],
+                                                "multiSelect": False,
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                            "stop_reason": "tool_use",
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": 120, "output_tokens": 40},
+                        },
+                        "uuid": "ask-a1",
+                        "timestamp": "2026-09-07T18:00:04Z",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(transcript, (NOW.timestamp(), NOW.timestamp()))
+    config = _config(tmp_path, lane)
+    config.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    _index_as_the_daemon_does(config, transcript)
+
+    rows = _rows(config)
+    assert len(rows) == 1
+    assert rows[0].turn.state is TurnPhase.AWAITING_INPUT
+    assert rows[0].turn.running_tool is not None
+    assert rows[0].turn.running_tool.name == "AskUserQuestion"
+    assert rows[0].turn.stop_reason == "tool_use"
+
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "parentUuid": "ask-a1",
+                    "isSidechain": False,
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": "User has answered your questions: staging",
+                            }
+                        ],
+                    },
+                    "uuid": "ask-u2",
+                    "timestamp": "2026-09-07T18:05:00Z",
+                    "cwd": "/home/dev/project",
+                    "sessionId": session_id,
+                    "version": "2.1.80",
+                }
+            )
+            + "\n"
+        )
+    os.utime(transcript, (NOW.timestamp(), NOW.timestamp()))
+
+    _index_as_the_daemon_does(config, transcript)
+
+    rows = _rows(config)
+    assert len(rows) == 1
+    assert rows[0].turn.state is TurnPhase.WORKING
+    assert rows[0].turn.running_tool is None
+    assert rows[0].turn.stop_reason == "tool_use"
 
 
 def _last_tool_use_id(transcript: Path) -> str:

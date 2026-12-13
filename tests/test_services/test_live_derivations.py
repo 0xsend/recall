@@ -37,7 +37,7 @@ def _message(
     idx: int,
     role: Role,
     *,
-    content: str = "",
+    content: str | None = "",
     minutes_ago: float = 0.0,
     agent_id: str | None = None,
 ) -> Message:
@@ -388,6 +388,51 @@ class TestDeriveTurnState:
         assert turn.running_tool is not None
         assert turn.running_tool.name == "Bash"
         assert turn.running_tool.started_at == NOW - timedelta(minutes=1)
+        assert turn.stop_reason == "tool_use"
+
+    def test_an_open_ask_user_question_awaits_input(self) -> None:
+        messages = [
+            _message(0, Role.USER, content="pick a deployment target", minutes_ago=2),
+            _message(1, Role.ASSISTANT, content="Which environment?", minutes_ago=1),
+        ]
+        open_call = OpenToolCall(
+            tool_call=_tool_call(0, "AskUserQuestion", message_id="m1"),
+            message_idx=1,
+            started_at=NOW - timedelta(minutes=1),
+        )
+
+        turn = derive_turn_state(
+            messages,
+            open_tool_calls=[open_call],
+            last_stop_reason="tool_use",
+            last_stop_ends_turn=False,
+            session_ended=False,
+        )
+
+        assert turn.state is TurnPhase.AWAITING_INPUT
+        assert turn.running_tool is not None
+        assert turn.running_tool.name == "AskUserQuestion"
+        assert turn.running_tool.started_at == NOW - timedelta(minutes=1)
+        assert turn.stop_reason == "tool_use"
+
+    def test_a_tool_result_user_envelope_after_mid_turn_stop_still_reads_working(self) -> None:
+        """Claude Code sends tool_result inside a text-free role=user message."""
+        messages = [
+            _message(0, Role.USER, content="pick a deployment target", minutes_ago=3),
+            _message(1, Role.ASSISTANT, content="Which environment?", minutes_ago=2),
+            _message(2, Role.USER, content=None, minutes_ago=1),
+        ]
+
+        turn = derive_turn_state(
+            messages,
+            open_tool_calls=[],
+            last_stop_reason="tool_use",
+            last_stop_ends_turn=False,
+            session_ended=False,
+        )
+
+        assert turn.state is TurnPhase.WORKING
+        assert turn.running_tool is None
         assert turn.stop_reason == "tool_use"
 
     def test_an_end_of_turn_stop_with_no_later_user_record_awaits_input(self) -> None:

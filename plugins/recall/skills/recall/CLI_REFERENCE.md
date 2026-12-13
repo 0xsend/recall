@@ -254,7 +254,9 @@ recall live mark --session <id> --pid <pid>
 
 Each row carries `liveness` (`active`, `idle`, `ended`, `unknown`), `freshness`
 (how far the index is behind the file on disk), `turn` (what the agent is doing
-this turn, including any running tool), `cursor` for a follow-up
+this turn, including any running tool — an unanswered `AskUserQuestion` reports
+`turn.state = awaiting_input` with `running_tool.name = AskUserQuestion`, while
+other unpaired tool calls report `working`), `cursor` for a follow-up
 `show --after`, and `writer_pid` when a hook marked the session.
 
 Select an indexed row's `id` or `source_session_id` for a bounded read:
