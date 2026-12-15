@@ -13,7 +13,7 @@ dependencies = [
   # PyArrow 25 / DuckDB 1.5.4 replacement scans reproduced Linux exit 139;
   # the PyArrow 24 control passed. Retain the cap until native integration
   # passes the populated upgrade benchmark and Linux ingestion checks.
-  "pyarrow>=14.0,<25",
+  "pyarrow>=26.0.1,<27",
   "pydantic>=2.6",
   "psutil>=7.2",
   "typer>=0.27.2",
