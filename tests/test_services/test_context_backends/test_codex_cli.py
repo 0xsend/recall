@@ -887,6 +887,43 @@ def test_failed_invocation_names_the_failure_without_codex_error_text(
     assert status is None or status in reason
 
 
+@pytest.mark.parametrize(
+    ("items", "expected_mode"),
+    [
+        # Codex emits an agent message for an answer even when its text is empty.
+        ([{"type": "agent_message", "text": ""}], "off"),
+        ([{"type": "reasoning", "text": "reasoning only"}], "template"),
+        ([], "template"),
+    ],
+    ids=["empty-answer", "reasoning-only", "no-items"],
+)
+def test_successful_exit_without_an_answer_falls_back(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    items: list[dict[str, str]],
+    expected_mode: str,
+) -> None:
+    events = [{"type": "item.completed", "item": item} for item in items]
+    events.append({"type": "turn.completed"})
+    # Codex leaves the last-message file empty in all three cases.
+    executable, _log = _write_codex_stub(
+        tmp_path,
+        body=f"sys.stdin.read()\nfor event in {events!r}:\n    print(json.dumps(event))\n",
+    )
+    session = _session()
+    session.git_repo = "acme/recall"
+    config = ContextConfig(
+        mode="llm-codex", fallback="template", min_chars=5, executable=str(executable)
+    )
+
+    result = resolve_message_contexts(
+        session, [session.messages[1]], config, CodexCliBackend(config)
+    )
+
+    assert [item.mode for item in result] == [expected_mode]
+    assert ("exited 0 without an answer" in caplog.text) == (expected_mode == "template")
+
+
 def test_strips_think_block_from_final_message(tmp_path: Path) -> None:
     executable, _log = _success_stub(
         tmp_path,

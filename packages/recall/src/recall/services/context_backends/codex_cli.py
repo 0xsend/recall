@@ -396,6 +396,11 @@ class CodexCliBackend:
                     "and run `codex exec` with that model to see its error"
                 )
             text = last_message_path.read_text(encoding="utf-8")
+            if not text and not _has_agent_message(stdout):
+                raise RuntimeError(
+                    f"codex exec exited 0 without an answer (model={self._model}); "
+                    "check [embedding.context] model"
+                )
             usage = _parse_usage(stdout)
             return text, usage
         finally:
@@ -789,6 +794,22 @@ def _http_status(stdout: str) -> str | None:
             if match is not None:
                 return match.group(1)
     return None
+
+
+def _has_agent_message(stdout: str) -> bool:
+    """Tell an empty answer from none: Codex leaves the last-message file empty for both.
+
+    It emits an `agent_message` item for every answer, including one with no text.
+    """
+    for event in _events(stdout):
+        item = event.get("item")
+        if (
+            event.get("type") == "item.completed"
+            and isinstance(item, dict)
+            and item.get("type") == "agent_message"
+        ):
+            return True
+    return False
 
 
 def _events(stdout: str) -> Iterator[dict[str, Any]]:
