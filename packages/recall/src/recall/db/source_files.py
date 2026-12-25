@@ -54,10 +54,11 @@ _SOURCE_FILE_COLUMNS = (
 
 # A source owed reconciliation now. Lane reads and claims share this text, so a
 # source a lane offers is exactly a source `claimable` can return.
-_PENDING_NOW = (
+_PENDING = (
     "(desired_generation > committed_generation OR committed_offset < size"
-    " OR last_error IS NOT NULL) AND missing = FALSE AND next_retry_at <= ?"
+    " OR last_error IS NOT NULL) AND missing = FALSE"
 )
+_PENDING_NOW = f"{_PENDING} AND next_retry_at <= ?"
 
 # Sentinel retry deadline for sources parked until bytes or parser revision change.
 PARKED_RETRY_AT = 1e308
@@ -874,6 +875,19 @@ class SourceCatalog:
             )
         )
         return [item for item in claimed if item is not None]
+
+    def next_due_at(self) -> float | None:
+        """When the earliest pending source may be served; None when none ever will be.
+
+        One pass over the catalog, so a turn with nothing to serve does not
+        build the scheduler's three lanes to learn it.
+        """
+        row = self._conn.execute(
+            f"SELECT MIN(next_retry_at) FROM source_files WHERE {_PENDING} AND next_retry_at < ?",
+            [_PARKED_RETRY_FLOOR],
+        ).fetchone()
+        assert row is not None
+        return None if row[0] is None else float(row[0])
 
     def claimable(self, pending: PendingSource) -> SourceFile | None:
         """The whole catalog row for a lane's source, or None once it is no longer pending."""

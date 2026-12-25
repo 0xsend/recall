@@ -330,16 +330,14 @@ def test_active_capture_reports_unreadable_paths_and_keeps_other_observations(la
 
 def count_scheduling_turns(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record when each raw scheduling turn queries the catalog."""
-    from recall.services import coordinator
-
     turns: list[float] = []
-    select = coordinator.select_raw_sources
+    next_due_at = SourceCatalog.next_due_at
 
-    def counted(*args, **kwargs):
+    def counted(catalog: SourceCatalog) -> float | None:
         turns.append(time.monotonic())
-        return select(*args, **kwargs)
+        return next_due_at(catalog)
 
-    monkeypatch.setattr(coordinator, "select_raw_sources", counted)
+    monkeypatch.setattr(SourceCatalog, "next_due_at", counted)
     return turns
 
 

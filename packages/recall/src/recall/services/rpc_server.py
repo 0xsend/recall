@@ -158,7 +158,10 @@ _ACTIVITY_HINT_LIMIT = 4096
 # The complete walk is how old-mtime imports are discovered, so its rescan period
 # stays inside the 45 s discovery floor (BRIEF) whatever `daemon.interval` says.
 _INVENTORY_RESCAN_SECONDS_MAX = 30
-_RAW_IDLE_RESCAN_SECONDS = 5.0
+# With nothing due, only an edge or a retry deadline needs a scheduling turn.
+_RAW_IDLE_RESCAN_SECONDS = 300.0
+# How soon a turn that was refused or failed before it could look is tried again.
+_RAW_RETRY_SECONDS = 5.0
 _WAL_BLOCK_ALL_BYTES = 192 * 1024 * 1024
 _RAW_PREPARATION_BYTES = 512 * 1024 * 1024
 _RAW_ACTIVE_PROTECTED_BYTES = 128 * 1024 * 1024
@@ -240,6 +243,7 @@ if TYPE_CHECKING:
     from recall.services.index_migration import IndexMigrationStatus
     from recall.services.indexer import IndexSummary, SessionContextStats
     from recall.services.live import LiveCoverage, LivePage
+    from recall.services.reconciler import ScheduledSource
     from recall.services.usage_harvest import HarvestResult
     from recall.services.watcher import LiveWatchRuntime
 
@@ -992,6 +996,8 @@ class RpcServer:
         self._migration_check_needed = False
         self._pause_generation = object()
         self._inventory_wakeup = asyncio.Event()
+        # When the raw scheduler next has work without being woken (monotonic).
+        self._raw_due_at = 0.0
         self._enrichment_lock = asyncio.Lock()
         self._status_count_lock = asyncio.Lock()
         self._shutdown_event = asyncio.Event()
@@ -4605,7 +4611,7 @@ class RpcServer:
         """Claim briefly, prepare independently, and publish through the sole writer."""
         from functools import partial as bind
 
-        from recall.db.source_files import source_key
+        from recall.db.source_files import SourceCatalog, source_key
         from recall.parsers import all_parsers
         from recall.services.coordinator import (
             RawCommitResult,
@@ -4614,6 +4620,7 @@ class RpcServer:
             select_raw_sources,
         )
 
+        self._raw_due_at = time.monotonic() + _RAW_RETRY_SECONDS
         async with self._raw_slots:
             async with self._raw_turn_lock:
                 config = self._load_runtime_config()
@@ -4622,28 +4629,36 @@ class RpcServer:
                 parsers = {parser.source.value: parser for parser in all_parsers(config.sources)}
                 active = self._active_source_paths(config)
                 epoch = self._database_epoch
-                selected = await self._writer_call(
-                    lambda: self._database.call(
-                        "database_work",
-                        lambda conn: select_raw_sources(
-                            parsers,
-                            conn=conn,
-                            scheduler=self._raw_scheduler,
-                            active_paths=active,
-                            active_since_ns=int(
-                                (time.time() - config.daemon.live_idle_threshold) * 1e9
-                            ),
-                            requested_paths=tuple(self._raw_requests) + tuple(self._fresh_jobs),
-                            excluded_keys=tuple(self._raw_claims),
-                            can_admit=lambda item, priority: self._raw_candidate_admitted(
-                                item.source,
-                                is_active=item.is_active,
-                                priority=priority,
-                            ),
+
+                def select(conn: duckdb.DuckDBPyConnection) -> tuple[ScheduledSource, ...]:
+                    now = time.time()
+                    due_at = SourceCatalog(conn, clock=time.time).next_due_at()
+                    wait = _RAW_IDLE_RESCAN_SECONDS
+                    if due_at is not None and due_at > now:
+                        wait = min(wait, due_at - now)
+                    self._raw_due_at = time.monotonic() + wait
+                    if due_at is None or due_at > now:
+                        return ()
+                    return select_raw_sources(
+                        parsers,
+                        conn=conn,
+                        scheduler=self._raw_scheduler,
+                        active_paths=active,
+                        active_since_ns=int((now - config.daemon.live_idle_threshold) * 1e9),
+                        requested_paths=tuple(self._raw_requests) + tuple(self._fresh_jobs),
+                        excluded_keys=tuple(self._raw_claims),
+                        can_admit=lambda item, priority: self._raw_candidate_admitted(
+                            item.source,
+                            is_active=item.is_active,
+                            priority=priority,
                         ),
-                    ),
+                    )
+
+                selected = await self._writer_call(
+                    lambda: self._database.call("database_work", select),
                     "raw scheduling",
                     affects_enrichment=False,
+                    checkpoint_wakeup=False,
                 )
                 if not selected:
                     return False
@@ -5998,6 +6013,19 @@ class RpcServer:
             if watch_runtime is not None:
                 await self._stop_watch_mode(watch_runtime)
 
+    async def _wait_for_edge(self, edge: asyncio.Event, *, timeout: float | None) -> None:
+        """Return when `edge` is set, the daemon is stopping, or `timeout` passes."""
+        waits = {
+            asyncio.create_task(self._shutdown_event.wait()),
+            asyncio.create_task(edge.wait()),
+        }
+        try:
+            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+
     async def _run_inventory_loop(self) -> None:
         from recall.db.source_files import PresentSource, SourceCatalog
         from recall.services.coordinator import prepare_raw_cycle
@@ -6475,6 +6503,7 @@ class RpcServer:
                 logger.warning("index migration admission failed: %s", err)
             except Exception as err:
                 logger.warning("index migration admission failed: %s", err)
+            raw_woken = True
             while not self._shutdown_event.is_set():
                 self._raw_wakeup.clear()
                 worked = False
@@ -6489,7 +6518,8 @@ class RpcServer:
                             logger.warning("index migration admission failed: %s", err)
                         except Exception as err:
                             logger.warning("index migration admission failed: %s", err)
-                    worked = await self._serve_raw_turn()
+                    if raw_woken or time.monotonic() >= self._raw_due_at:
+                        worked = await self._serve_raw_turn()
                     repaired = await self._repair_keyword_batch()
                     worked = worked or repaired > 0
                     await self._probe_keyword_read(idle=not worked)
@@ -6500,35 +6530,23 @@ class RpcServer:
                 if worked:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self._shutdown_event.wait(), timeout=0.01)
+                    raw_woken = True
                     continue
-                # An idle turn costs a scheduling query against the whole
-                # catalog, so an idle scheduler waits for an edge instead:
-                # source activity, a catalogued source, a released claim, a
-                # request left to the drain, or lifted write pressure. The
-                # rescan covers what becomes eligible with time alone -- an
-                # expiring retry backoff -- the keyword repair's debounce and the
-                # keyword read probe's idle interval or failure backoff.
-                keyword_due_at = self._next_fts_repair_at
+                # An idle scheduler waits for an edge: source activity, a
+                # catalogued source, a released claim, a request left to the
+                # drain, or lifted write pressure. The deadlines cover what
+                # becomes due with time alone: an expiring retry backoff, the
+                # keyword repair's debounce, and the keyword read probe's idle
+                # interval or failure backoff.
+                due_at = min(self._raw_due_at, self._next_fts_repair_at)
                 if self._keyword_read_gate.error is not None:
-                    keyword_due_at = min(keyword_due_at, self._keyword_read_gate.due_at)
+                    due_at = min(due_at, self._keyword_read_gate.due_at)
                 elif self._config.fts.backend == "sqlite_sidecar":
-                    keyword_due_at = min(keyword_due_at, self._next_keyword_read_probe_at)
-                until_repair = keyword_due_at - time.monotonic()
-                timeout = min(_RAW_IDLE_RESCAN_SECONDS, max(0.01, until_repair))
-                shutdown = self._jobs.spawn(
-                    "async:run_reconciliation_poll_loop", lambda: self._shutdown_event.wait()
+                    due_at = min(due_at, self._next_keyword_read_probe_at)
+                await self._wait_for_edge(
+                    self._raw_wakeup, timeout=max(0.01, due_at - time.monotonic())
                 )
-                wakeup = self._jobs.spawn(
-                    "async:run_reconciliation_poll_loop", lambda: self._raw_wakeup.wait()
-                )
-                try:
-                    await asyncio.wait(
-                        {shutdown, wakeup}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    shutdown.cancel()
-                    wakeup.cancel()
-                    await asyncio.gather(shutdown, wakeup, return_exceptions=True)
+                raw_woken = self._raw_wakeup.is_set()
         finally:
             inventory_task.cancel()
             active_task.cancel()
