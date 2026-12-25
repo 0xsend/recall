@@ -101,7 +101,16 @@ def test_unrelated_files_make_nothing_due(tree: Tree) -> None:
     assert tree.look() == set()
 
 
-@pytest.mark.parametrize("change", ["delete", "rename", "link", "directory-replaced"])
+def test_a_directory_named_like_a_transcript_is_not_one(tree: Tree) -> None:
+    (tree.project / "nested" / "odd.jsonl").mkdir(parents=True)
+    imported = _write(tree.project / "nested" / "import.jsonl")
+
+    assert tree.look() == {imported}
+
+
+@pytest.mark.parametrize(
+    "change", ["delete", "rename", "link", "link-in-new-directory", "directory-replaced"]
+)
 def test_what_a_view_cannot_explain_asks_for_a_walk(tree: Tree, change: str) -> None:
     """Only a complete walk may conclude that a source is gone or moved (REQ-RECON-001)."""
     match change:
@@ -111,6 +120,11 @@ def test_what_a_view_cannot_explain_asks_for_a_walk(tree: Tree, change: str) -> 
             tree.first.rename(tree.project / "renamed.jsonl")
         case "link":
             (tree.project.parent / "alias").symlink_to(tree.project)
+        case "link-in-new-directory":
+            outside = _write(tree.project.parents[2] / "outside" / "linked.jsonl")
+            added = tree.project / "added"
+            added.mkdir()
+            (added / "linked.jsonl").symlink_to(outside)
         case "directory-replaced":
             tree.project.rename(tree.project.with_name("aside"))
             _write(tree.first)

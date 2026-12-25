@@ -372,9 +372,9 @@ class DiscoveryScope:
         # Insertion order puts each directory after its parent.
         return list(islice(self.directories.values(), before, None))
 
-    def take_listed_transcripts(self, path: Path) -> list[str]:
-        """Transcript names from a newly admitted directory's listing."""
-        return [entry.name for entry in self._unread.pop(path, ())]
+    def take_listed_transcripts(self, path: Path) -> list[os.DirEntry[str]]:
+        """Entries named like transcripts from a newly admitted directory's listing."""
+        return self._unread.pop(path, [])
 
     def owner(self, path: Path) -> Path | None:
         """Owner of a canonical file, without treating a file link as a subtree."""

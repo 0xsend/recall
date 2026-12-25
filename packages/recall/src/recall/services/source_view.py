@@ -230,10 +230,15 @@ class SourceView:
             self._appeared.update(appeared)
 
     def _new_transcripts(self, directory: Directory) -> list[str]:
-        return [
-            self._plain_transcript(directory.path, name)
-            for name in self.scope.take_listed_transcripts(directory.path)
-        ]
+        found: list[str] = []
+        for entry in self.scope.take_listed_transcripts(directory.path):
+            if entry.is_symlink():
+                # The catalog knows a linked transcript by its target, which
+                # the walk resolves.
+                raise WalkRequired(f"link appeared: {entry.path}")
+            if not entry.is_dir(follow_symlinks=False):
+                found.append(self._plain_transcript(directory.path, entry.name))
+        return found
 
     @staticmethod
     def _plain_transcript(directory: Path, name: str) -> str:

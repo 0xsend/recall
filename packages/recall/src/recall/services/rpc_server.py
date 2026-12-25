@@ -6109,25 +6109,29 @@ class RpcServer:
             self._jobs.start(JobLane.WRITER, "inventory refresh", refresh), "inventory refresh"
         )
         changed: list[SourcePath] = []
+        walks: dict[str, str] = {}
         for parser, found in zip(parsers, refreshed, strict=True):
             source = parser.source.value
             changed.extend(SourcePath(source, path) for path in found.changed)
-            if (
-                found.walk_reason is not None
-                or self._source_walked_at.get(source, walk_before) <= walk_before
-            ):
-                logger.info("walking source=%s reason=%s", source, found.walk_reason or "due")
-                self._source_views.discard(source)
-                if not await self._walk_source(cfg, parser, epoch=epoch):
-                    return False
+            if found.walk_reason is not None:
+                walks[source] = found.walk_reason
+            elif self._source_walked_at.get(source, walk_before) <= walk_before:
+                walks[source] = "due"
         for start in range(0, len(changed), OBSERVATION_BATCH_LIMIT):
             targets = tuple(changed[start : start + OBSERVATION_BATCH_LIMIT])
             _paths, failures = await self._observe_known_sources(cfg, targets, epoch=epoch)
             if failures:
+                logger.warning("inventory observation failed: %s", "; ".join(failures))
                 # A path that is gone or unreadable is for a walk to settle.
                 for target in targets:
-                    self._source_views.discard(target.source)
-                logger.warning("inventory observation failed: %s", "; ".join(failures))
+                    walks.setdefault(target.source, "observation failed")
+        for parser in parsers:
+            source = parser.source.value
+            if source in walks:
+                logger.info("walking source=%s reason=%s", source, walks[source])
+                self._source_views.discard(source)
+                if not await self._walk_source(cfg, parser, epoch=epoch):
+                    return False
         if epoch != self._database_epoch:
             return False
         if runtime is not None:
