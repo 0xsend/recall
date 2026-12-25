@@ -43,7 +43,7 @@ mlx = [
   # the socket is already bound, wedges every RPC call. Verified with mlx-lm 0.31.2
   # and 0.31.3: 5.13.0 breaks; 5.12.1 and 5.14.0 through 5.17.0 import cleanly.
   # The upper bound admits new transformers minors only through a reviewed bump.
-  "transformers>=5.0.0,!=5.13.*,<5.18",
+  "transformers>=5.25.0,<5.26",
 ]
 anthropic = [
   "anthropic>=1.8.0",
