@@ -46,7 +46,7 @@ mlx = [
   "transformers>=5.25.0,<5.26",
 ]
 anthropic = [
-  "anthropic>=1.8.0",
+  "anthropic>=2.24.0",
 ]
 # Empty alias retained for backward compatibility per REQ-DAEMON-040.
 # watchdog is now a required runtime dependency; `recall[watch]` resolves to no extras.
