@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from lane_harness import FIXTURES, LANE_NOW, WATCHED_SESSION, Lane, build_lane
+from lane_harness import FIXTURES, WATCHED_SESSION, Lane, build_lane
 from recall.core.types import Source
 from recall.db.source_files import SourceCatalog
 from recall.services import runtime_state
@@ -85,7 +85,7 @@ def _install_backlog(lane: Lane, count: int) -> list[Path]:
             path.read_text(encoding="utf-8").replace("live-end-turn", f"backlog-{index}"),
             encoding="utf-8",
         )
-        os.utime(path, (LANE_NOW.timestamp(), LANE_NOW.timestamp()))
+        os.utime(path, (lane.now.timestamp(), lane.now.timestamp()))
         _observe_as_pending(lane.server, path)
         installed.append(path)
     return installed

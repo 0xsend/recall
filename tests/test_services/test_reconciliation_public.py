@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-from lane_harness import LANE_NOW, build_lane
+from lane_harness import build_lane
 from recall.core.rpc_types import serialize_rpc_value
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services.coordinator import capture_path, observe_path
@@ -178,7 +178,7 @@ def test_live_coverage_becomes_complete_after_an_empty_optional_scope_scan(
     class FixedClock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return LANE_NOW + timedelta(seconds=elapsed_seconds)
+            return lane.now + timedelta(seconds=elapsed_seconds)
 
     # Roster activity expires after five minutes; coverage does not. Both the
     # transcript timestamps and the RPC clock must be fixed to test that split.

@@ -348,6 +348,7 @@ def without_idle_timers(server, monkeypatch: pytest.MonkeyPatch) -> None:
     from recall.services import rpc_server
 
     monkeypatch.setattr(rpc_server, "_RAW_IDLE_RESCAN_SECONDS", 3600.0)
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 3600.0)
     server._config = replace(
         server._config, daemon=replace(server._config.daemon, fts_debounce=3600)
     )

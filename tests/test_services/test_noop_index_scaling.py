@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from lane_harness import FIXTURES, LANE_NOW, Lane, build_lane
+from lane_harness import FIXTURES, Lane, build_lane
 
 OBSERVATION_LABEL = "source observation commit"
 
@@ -52,7 +52,7 @@ def install_indexed_sessions(lane: Lane, count: int) -> list[Path]:
         )
         path = projects / f"extra-{index}.jsonl"
         path.write_text(body, encoding="utf-8")
-        os.utime(path, (LANE_NOW.timestamp(), LANE_NOW.timestamp()))
+        os.utime(path, (lane.now.timestamp(), lane.now.timestamp()))
         installed.append(path)
 
     async def reconcile() -> None:
