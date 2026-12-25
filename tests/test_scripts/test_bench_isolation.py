@@ -29,7 +29,8 @@ import pytest
 import typer.main
 from recall import _native
 from recall.cli.app import app
-from recall.core.config import AppConfig
+from recall.core.config import AppConfig, DaemonConfig
+from recall.services.system_state import LoadThreshold, check_load
 
 from scripts.recall_bench import cli, fs, isolation
 from scripts.recall_bench.fs import Cancellation, Cancelled, Identity, Refused, identity
@@ -39,6 +40,7 @@ from scripts.recall_bench.isolation import (
     ContextMode,
     Mounts,
     Policy,
+    ReplayEmbedding,
     RunDir,
     Template,
     UsageLog,
@@ -697,6 +699,33 @@ def test_a_run_dir_is_a_verified_clone_with_every_path_pinned_inside(
     (run.path / "recall.duckdb").write_bytes(b"used")
     with opened(template) as again:
         assert again.path == template
+
+
+@pytest.mark.parametrize(
+    ("pace", "interval", "idle_session"),
+    [
+        (ReplayEmbedding.PRODUCT, DaemonConfig().embed_interval, DaemonConfig().embed_idle_session),
+        (ReplayEmbedding.DRAIN, 1, 1),
+    ],
+)
+def test_a_replay_embeds_at_its_pace_on_a_host_of_any_load(
+    lane: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pace: ReplayEmbedding,
+    interval: int,
+    idle_session: int,
+) -> None:
+    with write_roots(lane) as roots:
+        run = RunDir.empty(
+            roots, "--run-dir", lane / "r", own_build(), NEVER, replay_embedding=pace
+        )
+
+    assert _embedding_context_mode(run, monkeypatch) == "template"
+    daemon = AppConfig.load().daemon
+    assert (daemon.embed_interval, daemon.embed_idle_session) == (interval, idle_session)
+    monkeypatch.setattr(os, "getloadavg", lambda: (500.0, 500.0, 500.0))
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    assert check_load(LoadThreshold(daemon.load_threshold, on_ac=True)).ok
 
 
 def _embedding_context_mode(run: RunDir, monkeypatch: pytest.MonkeyPatch) -> str:
