@@ -2,13 +2,13 @@
 
 import os
 import signal
-import subprocess
-import sys
 from pathlib import Path
 
 import duckdb
 import pytest
 from recall.db.schema import SCHEMA_VERSION, ensure_schema
+
+from tests.warm_process import run_module
 
 
 @pytest.mark.parametrize("operation", ["upgrade", "fresh", "recreate"])
@@ -51,8 +51,11 @@ def test_fence_effects_are_atomic_across_real_process_loss(
         stage = "repair:version" if operation == "upgrade" else "schema_version"
     else:
         stage = "repair:" + effect
-    result = subprocess.run(
-        [sys.executable, "-m", "tests.repair_process", operation, stage, fault],
+    result = run_module(
+        "tests.repair_process",
+        operation,
+        stage,
+        fault,
         env={
             **os.environ,
             "RECALL_CONFIG_PATH": str(config),
@@ -60,8 +63,6 @@ def test_fence_effects_are_atomic_across_real_process_loss(
             "RECALL_DB_PATH": str(database),
             "RECALL_LOCK_PATH": str(data / "recall.lock"),
         },
-        capture_output=True,
-        text=True,
         timeout=25,
     )
     assert f"checkpoint:{stage}" in result.stdout, result.stderr

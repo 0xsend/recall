@@ -3,8 +3,6 @@
 import json
 import os
 import signal
-import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -20,6 +18,8 @@ from recall.services.repair_events import (
     publish_event,
     read_events,
 )
+
+from tests.warm_process import run_module
 
 _STAGES = (
     "before_file_sync",
@@ -54,12 +54,8 @@ def _environment(tmp_path):
 
 
 def _child(environment, operation, stage, fault, record="unused"):
-    return subprocess.run(
-        [sys.executable, "-m", "tests.event_process", operation, stage, fault, str(record)],
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=20,
+    return run_module(
+        "tests.event_process", operation, stage, fault, str(record), env=environment, timeout=20
     )
 
 

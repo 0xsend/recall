@@ -13,11 +13,20 @@ from pathlib import Path
 import pytest
 
 from tests.scheduler_fakes import SchedulerPlatform
+from tests.warm_process import run_module
 
 # The fake managers answer as soon as the host schedules them. No product bound on
 # a manager reply or a lifecycle wait may expire first, however loaded the host is;
 # only this hang guard, which no passing scenario approaches, ends a stuck child.
 HANG_GUARD_SECONDS = 120
+CLI = "tests.scheduler_cli_process"
+# Starts a script that changes one more thing before it runs the CLI or a part of it.
+ISOLATE = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).parents[2])!r})
+from {CLI} import app, isolate
+isolate()
+"""
 
 FAKE = r"""
 import json, os, pathlib, plistlib, shlex, sys
@@ -190,45 +199,6 @@ else:
 state_path.write_text(json.dumps(state))
 """
 
-WRAPPER = r"""
-import functools, os, pathlib, pwd, shutil, subprocess, sys
-from recall.cli import compact as compact_cli
-from recall.cli.app import app
-from recall.services import daemon as daemon_svc, service_records
-_hang_guard = float(os.environ["FAKE_HANG_GUARD"])
-service_records.query = functools.partial(
-    service_records.query, timeout_seconds=_hang_guard
-)
-if sys.argv[1:2] == ["compact"]:
-    def _with_hang_guard(fn):
-        def wrapped(*args, **kwargs):
-            kwargs["timeout"] = _hang_guard
-            return fn(*args, **kwargs)
-        return wrapped
-    class _SubprocessProxy:
-        def __getattr__(self, name):
-            return getattr(subprocess, name)
-        def run(self, *args, **kwargs):
-            if "timeout" in kwargs:
-                kwargs["timeout"] = _hang_guard
-            return subprocess.run(*args, **kwargs)
-    daemon_svc.subprocess = _SubprocessProxy()
-    compact_cli._stop_service = _with_hang_guard(compact_cli._stop_service)
-    compact_cli._start_service = _with_hang_guard(compact_cli._start_service)
-def scheduler_guard(event, args):
-    if event == "subprocess.Popen":
-        executable = os.fsdecode(args[0])
-        if pathlib.Path(executable).name in {"systemctl", "launchctl", "crontab"}:
-            resolved = pathlib.Path(shutil.which(executable) or executable).resolve()
-            expected = pathlib.Path(os.environ["FAKE_BIN"]).resolve()
-            assert resolved.parent == expected, "real scheduler forbidden"
-sys.addaudithook(scheduler_guard)
-fields = list(pwd.getpwuid(os.getuid()))
-fields[5] = os.environ["FAKE_ACCOUNT"]
-account = pwd.struct_passwd(fields)
-pwd.getpwuid = lambda uid: account
-"""
-
 
 @dataclass
 class Host:
@@ -239,7 +209,6 @@ class Host:
     state: Path
     calls: Path
     config: Path
-    wrapper: Path
     bin: Path
     platform: SchedulerPlatform
 
@@ -268,7 +237,7 @@ class Host:
     ) -> subprocess.CompletedProcess[str]:
         env = self.environ(redirected=redirected)
         command = ["compact", "--yes"] if action == "compact" else ["daemon", action]
-        args = [sys.executable, str(self.wrapper), *command, "--json"]
+        args = [*command, "--json"]
         if action in {"stop", "start", "restart"}:
             args += ["--timeout", str(HANG_GUARD_SECONDS)]
         if action == "install":
@@ -277,9 +246,7 @@ class Host:
             args += ["--yes"]
         if soft:
             args += ["--soft"]
-        return subprocess.run(
-            args, env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS
-        )
+        return run_module(CLI, *args, env=env, timeout=HANG_GUARD_SECONDS)
 
     def mutations(self) -> list[list[str]]:
         calls = (
@@ -355,9 +322,7 @@ def scheduler_host(request, tmp_path: Path, scheduler_platform) -> Host:
         path = binary / name
         path.write_text(f"#!{sys.executable}\n" + FAKE)
         path.chmod(0o755)
-    wrapper = tmp_path / "cli.py"
-    wrapper.write_text(WRAPPER + platform.cli_setup() + "app()\n")
-    return Host(tmp_path, kind, account, selected, state, calls, config, wrapper, binary, platform)
+    return Host(tmp_path, kind, account, selected, state, calls, config, binary, platform)
 
 
 @pytest.mark.parametrize("scheduler_host", ["systemd", "cron"], indirect=True)
@@ -1277,12 +1242,8 @@ def test_req_daemon_085_text_status_names_the_identity_error(scheduler_host: Hos
     host = scheduler_host
     cause = _unprovable_scenario(host, "missing-required")
     env = host.environ(redirected=True)
-    result = subprocess.run(
-        [sys.executable, str(host.wrapper), "daemon", "status", "--format", "text"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=HANG_GUARD_SECONDS,
+    result = run_module(
+        CLI, "daemon", "status", "--format", "text", env=env, timeout=HANG_GUARD_SECONDS
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "Installed: unknown (unknown)" in result.stdout
@@ -1706,7 +1667,7 @@ def test_req_daemon_084_auto_fork_follows_the_environment_file_identity(
     else:
         _unprovable_scenario(host, scenario)
     probe = host.root / "auto_fork_probe.py"
-    probe.write_text(host.wrapper.read_text().removesuffix("app()\n") + AUTO_FORK_PROBE)
+    probe.write_text(ISOLATE + AUTO_FORK_PROBE)
     env = host.environ(redirected=True)
     result = subprocess.run(
         [sys.executable, str(probe)],
@@ -1995,9 +1956,8 @@ def test_req_daemon_086_environment_and_cwd_come_from_one_process(
     (proc / str(original)).symlink_to(f"/proc/{original}")
     # The manager-parent check reads the original's parent through the same root.
     (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
-    host.wrapper.write_text(
-        host.wrapper.read_text().removesuffix("app()\n") + REPLACE_BEFORE_CWD + "app()\n"
-    )
+    cli = host.root / "cli.py"
+    cli.write_text(ISOLATE + REPLACE_BEFORE_CWD + "app()\n")
     env = host.environ(redirected=True) | {
         "FAKE_PROC": str(proc),
         "FAKE_ORIGINAL": str(original),
@@ -2008,7 +1968,7 @@ def test_req_daemon_086_environment_and_cwd_come_from_one_process(
     )
     try:
         result = subprocess.run(
-            [sys.executable, str(host.wrapper), *command],
+            [sys.executable, str(cli), *command],
             env=env,
             capture_output=True,
             text=True,
