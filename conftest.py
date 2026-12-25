@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from functools import cache, wraps
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from zlib import crc32
@@ -49,19 +50,47 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--part",
         type=_part,
         metavar="INDEX/TOTAL",
-        help="run one of TOTAL parts of the selected tests; INDEX starts at 0",
+        help="run one of TOTAL parts of the selected tests; INDEX starts at 0. "
+        "Needs --collection-digest",
+    )
+    parser.addoption(
+        "--collection-digest",
+        metavar="DIGEST",
+        help="refuse to run a part unless the collected tests have this digest",
+    )
+    parser.addoption(
+        "--write-collection-digest",
+        type=Path,
+        metavar="PATH",
+        help="write the digest of the collected tests to PATH",
     )
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(
+    session: pytest.Session, config: pytest.Config, items: list[pytest.Item]
+) -> None:
     """Keep the tests of one part.
 
-    A test's own ID alone decides its part. However many machines run the parts, and
-    whatever else they collect, each test is in exactly one, new tests included.
+    A test's own ID decides its part, so each test is in exactly one, new tests
+    included, as long as every process that runs a part collects the same IDs. The
+    digest, taken once before the parts start, makes any process that does not fail.
     """
+    digest = sha256("\n".join(sorted(item.nodeid for item in items)).encode()).hexdigest()
+    written = config.getoption("write_collection_digest")
+    if written is not None:
+        written.write_text(digest)
     part = config.getoption("part")
     if part is None:
         return
+    expected = config.getoption("collection_digest")
+    if digest != expected:
+        # pytest-xdist passes this reason from a worker to the controller, which stops.
+        session.shouldfail = (
+            f"collected {len(items)} tests with digest {digest}, but --collection-digest is "
+            f"{expected}. Each process must collect the same tests with the same IDs, "
+            "or a test could be in no part."
+        )
+        raise session.Failed(session.shouldfail)
     index, total = part
     kept: list[pytest.Item] = []
     others: list[pytest.Item] = []

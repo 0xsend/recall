@@ -20,6 +20,9 @@ jobs:
   static:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      collection-digest: ${{ steps.collection.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -51,6 +54,14 @@ jobs:
       - name: Release metadata sync
         run: uv run pytest -q tests/test_release_metadata.py
 
+      - name: Digest of the collected tests
+        # Every part compares it with what it collects itself: see conftest.py.
+        # Options take "=" because pytest would read a separate value as a test path.
+        id: collection
+        run: |
+          uv run pytest --collect-only -q --write-collection-digest="$RUNNER_TEMP/digest"
+          echo "digest=$(cat "$RUNNER_TEMP/digest")" >> "$GITHUB_OUTPUT"
+
   # One failed part does not stop the others, so a run reports every failure.
   # Skipped with `static` on a draft, and when `static` fails.
   test:
@@ -60,6 +71,7 @@ jobs:
       matrix:
         part: [1, 2, 3, 4]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -76,12 +88,18 @@ jobs:
 
       - name: Test
         # The matrix's own size is the number of parts, so they cannot disagree.
-        run: uv run pytest -n auto --part ${{ strategy.job-index }}/${{ strategy.job-total }}
+        run: >-
+          uv run pytest -n auto
+          --part=${{ strategy.job-index }}/${{ strategy.job-total }}
+          --collection-digest=${{ needs.static.outputs.collection-digest }}
 
   # `main` requires this job, and GitHub counts a skipped required job as passed.
   # So it must run after a failed, skipped or cancelled job too: that takes always(),
-  # because !cancelled() would skip it in a cancelled run. Only a draft skips it.
+  # because !cancelled() would skip it in a cancelled run. Only a draft skips it, under
+  # another name: GitHub shows no new `check` until the parts end, so a draft's skipped
+  # one would count as passed for the same commit once it is marked ready.
   check:
+    name: ${{ github.event.pull_request.draft && 'check (draft)' || 'check' }}
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     needs: [static, test]
     runs-on: ubuntu-latest
@@ -89,4 +107,5 @@ jobs:
       - name: Every job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: jq --exit-status 'all(.[]; .result == "success")' <<< "$NEEDS"
+        # Both jobs by name, so a missing one fails, and any that is added to `needs`.
+        run: jq --exit-status 'all(.static, .test, .[]; .result == "success")' <<< "$NEEDS"
