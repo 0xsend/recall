@@ -66,6 +66,47 @@ def test_renumbered_device_is_stored_without_making_the_source_pending() -> None
         conn.close()
 
 
+def test_an_observation_is_stored_alike_whatever_the_size_of_its_batch() -> None:
+    """A few known sources are updated by key and many are merged; the rows must agree."""
+    from dataclasses import replace
+
+    from recall.db.schema import ensure_schema
+    from recall.db.source_files import SourceCatalog, SourceSignature
+
+    before = SourceSignature(dev=1, inode=2, ctime_ns=3, mtime_ns=4, size=5)
+    paths = [f"/root/{index:02}.jsonl" for index in range(40)]
+    after = {
+        paths[0]: replace(before, size=6, sidecar_mtime_ns=7, sidecar_signature="s"),
+        paths[1]: replace(before, dev=9),
+        paths[2]: replace(before, inode=8),
+        paths[3]: before,
+    }
+
+    def stored(batch_size: int) -> list[tuple[object, ...]]:
+        now = [100.0]
+        conn = _native.duckdb_connect(":memory:")
+        try:
+            ensure_schema(conn, embed_dim=8)
+            catalog = SourceCatalog(conn, clock=lambda: now[0])
+            catalog.observe_batch([("codex", "/root", path, before) for path in paths])
+            for path in paths:
+                if path != paths[2]:
+                    assert catalog.acknowledge("codex", path, 1, 5, "a" * 64)
+            conn.execute("UPDATE source_files SET missing = TRUE WHERE source_path = ?", [paths[3]])
+            now[0] = 200.0
+            observations = [
+                ("codex", "/moved", path, after.get(path, replace(before, size=9)))
+                for path in paths
+            ]
+            for start in range(0, len(observations), batch_size):
+                catalog.observe_batch(observations[start : start + batch_size])
+            return conn.execute("SELECT * FROM source_files ORDER BY source_key").fetchall()
+        finally:
+            conn.close()
+
+    assert stored(1) == stored(len(paths))
+
+
 def test_scheduler_reserves_oldest_work_under_active_pressure() -> None:
     from recall.db.schema import ensure_schema
     from recall.db.source_files import SourceCatalog, SourceSignature

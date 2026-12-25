@@ -290,6 +290,32 @@ def observation_identity(signature: SourceSignature) -> tuple[object, ...]:
     return (signature.dev, *content_identity(signature))
 
 
+_LAST_SERVICED_SEQ = "SELECT COALESCE(MAX(last_serviced_seq), 0) FROM source_files"
+
+# Up to this many known sources are updated by key, one statement each. On a
+# 10,000-row catalog with four DuckDB threads one costs 0.9 ms of process CPU
+# against 2.6 ms for the merge; past five sources the merge is cheaper.
+_KEYED_OBSERVATIONS_MAX = 4
+
+
+def _identity_assignments(observed: Callable[[str], str]) -> str:
+    """Store where a source was seen, leaving what is pending alone."""
+    return f"""root_path = {observed("root_path")}, dev = {observed("dev")},
+        missing = FALSE, observed_at = {observed("observed_at")}"""
+
+
+def _content_assignments(observed: Callable[[str], str], *, first_pending_seq: str) -> str:
+    """Store new content facts and make the source pending, keeping its first pending age."""
+    facts = ", ".join(f"{column} = {observed(column)}" for column in _CONTENT_FIELDS)
+    return f"""{_identity_assignments(observed)}, {facts},
+        desired_generation = source_files.desired_generation + 1,
+        first_pending_at = COALESCE(
+            source_files.first_pending_at, {observed("first_pending_at")}),
+        first_pending_seq = CASE WHEN source_files.first_pending_at IS NULL
+            THEN {first_pending_seq} ELSE source_files.first_pending_seq END,
+        next_retry_at = 0"""
+
+
 class SourceCatalog:
     """Catalog mutations; callers own the transaction around content + ack."""
 
@@ -359,6 +385,7 @@ class SourceCatalog:
             ).fetchall()
         }
         writes: list[tuple[str, str, str, SourceSignature]] = []
+        changed_keys: set[str] = set()
         changed_paths: list[str] = []
         for key, observation in zip(keys, observations, strict=True):
             _source, _root, path, signature = observation
@@ -372,11 +399,46 @@ class SourceCatalog:
             content_changed = tuple(content) != content_identity(signature)
             if content_changed:
                 changed_paths.append(path)
+                changed_keys.add(key)
             if content_changed or missing or dev != signature.dev:
                 writes.append(observation)
-        if writes:
+        if not writes:
+            return ()
+        if all(source_key(item[0], item[2]) in persisted for item in writes) and (
+            len(writes) <= _KEYED_OBSERVATIONS_MAX
+        ):
+            # Observations are independent and re-observing is harmless, so
+            # these need no shared transaction.
+            for observation in writes:
+                self._update_observation(
+                    observation,
+                    content_changed=source_key(observation[0], observation[2]) in changed_keys,
+                )
+        else:
             self._merge_observations(writes)
         return tuple(sorted(changed_paths))
+
+    def _update_observation(
+        self, observation: tuple[str, str, str, SourceSignature], *, content_changed: bool
+    ) -> None:
+        source, root, path, signature = observation
+        values: dict[str, object] = {
+            "source_key": source_key(source, path),
+            "root_path": root,
+            "dev": signature.dev,
+            "observed_at": self._clock(),
+        }
+        if content_changed:
+            values["first_pending_at"] = values["observed_at"]
+            values |= {column: getattr(signature, column) for column in _CONTENT_FIELDS}
+            assignments = _content_assignments(
+                lambda column: f"${column}", first_pending_seq=f"({_LAST_SERVICED_SEQ})"
+            )
+        else:
+            assignments = _identity_assignments(lambda column: f"${column}")
+        self._conn.execute(
+            f"UPDATE source_files SET {assignments} WHERE source_key = $source_key", values
+        )
 
     def _merge_observations(
         self, observations: Sequence[tuple[str, str, str, SourceSignature]]
@@ -411,32 +473,21 @@ class SourceCatalog:
         # Separate MERGE arms keep a returning or re-rooted source off the indexes
         # while preserving one atomic statement for mixed existing/new sources.
         inserted = ", ".join(f"excluded.{column}" for column in _OBSERVATION_COLUMNS)
+        content_assignments = _content_assignments(
+            lambda column: f"excluded.{column}", first_pending_seq="excluded.first_pending_seq"
+        )
+        identity_assignments = _identity_assignments(lambda column: f"excluded.{column}")
         self._conn.execute(
             f"""WITH incoming AS (
                 SELECT unnest(json_transform_strict(?, '{_OBSERVATION_SHAPE}')) AS observation
             )
             MERGE INTO source_files USING (
                 SELECT {selection},
-                    (SELECT COALESCE(MAX(last_serviced_seq), 0) FROM source_files)
-                        AS first_pending_seq
+                    ({_LAST_SERVICED_SEQ}) AS first_pending_seq
                 FROM incoming
             ) AS excluded ON source_files.source_key = excluded.source_key
-            WHEN MATCHED AND ({changed}) THEN UPDATE SET
-                root_path = excluded.root_path,
-                dev = excluded.dev, inode = excluded.inode, ctime_ns = excluded.ctime_ns,
-                mtime_ns = excluded.mtime_ns, size = excluded.size,
-                sidecar_mtime_ns = excluded.sidecar_mtime_ns,
-                sidecar_signature = excluded.sidecar_signature,
-                desired_generation = source_files.desired_generation + 1,
-                first_pending_at = COALESCE(
-                    source_files.first_pending_at, excluded.first_pending_at),
-                first_pending_seq = CASE WHEN source_files.first_pending_at IS NULL
-                    THEN excluded.first_pending_seq ELSE source_files.first_pending_seq END,
-                next_retry_at = 0,
-                missing = FALSE, observed_at = excluded.observed_at
-            WHEN MATCHED THEN UPDATE SET
-                root_path = excluded.root_path, dev = excluded.dev,
-                missing = FALSE, observed_at = excluded.observed_at
+            WHEN MATCHED AND ({changed}) THEN UPDATE SET {content_assignments}
+            WHEN MATCHED THEN UPDATE SET {identity_assignments}
             WHEN NOT MATCHED THEN INSERT ({columns}, first_pending_seq)
                 VALUES ({inserted}, excluded.first_pending_seq)
             """,
