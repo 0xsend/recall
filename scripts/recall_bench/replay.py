@@ -159,6 +159,12 @@ class Found:
     found: bool
 
 
+def _not_found(error: BaseException | None) -> bool:
+    from recall.core.rpc_types import APP_NOT_FOUND, RpcCallError
+
+    return isinstance(error, RpcCallError) and error.code == APP_NOT_FOUND
+
+
 @dataclass
 class Client:
     """One connection's calls. Each thread owns one."""
@@ -178,7 +184,11 @@ class Client:
         try:
             reply = self.observer.call(method, params, until=started + CALL_SECONDS_MAX)
         except JobEnded as error:
-            self.calls.append(Call(kind, time.monotonic() - started, str(error)))
+            # A search within a session the daemon has not indexed yet has no rows to
+            # return. One that never appears still fails the search for every append.
+            unindexed = kind == "search" and _not_found(error.__cause__)
+            failure = None if unindexed else str(error)
+            self.calls.append(Call(kind, time.monotonic() - started, failure))
             return None
         self.calls.append(Call(kind, time.monotonic() - started, None))
         return reply

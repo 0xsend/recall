@@ -102,6 +102,29 @@ def test_a_private_replay_makes_the_recorded_bytes(lane: Lane) -> None:
         assert made == source.read_bytes()
 
 
+def test_a_private_replay_waits_for_a_session_that_is_not_indexed_yet(lane: Lane) -> None:
+    trace, private = recorded(lane, "rw")
+    template, run = lane.new("rwt"), lane.new("rwr")
+    inputs = ("--trace", trace, "--private-map", private, "--build", ROOT, "--run-dir", run)
+    status, line = bench(
+        lane,
+        "replay-prepare",
+        *inputs,
+        "--history-files", "1", "--template", template, "--output", lane.new("rwp"),
+    )  # fmt: skip
+    assert (status, line["outcome"]) == (0, "passed"), line
+    status, line = bench(
+        lane,
+        "daemon-run",
+        "--profile", "replay", *inputs, "--template", template,
+        "--output", lane.new("rwo"), "--warmup", "0", "--tail", "0",
+    )  # fmt: skip
+    assert (status, line["outcome"]) == (0, "passed"), line
+    steps = {step["step"]: step for step in line["steps"]}
+    assert steps["search"]["searched"] > 0
+    assert (steps["search"]["missing"], steps["replay"]["probes_not_found"]) == (0, 0)
+
+
 def synthetic_trace() -> Trace:
     mix = [("user", 900), ("text", 1200), ("thinking", 800), ("tool_use", 1500)]
     mix += [("tool_result", 5000), ("meta", 700), ("note", 300)]
