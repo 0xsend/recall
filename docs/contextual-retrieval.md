@@ -42,6 +42,8 @@ context prefix is identical. Tool vectors retain their existing values.
 
 Gains depend on the corpus and the queries. In a small development pilot, per-message LLM prefixes did not improve task completion over keyword retrieval; that result does not establish how other workloads or backends behave. Start with `off` or `template`, and enable an `llm-*` mode only after measuring a benefit on your own workload.
 
+When a request to `llm-remote` or `llm-codex` fails, the daemon log names the kind of failure, the HTTP status when there is one, and the setting to check. It leaves out the provider's own error text, because that text can repeat parts of the session. To read it, send a small request yourself: call the endpoint at `base_url`, or run `codex exec` with the configured model.
+
 The daemon checks configured LLM prerequisites before listening, even when
 embeddings are disabled. A missing extra, credential, executable, or proven
 native dependency failure makes startup exit 1. The diagnostic names the

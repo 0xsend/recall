@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -47,6 +48,10 @@ logger = logging.getLogger("recall.context.codex_cli")
 _MIN_TIMEOUT_SECONDS = 30.0
 _DEFAULT_TIMEOUT_SECONDS = 180.0
 _DOCUMENT_CACHE_MAX = 8
+
+# How Codex CLI starts an error that carries an HTTP status. Anchored, so digits
+# in a quoted answer are never read as the status.
+_HTTP_STATUS_RE = re.compile(r"(?:unexpected status|exceeded retry limit, last status:) (\d{3})\b")
 
 # Codex feature flags we disable by default for context generation.
 # Each flag costs input tokens (the tool catalog Codex ships in every prompt
@@ -366,7 +371,7 @@ class CodexCliBackend:
                 )
                 with type(self)._active_processes_lock:
                     type(self)._active_processes.add(proc)
-                stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+                stdout, _stderr = proc.communicate(input=prompt, timeout=timeout)
             except subprocess.TimeoutExpired as err:
                 if proc is not None:
                     _terminate_process_group(proc, grace_seconds=2.0)
@@ -381,12 +386,14 @@ class CodexCliBackend:
             if proc is None:
                 raise RuntimeError("codex exec failed to start")
             if proc.returncode != 0:
-                # Codex CLI writes its error JSON to stdout as a JSONL `error`
-                # event; stderr usually carries setup warnings. Prefer the
-                # structured event for the exception message.
-                detail = _first_error_message(stdout) or stderr.strip()
+                # Codex's own error text quotes the provider's answer, which can
+                # repeat session content, so only the status is taken from it.
+                status = _http_status(stdout)
+                reason = f"HTTP {status}, " if status else ""
                 raise RuntimeError(
-                    f"codex exec exited {proc.returncode}: {detail or '(no error detail)'}"
+                    f"codex exec exited {proc.returncode} ({reason}model={self._model}); "
+                    "check [embedding.context] model and executable, "
+                    "and run `codex exec` with that model to see its error"
                 )
             text = last_message_path.read_text(encoding="utf-8")
             usage = _parse_usage(stdout)
@@ -765,15 +772,7 @@ def _parse_usage(stdout: str) -> dict[str, int]:
     caller can still produce a ContextResult.
     """
     usage: dict[str, int] = {}
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            # Non-JSON lines (bubblewrap warnings, etc.) are expected pre-exec.
-            continue
+    for event in _events(stdout):
         if event.get("type") == "turn.completed":
             payload = event.get("usage")
             if isinstance(payload, dict):
@@ -781,18 +780,23 @@ def _parse_usage(stdout: str) -> dict[str, int]:
     return usage
 
 
-def _first_error_message(stdout: str) -> str:
-    """Find the first `error` event in JSONL stdout and return its message."""
+def _http_status(stdout: str) -> str | None:
+    """Return the provider's HTTP status from the first `error` event that has one."""
+    for event in _events(stdout):
+        message = event.get("message")
+        if event.get("type") == "error" and isinstance(message, str):
+            match = _HTTP_STATUS_RE.match(message)
+            if match is not None:
+                return match.group(1)
+    return None
+
+
+def _events(stdout: str) -> Iterator[dict[str, Any]]:
     for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            # Non-JSON lines (bubblewrap warnings, etc.) are expected pre-exec.
             continue
-        if event.get("type") == "error":
-            message = event.get("message")
-            if isinstance(message, str):
-                return message
-    return ""
+        if isinstance(event, dict):
+            yield event

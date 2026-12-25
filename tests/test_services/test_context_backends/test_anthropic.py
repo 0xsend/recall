@@ -48,6 +48,20 @@ def _response(
     )
 
 
+class FakeAnthropicError(Exception):
+    """Stands in for the base class of every error the SDK raises."""
+
+
+class FakeStatusError(FakeAnthropicError):
+    def __init__(self, status_code: int, text: str) -> None:
+        super().__init__(f"{status_code} {text}")
+        self.status_code = status_code
+
+
+def _fake_sdk(constructor: object) -> SimpleNamespace:
+    return SimpleNamespace(Anthropic=constructor, AnthropicError=FakeAnthropicError)
+
+
 class FakeAnthropicConstructor:
     def __init__(self, client: object) -> None:
         self._client = client
@@ -64,7 +78,7 @@ def _install_anthropic(
 ) -> FakeAnthropicConstructor:
     client = SimpleNamespace(messages=messages)
     ctor = FakeAnthropicConstructor(client)
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=ctor))
+    monkeypatch.setitem(sys.modules, "anthropic", _fake_sdk(ctor))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
     return ctor
 
@@ -215,7 +229,7 @@ def test_anthropic_unavailable_without_api_key_engages_fallback(
 ) -> None:
     messages = FakeMessages(_response())
     client = SimpleNamespace(messages=messages)
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda: client))
+    monkeypatch.setitem(sys.modules, "anthropic", _fake_sdk(lambda: client))
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     session = _session()
     backend = AnthropicRemoteBackend(ContextConfig(mode="llm-remote", min_chars=5))
@@ -456,3 +470,45 @@ def test_anthropic_empty_model_answer_is_stored_without_a_prefix(
 
     assert (result.prefix, result.mode) == ("", "off")
     assert caplog.records == []
+
+
+def _connection_error() -> FakeAnthropicError:
+    # The SDK quotes a reply that is not HTTP in the text of its connection error.
+    error = FakeAnthropicError(f"Connection failed: illegal status line: {ANSWER_TEXT}")
+    error.__cause__ = OSError(ANSWER_TEXT)
+    error.__cause__.__context__ = ConnectionResetError(ANSWER_TEXT)
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (FakeStatusError(401, ANSWER_TEXT), ("HTTP 401", "FakeStatusError", "api_key")),
+        (FakeStatusError(404, ANSWER_TEXT), ("HTTP 404", "FakeStatusError", "base_url", "model")),
+        (FakeStatusError(500, ANSWER_TEXT), ("HTTP 500", "FakeStatusError", "base_url")),
+        (
+            _connection_error(),
+            ("FakeAnthropicError", "ConnectionResetError", "base_url", "timeout"),
+        ),
+    ],
+    ids=["unauthorized", "not-found", "server-error", "connection"],
+)
+def test_anthropic_request_error_is_logged_without_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    expected: tuple[str, ...],
+) -> None:
+    _install_anthropic(monkeypatch, FakeMessages(error=error))
+    session = _session()
+    config = ContextConfig(mode="llm-remote", fallback="template", min_chars=5)
+
+    result = resolve_message_context(
+        session, session.messages[1], config, AnthropicRemoteBackend(config)
+    )
+
+    assert result == ContextResult(prefix="[acme/recall main] ", mode="template")
+    assert ANSWER_TEXT not in caplog.text
+    reason = caplog.text.strip().splitlines()[-1]
+    for part in expected:
+        assert part in reason

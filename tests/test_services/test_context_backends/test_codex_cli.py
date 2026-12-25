@@ -25,6 +25,7 @@ import pytest
 from recall.core.config import ContextConfig
 from recall.core.models import Message, Session, ToolCall
 from recall.core.types import Role, Source
+from recall.services.context import resolve_message_contexts
 from recall.services.context_backends import ContextResult, codex_cli
 from recall.services.context_backends.codex_cli import _DOCUMENT_CACHE_MAX, CodexCliBackend
 
@@ -850,28 +851,40 @@ def test_ultra_reasoning_retains_multi_agent_feature(tmp_path: Path) -> None:
     assert 'model_reasoning_effort="ultra"' in argv
 
 
-def test_failed_invocation_raises_with_stdout_error_detail(tmp_path: Path) -> None:
-    executable, _log = _error_stub(
-        tmp_path,
-        code=1,
-        message="invalid_request_error: 'minimal' not supported with Spark",
-    )
+@pytest.mark.parametrize(
+    ("message", "status"),
+    [
+        ("unexpected status 401 Unauthorized: private words, url: http://gateway.test", "HTTP 401"),
+        ("exceeded retry limit, last status: 429 Too Many Requests", "HTTP 429"),
+        ('{"error": {"message": "private words, unexpected status 500"}}', None),
+    ],
+    ids=["unexpected-status", "retry-limit", "bare-body"],
+)
+def test_failed_invocation_names_the_failure_without_codex_error_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, message: str, status: str | None
+) -> None:
+    executable, _log = _error_stub(tmp_path, code=1, message=message)
     session = _session()
-    backend = CodexCliBackend(
-        ContextConfig(
-            mode="llm-codex",
-            model="gpt-5.3-codex-spark",
-            min_chars=5,
-            executable=str(executable),
-        )
+    session.git_repo = "acme/recall"
+    config = ContextConfig(
+        mode="llm-codex",
+        fallback="template",
+        model="gpt-test",
+        min_chars=5,
+        executable=str(executable),
     )
 
-    with pytest.raises(RuntimeError) as err:
-        backend.generate_prefix(session, session.messages[1])
+    result = resolve_message_contexts(
+        session, [session.messages[1]], config, CodexCliBackend(config)
+    )
 
-    msg = str(err.value)
-    assert "exited 1" in msg
-    assert "not supported with Spark" in msg
+    assert [item.mode for item in result] == ["template"]
+    assert "private words" not in caplog.text
+    reason = caplog.text.strip().splitlines()[-1]
+    assert "codex exec exited 1" in reason
+    assert "gpt-test" in reason
+    assert ("HTTP" in reason) == (status is not None)
+    assert status is None or status in reason
 
 
 def test_strips_think_block_from_final_message(tmp_path: Path) -> None:
