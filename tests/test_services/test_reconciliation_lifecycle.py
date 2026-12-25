@@ -1242,6 +1242,34 @@ def test_inventory_catalogues_an_old_import_on_its_next_walk(server: RpcServer) 
     asyncio.run(scenario())
 
 
+def test_paused_keyword_repair_does_not_keep_the_poll_loop_awake(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turns = 0
+    repair = server._repair_keyword_batch
+
+    async def counted() -> int:
+        nonlocal turns
+        turns += 1
+        return await repair()
+
+    monkeypatch.setattr(server, "_repair_keyword_batch", counted)
+    monkeypatch.setattr("recall.services.coordinator.is_paused", lambda _config: True)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(server._run_reconciliation_poll_loop())
+        try:
+            await wait_until(lambda: server._inventory_complete and turns > 0)
+            settled = turns
+            await asyncio.sleep(0.5)
+            assert turns - settled <= 2
+        finally:
+            server._shutdown_event.set()
+            await task
+
+    asyncio.run(scenario())
+
+
 def test_watch_commit_updates_durable_runtime_metrics(server: RpcServer) -> None:
     import json
 
