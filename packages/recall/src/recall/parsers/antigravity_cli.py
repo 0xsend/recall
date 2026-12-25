@@ -31,6 +31,7 @@ from recall.parsers.checkpoint import (
     ChunkBudget,
     ChunkTarget,
     read_resume_metadata,
+    read_resume_start,
     read_resume_state,
     resume_checkpoint,
 )
@@ -149,7 +150,7 @@ class AntigravityCliParser:
         output_tokens: int | None = None
         cached_input_tokens: int | None = None
 
-        with JsonlCapture(path, offset=offset) as capture:
+        with JsonlCapture(path, start=read_resume_start(carried, offset=offset)) as capture:
             diagnostics = capture.diagnostics
 
             def checkpoint() -> NormalizationCheckpoint | None:
@@ -374,15 +375,7 @@ class AntigravityCliParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=resume_checkpoint(
-                capture,
-                metadata=metadata,
-                parser_revision=parser_revision(type(self)),
-                resumable=True,
-                diagnostics=diagnostics,
-                message_idx_base=message_idx_base + len(messages),
-                orphan_tool_call_idx_base=orphan_tool_call_idx_base,
-            ),
+            normalization_checkpoint=budget.boundary(checkpoint),
             tail_facts=TailFacts(
                 stop_markers=tuple(stop_markers),
             ),

@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import Any, BinaryIO, Self
@@ -29,6 +30,28 @@ def _parse_bounded_json_int(raw: str) -> int | None:
     return int(raw)
 
 
+@dataclass(frozen=True)
+class CaptureStart:
+    """Where a capture begins, and the unsupported records in the bytes before it.
+
+    The two travel together so that a resumed capture cannot start past a
+    record without still reporting it.
+    """
+
+    offset: int
+    unsupported: tuple[ParseDiagnostic, ...]
+
+    def __post_init__(self) -> None:
+        if self.offset < 0:
+            raise ValueError("capture offset must be non-negative")
+        for diagnostic in self.unsupported:
+            assert diagnostic.is_unsupported_record
+            assert 0 <= diagnostic.byte_offset < self.offset
+
+
+START_OF_SOURCE = CaptureStart(0, ())
+
+
 class JsonlCapture:
     """Read only the prefix present when opened, retaining an exact checkpoint.
 
@@ -38,17 +61,21 @@ class JsonlCapture:
     """
 
     def __init__(
-        self, path: Path, *, offset: int = 0, max_record_bytes: int = MAX_RECORD_BYTES
+        self,
+        path: Path,
+        *,
+        start: CaptureStart = START_OF_SOURCE,
+        max_record_bytes: int = MAX_RECORD_BYTES,
     ) -> None:
-        if offset < 0 or not 0 < max_record_bytes <= MAX_RECORD_BYTES:
-            raise ValueError("offset must be non-negative and record limit within 1..64 MiB")
+        if not 0 < max_record_bytes <= MAX_RECORD_BYTES:
+            raise ValueError("record limit must be within 1..64 MiB")
         self.path = path
-        self.offset = offset
+        self.offset = start.offset
         self.max_record_bytes = max_record_bytes
         self.next_byte_offset = 0
         self.captured_size = 0
         self.record_start = 0
-        self.diagnostics: list[ParseDiagnostic] = []
+        self.diagnostics: list[ParseDiagnostic] = list(start.unsupported)
         self._digest = hashlib.sha256()
         self._committed_digest = hashlib.sha256()
         self._initial_prefix_sha256: str | None = None
@@ -57,7 +84,6 @@ class JsonlCapture:
         self._handle: BinaryIO | None = None
         self._end = 0
         self._iterated = False
-        self.stopped = False
         self._resources = ExitStack()
 
     @property
@@ -125,7 +151,6 @@ class JsonlCapture:
         self._iterated = True
         while self.captured_size < self._end:
             if stop is not None and stop():
-                self.stopped = True
                 return
             self.record_start = self.captured_size
             remaining = self._end - self.captured_size

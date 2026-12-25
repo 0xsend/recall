@@ -18,7 +18,9 @@ def test_catalog_bookkeeping_preserves_rows_and_conditional_outcomes(tmp_path: P
         assert catalog.acknowledge("codex", "/owned/session", 1, 5, "a" * 64)
         assert not catalog.acknowledge("codex", "/owned/session", 1, 5, "a" * 64)
         assert not catalog.acknowledge("codex", "/owned/absent", 1, 5, "a" * 64)
-        catalog.defer_until_changed("codex", "/owned/session", "unsupported", {})
+        catalog.defer_until_changed(
+            "codex", "/owned/session", "unsupported", {}, expected_generation=1
+        )
         catalog.retry_now("codex", "/owned/session")
         catalog.force_reconcile("codex", "/owned/session")
         assert catalog.acknowledge("codex", "/owned/session", 2, 5, "a" * 64)
@@ -29,7 +31,9 @@ def test_catalog_bookkeeping_preserves_rows_and_conditional_outcomes(tmp_path: P
         with pytest.raises(KeyError):
             catalog.retry_now("codex", "/owned/absent")
         with pytest.raises(KeyError):
-            catalog.defer_until_changed("codex", "/owned/absent", "unsupported", {})
+            catalog.defer_until_changed(
+                "codex", "/owned/absent", "unsupported", {}, expected_generation=1
+            )
 
 
 def test_scan_generation_advances_without_replacing_root(tmp_path: Path) -> None:

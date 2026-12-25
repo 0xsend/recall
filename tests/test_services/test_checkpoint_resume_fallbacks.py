@@ -13,12 +13,16 @@ reconciliation of the same file would have landed.
 
 from __future__ import annotations
 
+import base64
+import bisect
 import json
+import random
 import shutil
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import duckdb
 import pytest
@@ -27,6 +31,8 @@ from recall.core.config import AppConfig
 from recall.core.models import ParseResult, Session
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, SourceFile, source_key
+from recall.parsers.checkpoint import ChunkTarget, storable_checkpoint
+from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
 from recall.parsers.protocol import SessionParser
 from recall.services.coordinator import (
@@ -35,6 +41,7 @@ from recall.services.coordinator import (
     commit_prepared_raw_sources,
     observe_path,
     prepare_raw_sources,
+    reconciliation_status,
 )
 
 from tests.keyword_turns import without_keyword_index
@@ -1393,14 +1400,21 @@ def test_appends_past_an_unsupported_record_commit_what_a_full_parse_commits(
             "byte_offset": len(prefix),
         }
 
-        for content in (
+        # A closed boundary right after the record leaves every adapter a proof
+        # that carries it, so the next append resumes past it.
+        closed = prefix + UNSUPPORTED_RECORD
+        contents = (
+            closed,
             boundary,
             boundary + _cut(lines[middle - case.closed_split], point),
             prefix + UNSUPPORTED_RECORD + b"".join(lines),
-        ):
+        )
+        for content in dict.fromkeys(contents):  # one adapter's middle is its closed split
             expected = _reference_reconciled(harness, content)
+            proven = harness.stored_checkpoint() is not None
             harness.path.write_bytes(content)
-            harness.reconcile()
+            assert harness.reconcile() is proven
+            assert content != closed or harness.stored_checkpoint() is not None
 
             assert _reconciled(harness) == expected
             assert harness.rows()["messages"][: len(indexed)] == indexed
@@ -1428,7 +1442,7 @@ def test_appends_past_an_unsupported_record_commit_what_a_full_parse_commits(
 
 
 def test_an_unsupported_append_keeps_stored_llm_context(harness: Harness) -> None:
-    """The reference reparse of a parked source keeps every stored summary (REQ-CTX-004)."""
+    """An append to a parked source keeps every stored summary (REQ-CTX-004)."""
     harness.path.write_bytes(PREFIX)
     harness.reconcile()
     harness.conn.execute(
@@ -1440,7 +1454,7 @@ def test_an_unsupported_append_keeps_stored_llm_context(harness: Harness) -> Non
     ).fetchall()
 
     harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND)
-    assert harness.reconcile() is False
+    assert harness.reconcile() is True
 
     assert harness.item.committed_offset == len(PREFIX + UNSUPPORTED_RECORD + APPEND)
     kept = harness.conn.execute(
@@ -1685,19 +1699,250 @@ def test_req_index_028_partial_acknowledgement_stays_pending_until_final_chunk(
         harness.conn.close()
 
 
-def test_req_index_028_diagnosed_suffix_takes_full_reference_path(
+def test_req_index_028_chunks_past_an_unsupported_record_stay_owed_until_the_last(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from recall.parsers.checkpoint import ChunkTarget
 
     monkeypatch.setattr("recall.services.coordinator.RESUMED_APPEND_TARGET", ChunkTarget(2, 100000))
     _seed_resumable_checkpoint(harness)
-    content = PREFIX + b'{"type":"unrecognized"}\n' + APPEND
-    expected = _reference(harness, content)
+    content = PREFIX + UNSUPPORTED_RECORD + APPEND * 3
+    expected = _reference_reconciled(harness, content)
     harness.path.write_bytes(content)
-    assert harness.reconcile() is False
-    assert harness.rows() == expected
-    assert harness.item.normalization_checkpoint is None
+    assert harness.reconcile() is True
+    assert harness.item.committed_offset < len(content)
+    turns = 0
+    while not harness.item.current:
+        # A parked source is never offered again, which would strand the rest.
+        assert [item.source_path for item in harness.catalog.pending()] == [harness.key_path]
+        assert harness.drain() is True
+        turns += 1
+        assert turns < len(APPEND)
+    assert turns > 0
+    assert _reconciled(harness) == expected
+    assert harness.item.last_error == "unsupported"
+
+
+def _append(path: Path, content: bytes) -> None:
+    with path.open("ab") as handle:
+        handle.write(content)
+
+
+@pytest.mark.parametrize("resumed", [True, False], ids=["suffix", "full"])
+@pytest.mark.parametrize("observed_by", ["watcher", "preparation"])
+@pytest.mark.parametrize(
+    ("captured", "appended"),
+    [
+        (UNSUPPORTED_RECORD, APPEND),
+        (APPEND[:-20], APPEND[-20:]),
+        (UNSUPPORTED_RECORD + APPEND[:-20], APPEND[-20:] + APPEND),
+    ],
+    ids=["unsupported", "torn", "unsupported-torn"],
+)
+def test_an_append_during_preparation_is_offered_again(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    captured: bytes,
+    appended: bytes,
+    observed_by: str,
+    resumed: bool,
+) -> None:
+    """Bytes the parse did not read stay owed, whoever records that they exist.
+
+    The writer goes quiet after the append, so no later notification can
+    repair a source that was parked or acknowledged past what was read.
+    """
+    from recall.services import coordinator
+
+    if resumed:
+        _seed_resumable_checkpoint(harness)
+    content = PREFIX + captured + appended
+    harness.path.write_bytes(PREFIX + captured)
+    expected = _reference_reconciled(harness, content)
+
+    if observed_by == "preparation":
+        parse = coordinator._parse_verified_source
+
+        def parse_then_append(*args: Any, **options: Any) -> ParseResult:
+            result = parse(*args, **options)
+            _append(harness.path, appended)
+            return result
+
+        with monkeypatch.context() as patched:
+            patched.setattr(coordinator, "_parse_verified_source", parse_then_append)
+            prepared = _prepare(harness)
+    else:
+        prepared = _prepare(harness)
+        _append(harness.path, appended)
+        observe_path(harness.parser, capture_path(harness.parser, harness.path), conn=harness.conn)
+    commit_prepared_raw_sources(prepared, harness.config, conn=harness.conn)
+
+    item = harness.item
+    assert item.signature is not None and item.signature.size == len(content)
+    assert item.committed_offset < len(content)
+    assert item.committed_generation < item.desired_generation
+    assert [owed.source_path for owed in harness.catalog.pending()] == [harness.key_path]
+
+    harness.drain()
+    assert harness.item.current
+    assert _reconciled(harness) == expected
+
+
+def test_an_append_the_parse_already_read_needs_no_second_turn(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes that land before the capture opens are read, so their generation is settled."""
+    from recall.services import coordinator
+
+    _seed_resumable_checkpoint(harness)
+    harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD)
+    parse = coordinator._parse_verified_source
+
+    def append_then_parse(*args: Any, **options: Any) -> ParseResult:
+        _append(harness.path, APPEND)
+        return parse(*args, **options)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(coordinator, "_parse_verified_source", append_then_parse)
+        prepared = _prepare(harness)
+    commit_prepared_raw_sources(prepared, harness.config, conn=harness.conn)
+
+    assert harness.item.current
+    assert harness.item.last_error == "unsupported"
+    assert harness.catalog.pending() == []
+
+
+@pytest.mark.parametrize("unread", [True, False], ids=["bytes-unread", "all-read"])
+@pytest.mark.parametrize(
+    ("captured", "recorded_revision"),
+    [(UNSUPPORTED_RECORD, "older-build"), (APPEND[:-20], None)],
+    ids=["unsupported", "torn"],
+)
+def test_a_park_an_older_build_left_behind_its_source_is_read_at_startup(
+    harness: Harness, captured: bytes, recorded_revision: str | None, unread: bool
+) -> None:
+    """Builds up to 0.50.9 could park a source that had grown during its capture.
+
+    They left either a claimed generation with bytes unread, or every byte read
+    under a generation nobody claimed. Neither file changes again by itself.
+    """
+    from recall.services.unsupported_diagnostics import reopen_outdated_parks
+
+    appended = APPEND[-20:] if captured != UNSUPPORTED_RECORD else APPEND
+    content = PREFIX + captured + appended
+    harness.path.write_bytes(PREFIX + captured if unread else content)
+    harness.reconcile()
+    harness.path.write_bytes(content)
+    observe_path(harness.parser, capture_path(harness.parser, harness.path), conn=harness.conn)
+    diagnostics = {
+        "records": [
+            {
+                "kind": "unsupported_record" if recorded_revision else "unterminated_tail",
+                "detail": "left by an older build",
+                "byte_offset": len(PREFIX),
+            }
+        ]
+    }
+    if recorded_revision:
+        diagnostics["parser_revision"] = recorded_revision
+    harness.conn.execute(
+        """UPDATE source_files SET last_error = ?, diagnostics = ?, next_retry_at = 1e308,
+               desired_generation = committed_generation + ?""",
+        [
+            "unsupported" if recorded_revision else "incomplete capture",
+            json.dumps(diagnostics),
+            0 if unread else 1,
+        ],
+    )
+    assert not harness.item.current and harness.catalog.pending() == []
+
+    assert reopen_outdated_parks(harness.conn, time.time()) == 1
+    harness.drain()
+
+    assert harness.item.current
+    assert harness.catalog.pending() == []
+    assert reopen_outdated_parks(harness.conn, time.time()) == 0
+    assert _reconciled(harness) == _reference_reconciled(harness, content)
+
+
+def test_a_line_left_unfinished_is_reread_once_per_parser_build(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer that died mid-line must not cost a read at every daemon start."""
+    from recall.services.unsupported_diagnostics import reopen_outdated_parks
+
+    harness.path.write_bytes(PREFIX + APPEND[:-20])
+    harness.reconcile()
+    assert harness.item.last_error == "incomplete capture"
+    assert reopen_outdated_parks(harness.conn, time.time()) == 0
+
+    later = "recall.services.unsupported_diagnostics.parser_revision"
+    monkeypatch.setattr(later, lambda _: "later-build")
+    monkeypatch.setattr("recall.services.coordinator.parser_revision", lambda _: "later-build")
+    rows = harness.rows()
+    assert reopen_outdated_parks(harness.conn, time.time()) == 1
+    harness.drain()
+    assert harness.item.last_error == "incomplete capture"
+    assert harness.catalog.pending() == []
+    assert reopen_outdated_parks(harness.conn, time.time()) == 0
+    assert harness.rows() == rows
+
+
+def test_more_unsupported_records_than_a_checkpoint_carries_report_like_a_full_parse(
+    harness: Harness,
+) -> None:
+    """The carried slice is the stored slice, so status cannot tell the paths apart."""
+    _seed_resumable_checkpoint(harness)
+    content = PREFIX
+    for _ in range(3):
+        content += UNSUPPORTED_RECORD * 20 + APPEND
+        expected = _reference_reconciled(harness, content)
+        harness.path.write_bytes(content)
+        assert harness.reconcile() is True
+        assert _reconciled(harness) == expected
+    assert harness.item.diagnostics is not None
+    assert len(json.loads(harness.item.diagnostics)["records"]) == 32
+
+
+def test_a_parser_that_learns_the_record_reparses_the_source_once(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carried diagnostic belongs to one parser build and dies with it."""
+    from recall.services import coordinator
+    from recall.services.unsupported_diagnostics import reopen_outdated_parks
+
+    future = json.loads(UNSUPPORTED_RECORD)["type"]
+    known = UNSUPPORTED_RECORD.replace(future.encode(), b"world_state")
+    _seed_resumable_checkpoint(harness)
+    harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND)
+    assert harness.reconcile() is True
+    assert harness.item.last_error == "unsupported"
+
+    # The later build: another fingerprint, and a decoder to which the record is
+    # one the adapter already knows.
+    decode = json.loads
+
+    def learned(raw: str | bytes, **options: Any) -> object:
+        entry = decode(raw, **options)
+        if isinstance(entry, dict) and entry.get("type") == future:
+            return decode(known)
+        return entry
+
+    monkeypatch.setattr(coordinator, "parser_revision", lambda _: "later-build")
+    monkeypatch.setattr(
+        "recall.services.unsupported_diagnostics.parser_revision", lambda _: "later-build"
+    )
+    monkeypatch.setattr("recall.parsers.codex.parser_revision", lambda _: "later-build")
+    monkeypatch.setattr("recall.parsers.capture.json.loads", learned)
+    assert reopen_outdated_parks(harness.conn, 0.0) == 1
+    assert harness.drain() is False
+    item = harness.item
+    assert item.current and item.last_error is None
+    assert reopen_outdated_parks(harness.conn, 0.0) == 0
+
+    harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND * 2)
+    assert harness.reconcile() is True
+    assert harness.item.last_error is None
 
 
 def test_req_index_028_pending_chunks_do_not_starve_other_sources(
@@ -1738,3 +1983,122 @@ def test_req_index_028_pending_chunks_do_not_starve_other_sources(
             first_service.setdefault(item.source_path, slot)
         assert set(first_service) == {peer.key_path for peer in peers}
         assert max(first_service.values()) < 7 * len(peers)
+
+
+def _largest_resumable_head(
+    harness: Harness, head: Callable[[str], bytes], *, limit: int = 60_000
+) -> bytes:
+    """The longest head whose checkpoint still fits, so any growth of its state does not.
+
+    The working directory is transcript input that no compression shortens much.
+    """
+    noise = base64.b64encode(random.Random(0).randbytes(limit)).decode()
+
+    def fits(size: int) -> bool:
+        harness.path.write_bytes(head(noise[:size]))
+        checkpoint = harness.parser.parse(harness.path).normalization_checkpoint
+        assert checkpoint is not None
+        return storable_checkpoint(checkpoint, path=harness.path) is not None
+
+    assert fits(1) and not fits(len(noise))
+    size = bisect.bisect_left(range(1, len(noise)), True, key=lambda size: not fits(size))
+    return head(noise[:size])
+
+
+def test_a_claude_session_whose_bound_checkpoint_outgrows_the_envelope_is_published(
+    config: AppConfig, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The commit adds the usage scope to the state, after the parser judged it."""
+    root = tmp_path / "claude"
+    root.mkdir()
+
+    def head(cwd: str) -> bytes:
+        message = {"role": "user", "content": "kept"}
+        return (json.dumps({"type": "user", "cwd": cwd, "message": message}) + "\n").encode()
+
+    with _native.duckdb_connect(":memory:") as conn:
+        ensure_schema(conn, embed_dim=config.embedding.dimensions)
+        harness = Harness(
+            config, conn, ClaudeCodeParser(roots=(root,)), root / "project" / "session.jsonl"
+        )
+        harness.path.parent.mkdir()
+        content = _largest_resumable_head(harness, head)
+        for count in (1, 2):
+            harness.path.write_bytes(content * count)
+            with caplog.at_level("WARNING", logger="recall.parsers.checkpoint"):
+                harness.reconcile()
+            assert harness.item.current and harness.item.last_error is None
+            assert [row[5] for row in harness.rows()["messages"]] == ["kept"] * count
+            assert harness.stored_checkpoint() is None
+            assert "normalization checkpoint declined" in caplog.text
+
+
+def test_req_index_028_a_chunk_ends_only_where_its_deferred_completions_still_fit(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completions held to the end of a chunk still add their times to its state."""
+    monkeypatch.setattr("recall.services.coordinator.RESUMED_APPEND_TARGET", ChunkTarget(2, 100000))
+
+    def head(cwd: str) -> bytes:
+        return (json.dumps({"type": "session_meta", "payload": {"cwd": cwd}}) + "\n").encode()
+
+    prefix = _largest_resumable_head(harness, head)
+    harness.path.write_bytes(prefix)
+    harness.reconcile()
+    assert harness.stored_checkpoint() is not None
+    completions = [
+        _event(
+            {
+                "type": "item_completed",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": f"exec-{second}",
+                    "command": "ls",
+                    "aggregated_output": "ok",
+                    "exit_code": 0,
+                },
+            },
+            at=f"2026-02-01T09:00:0{second}.123456Z",
+        )
+        for second in range(1, 4)
+    ]
+    content = prefix + b"".join(completions)
+    expected = _reference_reconciled(harness, content)
+    harness.path.write_bytes(content)
+    harness.reconcile()
+    assert harness.item.current
+    assert _reconciled(harness) == expected
+
+
+def test_an_append_to_a_parked_source_is_pending_since_the_append(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status warns about a backlog by age, so a day-old park is not a day-old backlog."""
+    harness.config.data_dir.mkdir()
+    now = 1_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    content = PREFIX + UNSUPPORTED_RECORD
+    harness.path.write_bytes(content)
+    harness.reconcile()
+    assert harness.item.last_error == "unsupported" and harness.item.current
+
+    monkeypatch.setattr(
+        "recall.services.coordinator.all_parsers", lambda *_args, **_kwargs: [harness.parser]
+    )
+
+    def pending_ages() -> list[object]:
+        coverage = reconciliation_status(harness.config, conn=harness.conn)["coverage"]
+        return [row["oldest_pending_age"] for row in coverage]
+
+    now += 86_400
+    harness.path.write_bytes(content + APPEND)
+    observe_path(harness.parser, capture_path(harness.parser, harness.path), conn=harness.conn)
+    now += 4
+    assert pending_ages() == [4.0]
+
+    harness.reconcile()
+    assert harness.item.last_error == "unsupported" and pending_ages() == [None]
+    now += 86_400
+    harness.catalog.fail(harness.source, harness.key_path, "retry failed")
+    now += 5
+    assert pending_ages() == [5.0]

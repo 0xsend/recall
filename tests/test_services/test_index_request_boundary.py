@@ -57,8 +57,8 @@ class _FakeWriter:
         self._closing = True
 
 
-def _observe_as_pending(server: RpcServer, path: Path) -> None:
-    """Record a transcript the way the daemon's own observation does.
+def _observe_as_pending(server: RpcServer, path: Path) -> int:
+    """Record a transcript the way the daemon's own observation does; return its generation.
 
     This is how a source becomes part of the backlog before any request
     arrives: observed, pending, and waiting for a scheduler turn.
@@ -73,6 +73,7 @@ def _observe_as_pending(server: RpcServer, path: Path) -> None:
         "fixture", lambda conn: observe_path(parser, capture_path(parser, path), conn=conn)
     )
     assert not item.current, f"{path} was expected to be pending after observation"
+    return item.desired_generation
 
 
 def _install_backlog(lane: Lane, count: int) -> list[Path]:
@@ -198,13 +199,13 @@ def test_captured_index_reports_later_work_separately_from_failure(
                 )
             )
             assert item is not None and item.signature is not None
-            assert item.committed_generation == item.desired_generation
+            assert item.committed_generation == item.desired_generation - 1
             assert item.committed_offset < item.signature.size
             return worked
         lane.append(lane.watched, "later change", uuid="later-change")
 
         def observe_tail() -> None:
-            _observe_as_pending(server, lane.watched)
+            observed = _observe_as_pending(server, lane.watched)
             if tail_state == "unsupported":
                 server._database.call(
                     "fixture",
@@ -213,6 +214,7 @@ def test_captured_index_reports_later_work_separately_from_failure(
                         str(lane.watched),
                         {},
                         parser_revision="test-parser",
+                        expected_generation=observed,
                     ),
                 )
             elif tail_state == "error":

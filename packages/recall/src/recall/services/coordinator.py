@@ -23,7 +23,12 @@ import duckdb
 from recall.core.config import AppConfig, SourceConfig
 from recall.core.daemon_status import IndexRunCounts, ReconciliationCoverage, SourcePage
 from recall.core.failure_observation import FailureObserver
-from recall.core.models import NormalizationCheckpoint, ParseResult, Session
+from recall.core.models import (
+    ClaudeUsageFull,
+    NormalizationCheckpoint,
+    ParseResult,
+    Session,
+)
 from recall.core.source_io import open_source
 from recall.core.source_path import SourcePath
 from recall.core.telemetry import Stage, measured
@@ -40,11 +45,16 @@ from recall.db.source_files import (
     SourceCatalog,
     SourceFile,
     SourceSignature,
+    content_identity,
     source_key,
 )
 from recall.db.source_keywords import PendingKeywords
 from recall.parsers import SessionParser, all_parsers
-from recall.parsers.checkpoint import ChunkTarget, UnsupportedResumeState
+from recall.parsers.checkpoint import (
+    ChunkTarget,
+    UnsupportedResumeState,
+    storable_checkpoint,
+)
 from recall.parsers.compressed import CompressedCaptureLimitError
 from recall.parsers.discovery import DiscoveryScope, current_scope
 from recall.parsers.revision import parser_revision
@@ -358,6 +368,9 @@ class PreparedRawSource:
     result: ParseResult | None
     error: str | None = None
     observed: tuple[str, str, SourceSignature] | None = None
+    # Whether `result` read everything `observed` describes. The commit records
+    # the observation either way, but claims its generation only when it did.
+    read_observed: bool = False
     unsupported_limit: str | None = None
 
 
@@ -916,13 +929,15 @@ def _parse_verified_source(
 ) -> ParseResult:
     """Normalize the suffix the stored proof justifies, else the whole source.
 
-    A suffix that diagnoses a record is discarded rather than committed: the
-    diagnosis is about records the adapter met while carrying state it was
-    handed, and only a parse that saw the whole file can say what the source
-    really holds. Publishing the speculative rows first and reconciling later
-    would put them in front of a reader (REQ-INDEX-025).
+    A suffix that a record stopped is discarded rather than committed: only a
+    parse that saw the whole file can say what the source really holds.
+    Publishing the speculative rows first and reconciling later would put them
+    in front of a reader (REQ-INDEX-025).
 
-    An unterminated tail is not such a record. The capture stopped before it
+    An unsupported record stops nothing: a full parse skips it the same way,
+    and the suffix reports it beside the ones its checkpoint carried.
+
+    An unterminated tail is not such a record either. The capture stopped before it
     without yielding it, so the suffix ends at the same complete boundary a
     full parse of these bytes reaches, with the rows that parse would append
     after the proven prefix. It is the steady state of a session being
@@ -954,10 +969,22 @@ def _parse_verified_source(
         suffix.initial_prefix_sha256 != checkpoint.prefix_sha256
         or suffix.source_dev != checkpoint.source_dev
         or suffix.source_inode != checkpoint.source_inode
-        or not all(diagnostic.is_unterminated_tail for diagnostic in suffix.diagnostics)
+        or any(diagnostic.stops_capture for diagnostic in suffix.diagnostics)
     ):
         return parser.parse(path, offset=0)
     return suffix
+
+
+def _read_all_of(result: ParseResult, before: SourceSignature, observed: SourceSignature) -> bool:
+    """Whether the parse between two observations read every byte the later one describes.
+
+    A live writer can append after the parse took its end of file. A parse that
+    stopped early does not say which end it took, so only an unchanged file
+    proves that it saw this one.
+    """
+    if result.reached_end:
+        return result.captured_size == observed.size
+    return content_identity(before) == content_identity(observed)
 
 
 @measured(Stage.RAW_PREPARE)
@@ -1000,7 +1027,15 @@ def prepare_raw_sources_on(
             observed = capture_path(parser, expected)
             if before[2].sidecar_signature != observed[2].sidecar_signature:
                 raise RuntimeError("source sidecars changed during preparation")
-            ready.append(PreparedRawSource(item, parser, result, observed=observed))
+            ready.append(
+                PreparedRawSource(
+                    item,
+                    parser,
+                    result,
+                    observed=observed,
+                    read_observed=_read_all_of(result, before[2], observed[2]),
+                )
+            )
         except CompressedCaptureLimitError as err:
             ready.append(
                 PreparedRawSource(
@@ -1347,7 +1382,8 @@ def _commit_raw_content(
                 # Prefix validation below still rejects growth plus a prefix edit.
                 if current.missing or current.signature != capture.observed[2]:
                     current = observe_path(capture.parser, capture.observed, conn=conn)
-                item = current
+                if capture.read_observed:
+                    item = current
             if capture.error is not None or capture.result is None:
                 raise RuntimeError(capture.error or "raw preparation produced no capture")
             # A current parked source may have been explicitly reopened to
@@ -1368,7 +1404,10 @@ def _commit_raw_content(
                 if prefix is None:
                     raise RuntimeError("raw reconciliation requires a captured prefix digest")
                 checkpoint = result.normalization_checkpoint
-                if checkpoint is not None and result.claude_usage is not None:
+                # Only a full parse opens a usage scope. A suffix carries the one
+                # its own checkpoint named, so a chunk stores the state its cut
+                # was judged on.
+                if checkpoint is not None and isinstance(result.claude_usage, ClaudeUsageFull):
                     checkpoint = claude_usage.bind_checkpoint(conn, session.id, checkpoint)
                 catalog.bind_session(source.source, source.source_path, session.id)
                 if not catalog.acknowledge(
@@ -1383,24 +1422,36 @@ def _commit_raw_content(
                     # The proof rides in the acknowledgement that commits the
                     # rows it describes, so no later turn can read one beside
                     # an offset it does not belong to (REQ-INDEX-025).
-                    checkpoint=checkpoint.encode() if checkpoint is not None else None,
+                    checkpoint=storable_checkpoint(checkpoint, path=Path(source.source_path))
+                    if checkpoint is not None
+                    else None,
                     full_parse=result.is_full_parse,
                 ):
                     raise RuntimeError("catalog generation changed before acknowledgement")
                 # The park rides in the same transaction, so committed bytes
-                # and their parser limitation become visible together.
-                if result.diagnostics:
+                # and their parser limitation become visible together. A
+                # bounded chunk is not parked, because the rest of its suffix
+                # is still owed; its checkpoint carries the diagnostics to the
+                # chunk that reaches the end. The catalog likewise refuses to
+                # park a source it has seen change since this capture.
+                owes_suffix = not result.is_full_parse and not result.reached_end
+                if result.diagnostics and not owes_suffix:
                     details = diagnostic_payload(result.diagnostics)
-                    if any(d.kind == "unsupported_record" for d in result.diagnostics):
+                    if any(d.is_unsupported_record for d in result.diagnostics):
                         catalog.defer_unsupported(
                             source.source,
                             source.source_path,
                             details,
                             parser_revision=revision,
+                            expected_generation=source.desired_generation,
                         )
                     else:
                         catalog.defer_until_changed(
-                            source.source, source.source_path, "incomplete capture", details
+                            source.source,
+                            source.source_path,
+                            "incomplete capture",
+                            {**details, "parser_revision": revision},
+                            expected_generation=source.desired_generation,
                         )
                 if result.reached_end and migrating:
                     mark_captured_complete_in_tx(

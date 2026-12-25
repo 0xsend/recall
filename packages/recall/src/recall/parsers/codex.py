@@ -4,7 +4,7 @@ import hashlib
 import json
 import shlex
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -15,10 +15,12 @@ from recall.core.ids import session_id as make_session_id
 from recall.core.ids import tool_call_id as make_tool_call_id
 from recall.core.models import (
     Message,
+    NormalizationCheckpoint,
     ParseDiagnostic,
     ParseResult,
     Session,
     SessionLineage,
+    SessionMetadata,
     StopMarker,
     TailFacts,
     ToolCall,
@@ -33,6 +35,7 @@ from recall.parsers.checkpoint import (
     UnsupportedResumeState,
     read_resume_flag,
     read_resume_metadata,
+    read_resume_start,
     read_resume_state,
     resume_checkpoint,
 )
@@ -303,26 +306,39 @@ class CodexParser:
         accepted_identities = 0
 
         with (
-            CompressedCapture(path) if compressed else JsonlCapture(path, offset=offset)
+            CompressedCapture(path)
+            if compressed
+            else JsonlCapture(path, start=read_resume_start(carried, offset=offset))
         ) as capture:
             diagnostics = capture.diagnostics
 
-            def stop(deferred_orphans: Callable[[], int]) -> bool:
+            def checkpoint(
+                deferred: Iterable[dict[str, Any]] = (),
+            ) -> NormalizationCheckpoint | None:
+                """The state here, counting completions that are only emitted after a cut."""
+                accumulated = metadata.model_copy()
+                orphan_count = len(orphan_tool_calls)
+                for record in deferred:
+                    _observe_time(accumulated, parse_timestamp(record.get("timestamp")))
+                    orphan_count += record["payload"]["type"] not in _TOOL_OUTPUT_PAYLOAD_TYPES
+                return resume_checkpoint(
+                    capture,
+                    diagnostics=diagnostics,
+                    metadata=accumulated,
+                    parser_revision=parser_revision(type(self)),
+                    # Every boundary is offered; `storable_checkpoint` declines
+                    # the ones whose open correlation no longer fits.
+                    resumable=_resumable(compressed),
+                    message_idx_base=message_idx_base + len(messages),
+                    orphan_tool_call_idx_base=orphan_tool_call_idx_base + orphan_count,
+                    adapter_state=_codex_adapter_state(turn_in_progress, correlation),
+                )
+
+            def stop(deferred: Callable[[], Iterator[dict[str, Any]]]) -> bool:
                 return budget.stop(
                     capture,
                     identities=accepted_identities,
-                    checkpoint=lambda: resume_checkpoint(
-                        capture,
-                        diagnostics=diagnostics,
-                        metadata=metadata,
-                        parser_revision=parser_revision(type(self)),
-                        resumable=_resumable(compressed),
-                        message_idx_base=message_idx_base + len(messages),
-                        orphan_tool_call_idx_base=(
-                            orphan_tool_call_idx_base + len(orphan_tool_calls) + deferred_orphans()
-                        ),
-                        adapter_state=_codex_adapter_state(turn_in_progress, correlation),
-                    ),
+                    checkpoint=lambda: checkpoint(deferred()),
                 )
 
             for entry in _conversation_records(
@@ -338,17 +354,7 @@ class CodexParser:
                 marker_start = len(stop_markers)
                 position = int(entry["_record_position"])
                 timestamp = parse_timestamp(entry.get("timestamp"))
-                if timestamp is not None:
-                    metadata.started_at = (
-                        timestamp
-                        if metadata.started_at is None
-                        else min(metadata.started_at, timestamp)
-                    )
-                    metadata.ended_at = (
-                        timestamp
-                        if metadata.ended_at is None
-                        else max(metadata.ended_at, timestamp)
-                    )
+                _observe_time(metadata, timestamp)
 
                 entry_type = entry.get("type")
                 if entry_type == "session_meta":
@@ -371,18 +377,7 @@ class CodexParser:
                     git_info = git_raw if isinstance(git_raw, dict) else {}
                     metadata.git_branch = git_info.get("branch") or metadata.git_branch
                     metadata.git_repo = git_info.get("root") or metadata.git_repo
-                    meta_ts = parse_timestamp(payload.get("timestamp"))
-                    if meta_ts is not None:
-                        metadata.started_at = (
-                            meta_ts
-                            if metadata.started_at is None
-                            else min(metadata.started_at, meta_ts)
-                        )
-                        metadata.ended_at = (
-                            meta_ts
-                            if metadata.ended_at is None
-                            else max(metadata.ended_at, meta_ts)
-                        )
+                    _observe_time(metadata, parse_timestamp(payload.get("timestamp")))
                 elif entry_type == "token_usage_record":
                     total = entry.get("payload", {}).get("thread_token_usage")
                     if isinstance(total, dict):
@@ -743,18 +738,7 @@ class CodexParser:
             session=session,
             next_byte_offset=next_byte_offset,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=resume_checkpoint(
-                capture,
-                metadata=metadata,
-                parser_revision=parser_revision(type(self)),
-                # Every boundary is offered; `resume_checkpoint` declines the
-                # ones whose open correlation no longer fits the envelope.
-                resumable=_resumable(compressed),
-                diagnostics=diagnostics,
-                message_idx_base=message_idx_base + message_count,
-                orphan_tool_call_idx_base=orphan_tool_call_idx_base + len(orphan_tool_calls),
-                adapter_state=_codex_adapter_state(turn_in_progress, correlation),
-            ),
+            normalization_checkpoint=budget.boundary(checkpoint),
             tail_facts=TailFacts(
                 tool_results=tuple(tool_results),
                 # Several lifecycle events can follow the same message. The
@@ -773,6 +757,14 @@ class CodexParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
         )
+
+
+def _observe_time(metadata: SessionMetadata, timestamp: datetime | None) -> None:
+    if timestamp is None:
+        return
+    started, ended = metadata.started_at, metadata.ended_at
+    metadata.started_at = timestamp if started is None else min(started, timestamp)
+    metadata.ended_at = timestamp if ended is None else max(ended, timestamp)
 
 
 def _subagent_lineage(meta: dict[str, Any]) -> SessionLineage | None:
@@ -900,7 +892,7 @@ def _conversation_records(
     correlation: _CodexCorrelation,
     resumed: bool,
     budget: ChunkBudget,
-    stop: Callable[[Callable[[], int]], bool],
+    stop: Callable[[Callable[[], Iterator[dict[str, Any]]]], bool],
 ) -> Iterator[dict[str, Any]]:
     """Normalize rollout representations with one-to-one correlated mirror matching.
 
@@ -924,13 +916,10 @@ def _conversation_records(
     output_ids: set[str] = set()
     pending_tools: list[tuple[dict[str, Any], dict[str, Any], str | None]] = []
 
-    def deferred_orphans() -> int:
-        return sum(
-            entry["payload"]["type"] not in _TOOL_OUTPUT_PAYLOAD_TYPES
-            for entry in _deferred_tool_records(pending_tools, exec_turns, call_ids, output_ids)
-        )
+    def deferred() -> Iterator[dict[str, Any]]:
+        return _deferred_tool_records(pending_tools, exec_turns, call_ids, output_ids)
 
-    for original in capture.records(stop=lambda: stop(deferred_orphans)):
+    for original in capture.records(stop=lambda: stop(deferred)):
         entry = {**original, "_record_position": capture.record_start}
         record_type = original.get("type")
         if record_type is None:
@@ -1261,7 +1250,7 @@ def _conversation_records(
             entry["payload"] = payload
         yield entry
 
-    yield from _deferred_tool_records(pending_tools, exec_turns, call_ids, output_ids)
+    yield from deferred()
 
 
 def _deferred_tool_records(

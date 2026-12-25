@@ -38,6 +38,7 @@ from recall.parsers.checkpoint import (
     UnsupportedResumeState,
     read_resume_flag,
     read_resume_metadata,
+    read_resume_start,
     read_resume_state,
     resume_checkpoint,
 )
@@ -318,7 +319,7 @@ class ClaudeCodeParser:
         stop_markers: list[StopMarker] = []
         is_complete = True
 
-        with JsonlCapture(path, offset=offset) as capture:
+        with JsonlCapture(path, start=read_resume_start(state, offset=offset)) as capture:
             diagnostics = capture.diagnostics
 
             def checkpoint() -> NormalizationCheckpoint | None:
@@ -537,7 +538,7 @@ class ClaudeCodeParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=checkpoint(),
+            normalization_checkpoint=budget.boundary(checkpoint),
             claude_usage=(
                 ClaudeUsageFull(usage.projection())
                 if is_full_parse

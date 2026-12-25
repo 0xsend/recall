@@ -1932,21 +1932,18 @@ def _require_committable_capture(
     an open message) is the reference result and publishes as a rewrite.
 
     A verified suffix appends after the prefix it was proven against, so it
-    can neither drop an indexed fact nor be a rewrite; it carries no
-    diagnostic but an unterminated tail, which it never acknowledged.
+    can neither drop an indexed fact nor be a rewrite. No record may have
+    stopped it.
     """
     torn = any(diagnostic.is_unterminated_tail for diagnostic in result.diagnostics)
-    unsupported = any(d.kind == "unsupported_record" for d in result.diagnostics)
+    unsupported = any(d.is_unsupported_record for d in result.diagnostics)
     stopping = dict.fromkeys(
-        diagnostic.kind
-        for diagnostic in result.diagnostics
-        if not diagnostic.is_unterminated_tail and diagnostic.kind != "unsupported_record"
+        diagnostic.kind for diagnostic in result.diagnostics if diagnostic.stops_capture
     )
     rewrites_history = False
     if not result.is_full_parse:
-        if unsupported or stopping:
-            kinds = ", ".join(dict.fromkeys(d.kind for d in result.diagnostics))
-            raise RuntimeError(f"a resumed suffix cannot carry a diagnosed record: {kinds}")
+        if stopping:
+            raise RuntimeError(f"a resumed suffix stopped at a record: {', '.join(stopping)}")
     elif has_indexed_history:
         if stopping:
             raise RuntimeError(
