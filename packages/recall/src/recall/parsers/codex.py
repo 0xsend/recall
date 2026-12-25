@@ -15,7 +15,7 @@ from recall.core.ids import session_id as make_session_id
 from recall.core.ids import tool_call_id as make_tool_call_id
 from recall.core.models import (
     Message,
-    NormalizationCheckpoint,
+    NormalizationBoundary,
     ParseDiagnostic,
     ParseResult,
     Session,
@@ -314,7 +314,7 @@ class CodexParser:
 
             def checkpoint(
                 deferred: Iterable[dict[str, Any]] = (),
-            ) -> NormalizationCheckpoint | None:
+            ) -> NormalizationBoundary | None:
                 """The state here, counting completions that are only emitted after a cut."""
                 accumulated = metadata.model_copy()
                 orphan_count = len(orphan_tool_calls)
@@ -326,7 +326,7 @@ class CodexParser:
                     diagnostics=diagnostics,
                     metadata=accumulated,
                     parser_revision=parser_revision(type(self)),
-                    # Every boundary is offered; `storable_checkpoint` declines
+                    # Every boundary is offered; `is_storable` declines
                     # the ones whose open correlation no longer fits.
                     resumable=_resumable(compressed),
                     message_idx_base=message_idx_base + len(messages),
@@ -749,8 +749,7 @@ class CodexParser:
                 session_ended=False,
             ),
             diagnostics=tuple(diagnostics),
-            captured_prefix_sha256=capture.captured_prefix_sha256,
-            initial_prefix_sha256=capture.initial_prefix_sha256,
+            captured_sha256=capture.captured_sha256,
             source_dev=capture.source_dev,
             source_inode=capture.source_inode,
             captured_size=capture.captured_size,

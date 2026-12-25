@@ -2366,7 +2366,9 @@ def test_move_proof_cannot_adopt_bytes_outside_the_committed_capture(
             result.next_byte_offset,
             result.committed_prefix_sha256,
             semantic_rewrite=rewrite,
-            checkpoint=checkpoint.encode() if checkpoint is not None else None,
+            checkpoint=checkpoint.proven(result.committed_prefix_sha256).encode()
+            if checkpoint is not None
+            else None,
             full_parse=result.is_full_parse,
         )
 

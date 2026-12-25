@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from recall.core.models import (
     DIAGNOSTIC_DETAIL_LIMIT,
     DIAGNOSTIC_RECORD_LIMIT,
+    NormalizationBoundary,
     NormalizationCheckpoint,
     ParseDiagnostic,
     SessionMetadata,
@@ -140,8 +141,8 @@ def resume_checkpoint(
     orphan_tool_call_idx_base: int,
     metadata: SessionMetadata,
     adapter_state: dict[str, Any] | None = None,
-) -> NormalizationCheckpoint | None:
-    """Stamp the boundary the adapter just captured, or decline to.
+) -> NormalizationBoundary | None:
+    """Declare the boundary the adapter just captured, or decline to.
 
     A malformed or oversized record stopped the capture before the boundary, so
     it declines. An unsupported record was acknowledged and skipped, as every
@@ -150,16 +151,15 @@ def resume_checkpoint(
     unterminated tail was never yielded, so the boundary is the same one a
     clean parse ending at the last complete record would declare.
 
-    Whether the envelope can hold the state is `storable_checkpoint`'s answer.
+    Whether the envelope can hold the state is `is_storable`'s answer.
     """
     assert message_idx_base >= 0 and orphan_tool_call_idx_base >= 0
     assert capture.source_dev is not None and capture.source_inode is not None
     if not resumable or any(diagnostic.stops_capture for diagnostic in diagnostics):
         return None
-    return NormalizationCheckpoint(
+    return NormalizationBoundary(
         parser_revision=parser_revision,
         offset=capture.next_byte_offset,
-        prefix_sha256=capture.committed_prefix_sha256,
         message_idx_base=message_idx_base,
         orphan_tool_call_idx_base=orphan_tool_call_idx_base,
         source_dev=capture.source_dev,
@@ -176,7 +176,7 @@ def storable_checkpoint(checkpoint: NormalizationCheckpoint, *, path: Path) -> s
     """Encode the state for the catalog, or decline a state the envelope cannot hold.
 
     The answer holds for exactly this state, so ask it of the state that is
-    stored: after the commit has bound it, or where a chunk is cut.
+    stored: after the commit has bound it.
     """
     try:
         return checkpoint.encode()
@@ -188,6 +188,15 @@ def storable_checkpoint(checkpoint: NormalizationCheckpoint, *, path: Path) -> s
             err,
         )
         return None
+
+
+def is_storable(boundary: NormalizationBoundary, *, path: Path) -> bool:
+    """Whether the envelope can hold this state, asked where a chunk is cut.
+
+    The digest is not known there. Every digest has the same length and is
+    never compressed, so any one gives the answer for the real one.
+    """
+    return storable_checkpoint(boundary.proven("0" * 64), path=path) is not None
 
 
 @dataclass(frozen=True)
@@ -208,7 +217,7 @@ class ChunkBudget:
 
     target: ChunkTarget | None
     deferred_identities: int = 0
-    _cut: NormalizationCheckpoint | None = None
+    _cut: NormalizationBoundary | None = None
 
     def accept_deferred(self, identities: int) -> None:
         assert identities >= 0
@@ -227,22 +236,22 @@ class ChunkBudget:
         capture: JsonlCapture,
         *,
         identities: int,
-        checkpoint: Callable[[], NormalizationCheckpoint | None],
+        checkpoint: Callable[[], NormalizationBoundary | None],
     ) -> bool:
         """Cut here if the target is met and the state at this record can be stored."""
         assert self._cut is None
         if not self.reached(capture, identities):
             return False
         boundary = checkpoint()
-        if boundary is None or storable_checkpoint(boundary, path=capture.path) is None:
+        if boundary is None or not is_storable(boundary, path=capture.path):
             return False
         self._cut = boundary
         return True
 
     def boundary(
-        self, checkpoint: Callable[[], NormalizationCheckpoint | None]
-    ) -> NormalizationCheckpoint | None:
-        """The checkpoint the capture was cut at, else the one where its records ran out.
+        self, checkpoint: Callable[[], NormalizationBoundary | None]
+    ) -> NormalizationBoundary | None:
+        """The boundary the capture was cut at, else the one where its records ran out.
 
         A cut returns the very state `stop` accepted. Building it again would
         let the parse store a state nobody had judged.

@@ -1407,9 +1407,8 @@ def _index_single_session(
         if prepared_result.session.source_path != str(path):
             raise RuntimeError("prepared capture belongs to a different transcript path")
         # The coordinator captured complete raw input before taking the writer,
-        # and already decided between the whole source and a suffix it verified
-        # against the committed prefix. Re-deciding here would discard that
-        # proof, which this path cannot rebuild.
+        # and already decided between the whole source and a suffix of it. A
+        # suffix names the stored prefix it extends, which is proven below.
         # Publication owns the mutable model graph. A rejected capture can be
         # retried without inheriting an identity adopted by a prior attempt.
         parse_result = replace(
@@ -1449,7 +1448,7 @@ def _index_single_session(
     )
     has_history = has_history or (snapshot is not None and snapshot.rows is not None)
     try:
-        rewrites_history = _require_committable_capture(
+        capture = _require_committable_capture(
             path,
             parse_result,
             has_indexed_history=has_history,
@@ -1463,6 +1462,7 @@ def _index_single_session(
             raise
         logger.warning("watch index deferred path=%s error=%s", path, err)
         return SessionIndexResult()
+    parse_result = capture.result
     if host is None:
         existing_host = conn.execute(
             "SELECT host FROM session_state WHERE session_id = ?", [session.id]
@@ -1490,7 +1490,7 @@ def _index_single_session(
         host=host,
         snapshot=snapshot,
         on_commit=(
-            (lambda: on_commit(session, parse_result, rewrites_history))
+            (lambda: on_commit(session, parse_result, capture.rewrites_history))
             if on_commit is not None
             else None
         ),

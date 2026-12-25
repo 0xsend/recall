@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import errno
 import os
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
 from typing import BinaryIO
+
+READ_BLOCK_BYTES = 1024 * 1024
 
 
 class NonRegularSourceError(OSError):
@@ -40,6 +42,16 @@ def open_source(path: Path) -> Generator[BinaryIO, None, None]:
         raise
     with stream:
         yield stream
+
+
+def read_blocks(source: BinaryIO, size: int) -> Iterator[bytes]:
+    """Yield exactly the next `size` bytes, or raise when the source ends first."""
+    while size:
+        block = source.read(min(READ_BLOCK_BYTES, size))
+        if not block:
+            raise OSError("source ended before the bytes it was expected to hold")
+        size -= len(block)
+        yield block
 
 
 class SidecarRefusedError(RuntimeError):

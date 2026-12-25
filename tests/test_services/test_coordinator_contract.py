@@ -185,6 +185,8 @@ def test_reconciliation_preserves_append_epoch_and_hashes_only_committed_prefix(
         assert appended.committed_prefix_sha256 == hashlib.sha256(complete).hexdigest()
         assert appended.last_error is not None
         path.write_bytes(message("edited") + message("second"))
+        # The file also grew, so the first turn tries a suffix and refuses it.
+        reconcile()
         reconcile()
         rewritten = catalog.get("codex", str(path))
         assert rewritten is not None and rewritten.content_epoch == 1
