@@ -1040,7 +1040,7 @@ wheels = [
 
 [[package]]
 name = "recall"
-version = "0.50.9"
+version = "0.50.10"
 source = { editable = "packages/recall" }
 dependencies = [
     { name = "backports-zstd", marker = "python_full_version < '3.14'" },
