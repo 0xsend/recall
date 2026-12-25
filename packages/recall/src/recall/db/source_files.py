@@ -446,8 +446,9 @@ class SourceCatalog:
     def bind_session(self, source: str, source_path: str, session_id: str) -> None:
         """Attach the source to the session committed by an ingestion transaction."""
         self._conn.execute(
-            "UPDATE source_files SET session_id = ? WHERE source_key = ?",
-            [session_id, source_key(source, source_path)],
+            "UPDATE source_files SET session_id = ?"
+            " WHERE source_key = ? AND session_id IS DISTINCT FROM ?",
+            [session_id, source_key(source, source_path), session_id],
         )
 
     def get(self, source: str, source_path: str) -> SourceFile | None:

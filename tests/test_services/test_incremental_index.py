@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from typing import Any, cast
 
 import duckdb as duckdb
 import pytest
@@ -13,10 +12,7 @@ from recall import _native
 from recall.core.config import AppConfig, CliConfig, DaemonConfig, EmbeddingConfig, FtsConfig
 from recall.core.types import DaemonMode
 from recall.services.indexer import (
-    DiscoveredSessionPath,
-    SessionState,
     _discover_paths,
-    _resolve_parse_offset,
     index_sessions,
 )
 
@@ -67,25 +63,6 @@ def _fetch_session_tokens(db_path: Path) -> tuple[int | None, int | None]:
         return row[0], row[1]
     finally:
         conn.close()
-
-
-class TestResolveParseOffset:
-    def test_grown_file_returns_zero_until_catalog_validates_prefix(self) -> None:
-        state = SessionState(
-            file_mtime=1.0,
-            file_size=1000,
-            last_byte_offset=800,
-            message_count=10,
-            orphan_tool_count=0,
-        )
-        discovered = DiscoveredSessionPath(
-            parser=cast(Any, None),
-            path=Path("/fake"),
-            resolved_path="/fake",
-            file_mtime=2.0,
-            file_size=1500,  # larger than stored offset
-        )
-        assert _resolve_parse_offset(state, discovered) == 0
 
 
 class TestNewestFirstDiscovery:

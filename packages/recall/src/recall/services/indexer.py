@@ -585,10 +585,13 @@ def _normalize_session_identity(
         identity = predecessors[0] if predecessors else session.id
     else:
         identity = session.id
-    allocated = conn.execute("SELECT source_path FROM sessions WHERE id = ?", [identity]).fetchone()
+    allocated = (
+        conn.execute("SELECT source_path FROM sessions WHERE id = ?", [identity]).fetchone()
+        if bound is None
+        else None
+    )
     if (
-        bound is None
-        and allocated is not None
+        allocated is not None
         and str(allocated[0]) != session.source_path
         and not predecessors
         and identity == make_session_id(session.source.value, session.source_path)
@@ -619,14 +622,9 @@ def _normalize_session_identity(
 
 
 def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) -> None:
-    """Transfer catalog ownership and publish lineage inside the content transaction."""
-    conn.execute(
-        "UPDATE source_files SET session_id = ? WHERE source = ? AND source_path = ?"
-        " AND session_id IS DISTINCT FROM ?",
-        [session.id, session.source.value, session.source_path, session.id],
-    )
+    """Transfer catalog ownership and publish native identity inside the content transaction."""
     lineage = session.lineage
-    values = (
+    lineage_values = (
         (None, None, None, None)
         if lineage is None
         else (
@@ -636,15 +634,30 @@ def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) 
             lineage.agent_description,
         )
     )
-    # Only a changed lineage rewrites the identity row (REQ-SCHEMA-007).
-    conn.execute(
-        """UPDATE sessions SET root_source_session_id = ?, agent_id = ?,
-               agent_type = ?, agent_description = ?
-           WHERE id = ? AND (root_source_session_id IS DISTINCT FROM ?
-               OR agent_id IS DISTINCT FROM ? OR agent_type IS DISTINCT FROM ?
-               OR agent_description IS DISTINCT FROM ?)""",
-        [*values, session.id, *values],
-    )
+    identity = (session.source_session_id, *lineage_values)
+    row = conn.execute(
+        """SELECT f.source_key, f.session_id, s.source_session_id, s.root_source_session_id,
+               s.agent_id, s.agent_type, s.agent_description
+           FROM sessions s LEFT JOIN source_files f ON f.source = ? AND f.source_path = ?
+           WHERE s.id = ?""",
+        [session.source.value, session.source_path, session.id],
+    ).fetchone()
+    if row is None:
+        return
+    source_key, bound_session, *stored = row
+    if source_key is not None and bound_session != session.id:
+        conn.execute(
+            "UPDATE source_files SET session_id = ? WHERE source_key = ?",
+            [session.id, source_key],
+        )
+    # Only a changed identity rewrites its row (REQ-SCHEMA-007).
+    if tuple(stored) != identity:
+        conn.execute(
+            """UPDATE sessions SET source_session_id = ?, root_source_session_id = ?,
+                   agent_id = ?, agent_type = ?, agent_description = ?
+               WHERE id = ?""",
+            [*identity, session.id],
+        )
 
 
 @dataclass(frozen=True)
@@ -896,7 +909,7 @@ def _index_sessions(
         fts_rebuild_needed = False
         _emit_progress(progress_callback, 0, total, indexed, skipped_count, failed, "start")
         with _submit_parse_futures(
-            changed_paths, resolved_workers, session_states, preparation
+            changed_paths, resolved_workers, preparation
         ) as prepared_sessions:
             for idx, discovered in enumerate(changed_paths, start=1):
                 processed = skipped_count + idx
@@ -929,7 +942,7 @@ def _index_sessions(
                         Path(discovered.resolved_path),
                         result,
                         has_indexed_history=(snapshot is not None and snapshot.rows is not None)
-                        or _load_session_state(conn, discovered.key) is not None,
+                        or _path_is_indexed(conn, discovered.key),
                         conn=conn,
                         snapshot=snapshot,
                     )
@@ -1390,21 +1403,12 @@ def _recompute_context_for_rows(
 def _submit_parse_futures(
     changed_paths: list[DiscoveredSessionPath],
     workers: int,
-    session_states: dict[SourcePath, SessionState],
     preparation: PreparationFactory,
 ) -> PreparationQueue[SourcePath, ParseResult]:
     def work(discovered: DiscoveredSessionPath) -> Callable[[], ParseResult]:
-        state = session_states.get(discovered.key)
-        offset = _resolve_parse_offset(state, discovered)
-        msg_base = state.message_count if state and offset > 0 else 0
-        orphan_base = state.orphan_tool_count if state and offset > 0 else 0
-        return partial(
-            discovered.parser.parse,
-            Path(discovered.resolved_path),
-            offset=offset,
-            message_idx_base=msg_base,
-            orphan_tool_call_idx_base=orphan_base,
-        )
+        # Only raw reconciliation holds the proof a suffix parse needs, so a
+        # changed source here is always read whole.
+        return partial(discovered.parser.parse, Path(discovered.resolved_path), offset=0)
 
     # A source whose sidecar capture failed raises in the index loop and is never parsed.
     return preparation.prepare(
@@ -1632,9 +1636,6 @@ def _source_paths_for_project(conn: duckdb.DuckDBPyConnection, project: str) -> 
 class SessionState:
     file_mtime: float
     file_size: int
-    last_byte_offset: int
-    message_count: int
-    orphan_tool_count: int
     # None means the row predates sidecar fingerprinting (REQ-INDEX-018) and
     # must re-index once. Distinct from 0.0, which means "source has none".
     sidecar_mtime: float | None = None
@@ -1643,52 +1644,29 @@ class SessionState:
 def _load_session_states(conn: duckdb.DuckDBPyConnection) -> dict[SourcePath, SessionState]:
     rows = conn.execute(
         """
-        SELECT s.source_path, ss.file_mtime, ss.file_size,
-               COALESCE(ss.last_byte_offset, 0), ss.message_count,
-               (SELECT COUNT(*) FROM tool_calls tc
-                WHERE tc.session_id = s.id AND tc.message_id IS NULL),
-               ss.sidecar_mtime, s.source
+        SELECT s.source, s.source_path, ss.file_mtime, ss.file_size, ss.sidecar_mtime
         FROM sessions s
         JOIN session_state ss ON ss.session_id = s.id
         """
     ).fetchall()
     return {
-        SourcePath(str(row[7]), str(row[0])): SessionState(
-            file_mtime=float(row[1]),
-            file_size=int(row[2]),
-            last_byte_offset=int(row[3]),
-            message_count=int(row[4]),
-            orphan_tool_count=int(row[5]),
-            sidecar_mtime=None if row[6] is None else float(row[6]),
+        SourcePath(str(row[0]), str(row[1])): SessionState(
+            file_mtime=float(row[2]),
+            file_size=int(row[3]),
+            sidecar_mtime=None if row[4] is None else float(row[4]),
         )
         for row in rows
     }
 
 
-def _load_session_state(conn: duckdb.DuckDBPyConnection, key: SourcePath) -> SessionState | None:
+def _path_is_indexed(conn: duckdb.DuckDBPyConnection, key: SourcePath) -> bool:
+    """Whether a session is stored for this transcript path."""
     row = conn.execute(
-        """
-        SELECT ss.file_mtime, ss.file_size,
-               COALESCE(ss.last_byte_offset, 0), ss.message_count,
-               (SELECT COUNT(*) FROM tool_calls tc
-                WHERE tc.session_id = s.id AND tc.message_id IS NULL),
-               ss.sidecar_mtime, s.source
-        FROM sessions s
-        JOIN session_state ss ON ss.session_id = s.id
-        WHERE s.source = ? AND s.source_path = ?
-        """,
+        """SELECT 1 FROM sessions s JOIN session_state ss ON ss.session_id = s.id
+           WHERE s.source = ? AND s.source_path = ?""",
         [key.source, key.path],
     ).fetchone()
-    if row is None:
-        return None
-    return SessionState(
-        file_mtime=float(row[0]),
-        file_size=int(row[1]),
-        last_byte_offset=int(row[2]),
-        message_count=int(row[3]),
-        orphan_tool_count=int(row[4]),
-        sidecar_mtime=None if row[5] is None else float(row[5]),
-    )
+    return row is not None
 
 
 def _message_from_persisted_row(
@@ -1897,20 +1875,6 @@ def _emit_progress(
             path=path,
         )
     )
-
-
-def _resolve_parse_offset(state: SessionState | None, discovered: DiscoveredSessionPath) -> int:
-    """Return the safe parse boundary for a changed source on the legacy paths.
-
-    ``session_state.last_byte_offset`` predates durable prefix validation.  It
-    says where a previous reader stopped, not that the bytes before it are
-    unchanged, so it cannot authorize an append merge.  The prefix digest and
-    adapter resume proof that can authorize one live on the source catalog, and
-    only raw reconciliation holds them (``coordinator.prepare_raw_sources``);
-    a caller arriving here has neither, so it takes the full reference path.
-    """
-    del state, discovered
-    return 0
 
 
 def _capture_still_matches(path: Path, result: ParseResult) -> bool:
@@ -2239,7 +2203,6 @@ def _incremental_write_session(
         capture.claude_usage, ClaudeUsageSuffix
     ):
         raise ValueError("Claude suffix publication requires a ClaudeUsageSuffix capture")
-    _normalize_session_identity(conn, session)
     has_searchable = _session_has_searchable_content(session)
     is_absolute_token_source = session.source in ABSOLUTE_TOKEN_SOURCES
     with turn.transaction(
@@ -2249,7 +2212,7 @@ def _incremental_write_session(
         ),
     ) as stage:
         row = conn.execute(
-            "SELECT started_at, cwd, git_repo, input_tokens, output_tokens "
+            "SELECT started_at, cwd, git_repo, input_tokens, output_tokens, host "
             "FROM session_state WHERE session_id = ?",
             [session.id],
         ).fetchone()
@@ -2283,11 +2246,6 @@ def _incremental_write_session(
         # overridden stored row. A removed override may therefore publish NULL.
         desired = _SessionIndexedFields(session.started_at, session.cwd, session.git_repo)
         assignments, parameters = desired.assignments_from(previous)
-        conn.execute(
-            """UPDATE sessions SET source_session_id = ?
-               WHERE id = ? AND source_session_id IS DISTINCT FROM ?""",
-            [session.source_session_id, session.id, session.source_session_id],
-        )
         merged = execute_count(
             conn,
             f"""
@@ -2362,7 +2320,8 @@ def _incremental_write_session(
             ],
         )
         assert merged == 1, "session changed outside its transaction owner"
-        _set_session_host(conn, session.id, host)
+        if host is None or host != row[5]:
+            _set_session_host(conn, session.id, host)
         if session.messages:
             _insert_messages(
                 conn,
@@ -2507,7 +2466,8 @@ def _write_tail_facts(
     Stop markers are keyed by message position. Re-presenting unchanged facts
     is a no-op; a later lifecycle event at that position replaces the marker.
     """
-    upsert_stop_markers(conn, session_id, tail_facts.stop_markers)
+    if tail_facts.stop_markers:
+        upsert_stop_markers(conn, session_id, tail_facts.stop_markers)
     mapped = {
         tool_call.id: tool_call.tool_use_id for tool_call in tool_calls if tool_call.tool_use_id
     }
