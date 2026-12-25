@@ -59,6 +59,9 @@ KEY_BATCH: Final = AUDIT_TARGETS_PER_PAGE
 # Largest key list read through the index. DuckDB index-scans a key list while it matches at
 # most `index_scan_max_count` rows (default 2,048, or 0.1% of the table).
 _INDEX_KEYS_MAX: Final = 2048
+# Largest key list whose text is read through the index: one enrichment batch. On a
+# 5.7M-row table the 128 longest messages took 17 ms of CPU that way and 264 ms by semi-join.
+_TEXT_KEYS_MAX: Final = TARGET_ROWS_MAX
 _MESSAGE_PAYLOAD_BYTES: Final = f"""{UTF8_BYTES_PER_CHARACTER} * (
     COALESCE(length(content), 0) + COALESCE(length(thinking), 0)
     + COALESCE(length(context_text), 0)
@@ -78,7 +81,7 @@ def _lookup(
     columns: Sequence[str],
     ids: Iterable[str],
 ) -> list[tuple]:
-    """Read keys, flags and sizes, never text, of the rows whose `key` is in `ids`.
+    """Read the rows whose `key` is in `ids`: keys, flags and sizes, or a small batch's text.
 
     Up to `_INDEX_KEYS_MAX` keys go through the index, which touches only those rows: on a
     busy aem5 daemon an audit page read that way held the writer 0.2-0.3 s, against 0.9-1.3 s
@@ -105,12 +108,13 @@ def _scan(
     columns: Sequence[str],
     ids: Iterable[str],
 ) -> list[tuple]:
-    """Read the rows whose `key` is in `ids` through a semi-join; text is read only this way.
+    """Read the rows whose `key` is in `ids` through a semi-join.
 
-    An index scan fetches rows one at a time, and a fetch of large compressible text is
-    slow: 1,920 rows of 96 KiB took 5.3 s. A semi-join scans the key column and reads the
-    other columns once per stored block (the same rows in 0.2 s), so its worst case is one
-    scan of the table (all 5.3 GB of aem5's message text in 0.9 s). Filters on other columns
+    Text beyond `_TEXT_KEYS_MAX` rows is read only this way. An index scan fetches rows one
+    at a time, and a fetch of large compressible text is slow: 1,920 rows of 96 KiB took
+    5.3 s. A semi-join scans the key column and reads the other columns once per stored block
+    (the same rows in 0.2 s), so its worst case is one scan of the table (all 5.3 GB of
+    aem5's message text in 0.9 s). Filters on other columns
     stay in Python, because a join on one makes DuckDB read that column for the whole table.
     """
     import pyarrow as pa
@@ -176,7 +180,8 @@ class _Classifier:
     def payloads(self, conn: duckdb.DuckDBPyConnection, empty: _Empty) -> dict[str, int]:
         """Return the payload size of each empty companion whose missing field has input."""
         payloads: dict[str, int] = {}
-        for row in _scan(
+        read = _lookup if len(empty) <= _TEXT_KEYS_MAX else _scan
+        for row in read(
             conn, self.inputs, self.input_key, (*self.non_blank, self.payload_bytes), empty
         ):
             identifier, *has_input, payload_bytes = row
@@ -301,6 +306,18 @@ def reclassify_message_embeddings(
     transaction.call("semantic_repair:reclassify_messages", work)
 
 
+def _stored_companions(
+    conn: duckdb.DuckDBPyConnection, kind: RepairKind, ids: Sequence[str]
+) -> set[str]:
+    """Which ids already have a companion row, read by key.
+
+    `INSERT OR IGNORE` and `INSERT OR REPLACE` find conflicts by joining the batch to the
+    whole table, so only rows known to be stored go through them.
+    """
+    table, key = _COMPANION_TABLES[kind]
+    return {row[0] for row in _lookup(conn, table, key, ("TRUE",), ids)}
+
+
 def insert_message_embeddings(
     transaction: TransactionCapability,
     rows: list[tuple[str, list[float] | None, list[float] | None]],
@@ -313,18 +330,30 @@ def insert_message_embeddings(
     import pyarrow as pa
 
     ids = [row[0] for row in rows]
-    columns = pa.table(
-        {
-            "message_id": pa.array(ids, type=pa.string()),
-            "content_embedding": pa.array([row[1] for row in rows], type=pa.list_(pa.float32())),
-            "thinking_embedding": pa.array([row[2] for row in rows], type=pa.list_(pa.float32())),
-        }
-    )
+    assert len(set(ids)) == len(ids), "one batch names each message once"
+
+    def write(conn: duckdb.DuckDBPyConnection, verb: str, batch: list) -> None:
+        if not batch:
+            return
+        columns = pa.table(
+            {
+                "message_id": pa.array([row[0] for row in batch], type=pa.string()),
+                "content_embedding": pa.array(
+                    [row[1] for row in batch], type=pa.list_(pa.float32())
+                ),
+                "thinking_embedding": pa.array(
+                    [row[2] for row in batch], type=pa.list_(pa.float32())
+                ),
+            }
+        )
+        with registered_relation(conn, "_emb_batch", columns):
+            conn.execute(f"{verb} INTO message_embeddings SELECT * FROM _emb_batch")
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
-        with registered_relation(conn, "_emb_batch", columns):
-            conflict = "REPLACE" if replace else "IGNORE"
-            conn.execute(f"INSERT OR {conflict} INTO message_embeddings SELECT * FROM _emb_batch")
+        stored = _stored_companions(conn, RepairKind.MESSAGE, ids)
+        write(conn, "INSERT", [row for row in rows if row[0] not in stored])
+        if replace:
+            write(conn, "INSERT OR REPLACE", [row for row in rows if row[0] in stored])
         _reconcile(conn, RepairKind.MESSAGE, ids)
 
     with track_pending_embeds(transaction, message_ids=ids):
@@ -343,28 +372,42 @@ def insert_tool_call_embeddings(
     from recall.db.queries import id_set_predicate
 
     ids = [row[0] for row in rows]
+    assert len(set(ids)) == len(ids), "one batch names each tool call once"
     selected, parameters = id_set_predicate("tool_call_id", ids)
-    columns = pa.table(
-        {
-            "tool_call_id": pa.array(ids, type=pa.string()),
-            "bash_embedding": pa.array([row[1] for row in rows], type=pa.list_(pa.float32())),
-        }
-    )
+
+    def write(
+        conn: duckdb.DuckDBPyConnection, statement: str, batch: list, parameters: Sequence[str] = ()
+    ) -> None:
+        if not batch:
+            return
+        columns = pa.table(
+            {
+                "tool_call_id": pa.array([row[0] for row in batch], type=pa.string()),
+                "bash_embedding": pa.array([row[1] for row in batch], type=pa.list_(pa.float32())),
+            }
+        )
+        with registered_relation(conn, "_tc_emb_batch", columns):
+            conn.execute(statement, parameters)
 
     def work(conn: duckdb.DuckDBPyConnection) -> None:
-        with registered_relation(conn, "_tc_emb_batch", columns):
-            conn.execute(
-                f"""
-                INSERT OR REPLACE INTO tool_call_embeddings
-                SELECT b.tool_call_id, b.bash_embedding
-                FROM _tc_emb_batch b
-                LEFT JOIN (
-                    SELECT tool_call_id, bash_embedding FROM tool_call_embeddings WHERE {selected}
-                ) e ON e.tool_call_id = b.tool_call_id
-                WHERE e.tool_call_id IS NULL OR e.bash_embedding IS DISTINCT FROM b.bash_embedding
-                """,
-                parameters,
-            )
+        stored = _stored_companions(conn, RepairKind.TOOL_CALL, ids)
+        write(
+            conn,
+            "INSERT INTO tool_call_embeddings SELECT * FROM _tc_emb_batch",
+            [row for row in rows if row[0] not in stored],
+        )
+        write(
+            conn,
+            f"""
+            INSERT OR REPLACE INTO tool_call_embeddings
+            SELECT b.* FROM _tc_emb_batch b JOIN (
+                SELECT tool_call_id, bash_embedding FROM tool_call_embeddings WHERE {selected}
+            ) e USING (tool_call_id)
+            WHERE e.bash_embedding IS DISTINCT FROM b.bash_embedding
+            """,
+            [row for row in rows if row[0] in stored],
+            parameters,
+        )
         _reconcile(conn, RepairKind.TOOL_CALL, ids)
 
     with track_pending_embeds(transaction, tool_call_ids=ids):

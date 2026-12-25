@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import batched
 from typing import Final
 
 import duckdb
@@ -52,6 +53,28 @@ MESSAGE_PAYLOAD_BYTES_SQL: Final = (
 )
 
 
+# Vector keys looked up per statement. DuckDB answers a key list from the index up to its
+# `index_scan_max_count` (2,048 by default); a longer one can become a scan of the table.
+VECTOR_PROBE_KEYS: Final = 1024
+
+
+@dataclass(frozen=True)
+class _TargetSource:
+    """One kind of embeddable row and the table holding its vectors."""
+
+    kind: str
+    table: str
+    vectors: str
+    vector_key: str
+
+
+# Ordered by kind, which is the leading field of the page cursor.
+_TARGET_SOURCES: Final = (
+    _TargetSource("message", "messages", "message_embeddings", "message_id"),
+    _TargetSource("tool", "tool_calls", "tool_call_embeddings", "tool_call_id"),
+)
+
+
 class EnrichmentCapacityError(RuntimeError):
     """An input cannot be admitted without exceeding the enrichment capacity."""
 
@@ -81,37 +104,54 @@ class PendingTargetPage:
         return self.targets.count == 0 and self.cursor is not None
 
 
+def _unembedded(
+    conn: duckdb.DuckDBPyConnection,
+    source: _TargetSource,
+    session_id: str,
+    after: tuple[int, str] | None,
+    limit: int,
+) -> list[tuple[str, int, str]]:
+    """The first `limit` rows of one session, by (idx, id) after `after`, without vectors.
+
+    Vectors are probed by key in bounded lists, because an anti-join reads the key of
+    every stored vector in the index to answer for one session.
+    """
+    assert limit > 0
+    idx, identifier = after or (None, None)
+    owned = conn.execute(
+        f"SELECT id, idx FROM {source.table} WHERE session_id = ? "
+        "AND (? IS NULL OR (idx, id) > (?, ?)) ORDER BY idx, id",
+        [session_id, idx, idx, identifier],
+    ).fetchall()
+    found: list[tuple[str, int, str]] = []
+    for batch in batched(owned, VECTOR_PROBE_KEYS):
+        keys, params = id_set_predicate(source.vector_key, [str(row[0]) for row in batch])
+        embedded = {
+            row[0]
+            for row in conn.execute(
+                f"SELECT {source.vector_key} FROM {source.vectors} WHERE {keys}", params
+            ).fetchall()
+        }
+        found += [(source.kind, idx, id_) for id_, idx in batch if id_ not in embedded]
+        if len(found) >= limit:
+            return found[:limit]
+    return found
+
+
 def select_pending_targets(
     conn: duckdb.DuckDBPyConnection,
     session_id: str,
     cursor: tuple[str, int, str] | None = None,
 ) -> PendingTargetPage:
     """Page identities first, then inspect only explicit-key payload sizes."""
-    rows = conn.execute(
-        """
-        WITH pending AS (
-            SELECT 'message' AS kind, m.id, m.idx FROM messages m
-            WHERE m.session_id = ? AND NOT EXISTS (
-                SELECT 1 FROM message_embeddings e WHERE e.message_id = m.id
-            )
-            UNION ALL
-            SELECT 'tool', t.id, t.idx FROM tool_calls t
-            WHERE t.session_id = ? AND NOT EXISTS (
-                SELECT 1 FROM tool_call_embeddings e WHERE e.tool_call_id = t.id
-            )
-        )
-        SELECT kind, id, idx FROM pending
-        WHERE ? IS NULL OR (kind, idx, id) > (?, ?, ?)
-        ORDER BY kind, idx, id LIMIT ?
-    """,
-        [
-            session_id,
-            session_id,
-            cursor[0] if cursor else None,
-            *(cursor or (None, None, None)),
-            TARGET_ROWS_MAX + 1,
-        ],
-    ).fetchall()
+    rows: list[tuple[str, int, str]] = []
+    for source in _TARGET_SOURCES:
+        if cursor is not None and source.kind < cursor[0]:
+            continue
+        after = cursor[1:] if cursor is not None and source.kind == cursor[0] else None
+        rows += _unembedded(conn, source, session_id, after, TARGET_ROWS_MAX + 1 - len(rows))
+        if len(rows) > TARGET_ROWS_MAX:
+            break
     if not rows:
         # Wrap once so newly arrived earlier identities cannot be omitted.
         if cursor is not None:
@@ -119,26 +159,22 @@ def select_pending_targets(
         return PendingTargetPage(EnrichmentTargets((), ()), None)
     candidates = rows[:TARGET_ROWS_MAX]
     targets = EnrichmentTargets(
-        tuple(str(row[1]) for row in candidates if row[0] == "message"),
-        tuple(str(row[1]) for row in candidates if row[0] == "tool"),
+        tuple(id_ for kind, _, id_ in candidates if kind == "message"),
+        tuple(id_ for kind, _, id_ in candidates if kind == "tool"),
     )
     try:
         selected = admit_targets(conn, targets)
     except EnrichmentCapacityError:
         if len(rows) <= TARGET_ROWS_MAX:
             raise
-        last = candidates[-1]
-        return PendingTargetPage(
-            EnrichmentTargets((), ()), (str(last[0]), int(last[2]), str(last[1]))
-        )
+        return PendingTargetPage(EnrichmentTargets((), ()), candidates[-1])
     selected_keys = {("message", value) for value in selected.message_ids} | {
         ("tool", value) for value in selected.tool_ids
     }
-    last_position = max(i for i, row in enumerate(candidates) if (row[0], row[1]) in selected_keys)
-    last = candidates[last_position]
-    next_cursor = (
-        (str(last[0]), int(last[2]), str(last[1])) if last_position + 1 < len(rows) else None
+    last_position = max(
+        i for i, (kind, _, id_) in enumerate(candidates) if (kind, id_) in selected_keys
     )
+    next_cursor = candidates[last_position] if last_position + 1 < len(rows) else None
     return PendingTargetPage(selected, next_cursor)
 
 
@@ -269,8 +305,9 @@ def read_enrichment_session(
         assert sizes is not None and tool_size is not None
         if int(sizes[0]) + int(tool_size[0]) > CONTEXT_BYTES_MAX:
             raise EnrichmentCapacityError("LLM context exceeds the 128 MiB dependency capacity")
-    # The explicit payload predicate prevents a session join from turning a
-    # small read into an unrestricted message_state scan on a populated index.
+    # Both sides carry the key list: DuckDB does not derive one side's keys from the
+    # join, and the side without them is read in full on a populated index.
+    owned, owned_params = selected_predicate("m.id", message_ids)
     session.messages = [
         message_from_row(row)
         for row in conn.execute(
@@ -278,8 +315,8 @@ def read_enrichment_session(
             f"ms.has_thinking, m.agent_id, COALESCE(ms.context_text, ''), "
             f"COALESCE(ms.context_mode, 'off') FROM messages m JOIN "
             f"(SELECT * FROM message_state WHERE {selected}) ms ON ms.message_id = m.id "
-            "ORDER BY m.idx, m.id",
-            params,
+            f"WHERE {owned} ORDER BY m.idx, m.id",
+            [*params, *owned_params],
         ).fetchall()
     ]
     tools = [
