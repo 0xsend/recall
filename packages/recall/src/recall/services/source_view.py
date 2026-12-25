@@ -1,9 +1,10 @@
 """What a complete walk found, kept so the next look costs stat calls, not a walk.
 
-A view holds one source's directories and its transcripts as the catalog holds
-them. A look compares both with the filesystem. It either explains every
-difference or reports that only a complete walk can, and the walk stays the only
-authority on absence (REQ-RECON-001).
+A view holds one source's directories and every transcript the catalog holds as
+present: the catalog announces each one it admits, whoever admits it. A look
+compares both with the filesystem. It either explains every difference or reports
+that only a complete walk can, and the walk stays the only authority on absence
+(REQ-RECON-001).
 
 Views, looks and everything they hold are values: nothing changes one after it is
 built, so any thread may read one while another replaces it in `SourceViews`.
@@ -13,12 +14,17 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from recall.core.transcripts import transcript_file
-from recall.db.source_files import RootScan, SourceCatalog, SourceSignature
+from recall.db.source_files import (
+    RootScan,
+    SourceCatalog,
+    SourceSignature,
+    observe_presence,
+)
 from recall.parsers.discovery import DiscoveryParser, DiscoveryScope, WalkRequired
 from recall.services.reconciler import (
     CapturedSource,
@@ -99,7 +105,8 @@ class SourceView:
 
     parser: InventoryParser
     scope: DiscoveryScope
-    # A transcript without facts is looked at again.
+    # Every transcript the catalog holds as present. One without facts counts as
+    # changed until it is observed again.
     files: Mapping[str, FileFacts | None]
     # The durable scan of each root that this view rests on. Another scan of the
     # same root, finished or not, leaves the view without support.
@@ -112,12 +119,12 @@ class SourceView:
         return self.scope.source
 
     def changed_since(self, since: float) -> list[str]:
-        """Transcripts modified at or after `since` (epoch seconds) that changed again."""
+        """Transcripts written at or after `since` (epoch seconds) that may have changed again."""
         since_ns = int(since * 1e9)
         return [
             path
             for path, facts in self.files.items()
-            if facts is not None and facts.mtime_ns >= since_ns and not facts.unchanged()
+            if facts is None or (facts.mtime_ns >= since_ns and not facts.unchanged())
         ]
 
 
@@ -177,6 +184,8 @@ def look_at(view: SourceView | None, *, files: bool = True) -> SourceLook:
         scope, appeared = view.scope.refreshed()
     except (WalkRequired, OSError, RuntimeError) as error:
         return Unexplained(str(error), view)
+    if scope is not view.scope and (gone := scope.unlisted(view.files)) is not None:
+        return Unexplained(f"transcript gone: {gone}", view)
     due: list[str] = []
     for path in map(str, appeared):
         facts = view.files.get(path)
@@ -226,7 +235,8 @@ class CompleteWalk:
         """The view this walk supports, read in the writer turn that installs it.
 
         None when the catalog holds other transcripts than the walk saw, except
-        those an event cataloged while the walk ran, which the next look finds.
+        those an event cataloged while the walk ran, which the view then holds
+        without facts.
         None also when a root's durable scan is not a complete one begun by this
         process: the same condition readiness reports (REQ-DAEMON-079).
         """
@@ -244,20 +254,21 @@ class CompleteWalk:
                 return None
             scans[root] = scan
         files = {
-            path: facts if held[path] == self.signatures[path] else None
-            for path, facts in self.files.items()
+            path: self.files[path] if self.signatures.get(path) == signature else None
+            for path, signature in held.items()
         }
         return SourceView(
             self.parser, self.scope, files, scans, self.database_epoch, self.walked_at
         )
 
 
-@dataclass
 class SourceViews:
     """The current view of each source; the one place where a view is replaced."""
 
-    _views: dict[str, SourceView] = field(default_factory=dict)
-    _lock: threading.Lock = field(default_factory=threading.Lock)
+    def __init__(self) -> None:
+        self._views: dict[str, SourceView] = {}
+        self._lock = threading.Lock()
+        observe_presence(self)
 
     def get(self, parser: DiscoveryParser, *, database_epoch: int) -> SourceView | None:
         """The view of the parser's present configuration in this database, if any."""
@@ -279,11 +290,19 @@ class SourceViews:
         with self._lock:
             self._views.clear()
 
-    def record(self, captured: Iterable[CapturedSource], *, held_only: bool = False) -> None:
+    def admitted(self, source: str, paths: Sequence[str]) -> None:
+        """Hold what the catalog is about to hold, to be looked at until it is recorded."""
+        with self._lock:
+            view = self._views.get(source)
+            if view is not None:
+                self._views[source] = replace(
+                    view, files={**view.files, **dict.fromkeys(paths, None)}
+                )
+
+    def record(self, captured: Iterable[CapturedSource]) -> None:
         """Remember observations in the writer turn that committed them.
 
-        With `held_only`, files the view does not hold are left to the next look:
-        a notification may be refused by the catalog, which only a look settles.
+        A capture the view does not hold is one the catalog refused.
         """
         by_source: dict[str, list[CapturedSource]] = {}
         for item in captured:
@@ -296,7 +315,7 @@ class SourceViews:
             facts = {
                 item.source_path: file_facts(view.parser, item)
                 for item in items
-                if not held_only or item.source_path in view.files
+                if item.source_path in view.files
             }
             with self._lock:
                 current = self._views.get(source)
@@ -304,9 +323,12 @@ class SourceViews:
                     self._views[source] = replace(current, files={**current.files, **facts})
 
     def advance(self, look: Explained) -> None:
-        """Adopt the directories of a look whose due transcripts are all observed."""
+        """Adopt the directories of a look whose due transcripts are all observed.
+
+        Only the view the look began from may take them: since then another look
+        or a walk may have replaced its directories with later ones.
+        """
         with self._lock:
             current = self._views.get(look.view.source)
-            # A walk that replaced the view since saw more than this look did.
-            if current is not None and current.scans is look.view.scans:
+            if current is not None and current.scope is look.view.scope:
                 self._views[current.source] = replace(current, scope=look.scope)

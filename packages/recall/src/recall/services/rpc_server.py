@@ -6083,18 +6083,25 @@ class RpcServer:
         )
         return InventoryLook(sources, epoch, topology_generation, time.monotonic())
 
-    async def _look_after(self, seen: InventoryLook | None) -> InventoryLook:
-        """A look at every file later than `seen`; one serves every loop that waits for it.
+    async def _look_after(self, seen: InventoryLook | None, *, files: bool = True) -> InventoryLook:
+        """A look later than `seen`; one at every file serves every loop that waits for it.
 
         The inventory and the discovery sweep need the same comparison on the
-        same period, so whichever is due first makes it for both.
+        same period, so whichever is due first makes it for both. Without `files`,
+        a look at directories alone will do, and only the caller gets it.
+
+        Looks are made one at a time, and the inventory takes each before it asks
+        for another, so it meets them in the order they were made.
         """
         async with self._look_lock:
-            if self._latest_look is None or self._latest_look is seen:
-                self._latest_look = await self._look(self._load_runtime_config(), files=True)
+            if self._latest_look is not None and self._latest_look is not seen:
+                return self._latest_look
+            look = await self._look(self._load_runtime_config(), files=files)
+            if files:
+                self._latest_look = look
                 self._look_arrival.set()
                 self._look_arrival = asyncio.Event()
-            return self._latest_look
+            return look
 
     async def _run_inventory_loop(self) -> None:
         """Find every change under the configured roots, announced or not (REQ-RECON-001)."""
@@ -6110,13 +6117,14 @@ class RpcServer:
             interval = min(cfg.daemon.interval, _INVENTORY_RESCAN_SECONDS_MAX)
             try:
                 with Span(Stage.INVENTORY_CYCLE, thread_cpu=False, process_cpu=True):
-                    if self._latest_look is not seen or time.monotonic() >= look_due_at:
+                    due = time.monotonic() >= look_due_at
+                    if due:
                         # Set first, so a look that fails is not tried back to back.
                         look_due_at = time.monotonic() + interval
-                        look = seen = await self._look_after(seen)
+                    look = await self._look_after(seen, files=due)
+                    if look is self._latest_look:
+                        seen = look
                         look_due_at = look.finished_at + interval
-                    else:
-                        look = await self._look(cfg, files=False)
                     if not await self._reconcile_look(
                         cfg, look, walk_due_at, interval=interval, reported=reported
                     ):
@@ -6183,12 +6191,13 @@ class RpcServer:
             if found is None or epoch != self._database_epoch:
                 return False
             view = self._source_views.get(parser, database_epoch=epoch)
-            if view is not None and (found.view is None or view.scans is not found.view.scans):
-                # The look ran beside the walk that made this view, and did not see it.
-                found = await self._await_shared_conn_work(
-                    self._jobs.start(JobLane.WRITER, "inventory look", bind(look_at, view)),
-                    "inventory look",
-                )
+            if view is not None and (found.view is None or view.scope is not found.view.scope):
+                # The look began before the view had its present directories.
+                async with self._look_lock:
+                    found = await self._await_shared_conn_work(
+                        self._jobs.start(JobLane.WRITER, "inventory look", bind(look_at, view)),
+                        "inventory look",
+                    )
             reason: str | None = None
             if not isinstance(found, Explained):
                 reason = found.reason
@@ -6263,7 +6272,7 @@ class RpcServer:
         from recall.services.reconciler import CapturedSource, InventoryBatch, unobserved
         from recall.services.source_view import CompleteWalk
 
-        # Only one captured batch is retained across writer turns.
+        # What the walk captured is kept for its view until something rules one out.
         events = prepare_raw_cycle(cfg, source=parser.source, cancelled=self._shutdown_event.is_set)
         generation = None
         confirmed_count = 0
@@ -6283,10 +6292,13 @@ class RpcServer:
                 break
             if isinstance(event.event, InventoryBatch):
                 captured = event.event
-                observed.extend(captured.files)
                 if captured.refused:
                     refusal = captured.refused[0]
                     unsupported = f"{refusal.error}: {refusal.source_path}"
+                if unsupported is None:
+                    observed.extend(captured.files)
+                else:
+                    observed.clear()
                 event = replace(event, event=unobserved(captured, present))
                 confirmed_count += len(captured.files) - len(event.event.files)
                 if not event.event.has_updates:
@@ -6995,7 +7007,7 @@ class RpcServer:
             def persist_and_record(persist=persist, batch=batch) -> tuple[str, ...] | None:
                 changed = persist()
                 if changed is not None:
-                    self._source_views.record(batch.files, held_only=True)
+                    self._source_views.record(batch.files)
                 return changed
 
             changed = await self._writer_call(persist_and_record, "watch observation batch")

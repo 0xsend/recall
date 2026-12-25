@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
@@ -13,11 +14,13 @@ from pathlib import Path
 import pytest
 from lane_harness import build_lane
 from recall.core.config import AppConfig, SourceConfig
+from recall.core.source_path import SourcePath
 from recall.db.source_files import SourceCatalog, SourceFile, source_key
-from recall.parsers import SessionParser
-from recall.services import coordinator, rpc_server
+from recall.parsers import SessionParser, all_parsers
+from recall.services import coordinator, rpc_server, source_view
 from recall.services.live_session_set import LiveSessionSet
 from recall.services.rpc_server import RpcServer
+from recall.services.source_view import SourceLook, SourceView
 from watchdog.observers.api import BaseObserver
 
 LOOK_SECONDS = 0.3
@@ -281,6 +284,83 @@ def test_a_look_beside_a_walk_does_not_cost_another_walk(
     async def scenario() -> None:
         await asyncio.sleep(5 * LOOK_SECONDS)
         assert sorted(walks) == sorted(set(walks))
+
+    with_inventory(server, scenario)
+
+
+@pytest.mark.parametrize("departure", ["deleted", "renamed"])
+@pytest.mark.parametrize("cataloged_by", ["an event", "an index request"])
+def test_a_transcript_cataloged_between_looks_can_leave_before_the_next(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch, cataloged_by: str, departure: str
+) -> None:
+    """The look must miss what the catalog holds, not only what the last look listed."""
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 2)
+    write(projects() / "a" / "a.jsonl")
+
+    async def scenario() -> None:
+        brief = write(projects() / "a" / "brief.jsonl")
+        if cataloged_by == "an event":
+            runtime = await server._construct_watch_runtime()
+            await server._observe_watch_paths(runtime, (str(brief.resolve()),))
+        else:
+            requested = SourcePath("claude_code", str(brief.resolve()))
+            await server._observe_requested_sources((requested,), server._config, None)
+        row = await catalogued(server, brief)
+        assert row is not None and not row.missing
+        if departure == "deleted":
+            brief.unlink()
+        else:
+            brief.rename(brief.with_name("renamed.jsonl"))
+
+        async def retired() -> bool:
+            row = await catalogued(server, brief)
+            return row is not None and row.missing
+
+        await eventually(retired, seconds=8)
+
+    with_inventory(server, scenario)
+
+
+def test_a_directory_reported_during_a_look_is_kept_when_that_look_ends(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The sweep's look can be older than the report the inventory wakes for."""
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 30)
+    write(projects() / "a" / "a.jsonl")
+    began, release = threading.Event(), threading.Event()
+    look_at = source_view.look_at
+
+    def held_open(view: SourceView | None, *, files: bool = True) -> SourceLook:
+        found = look_at(view, files=files)
+        if files and view is not None and view.source == "claude_code":
+            began.set()
+            assert release.wait(10)
+        return found
+
+    async def scenario() -> None:
+        runtime = await server._construct_watch_runtime()
+        server._watch_runtime = runtime
+        monkeypatch.setattr(source_view, "look_at", held_open)
+        sweep = asyncio.create_task(server._look_after(server._latest_look))
+        await asyncio.to_thread(began.wait, 10)
+        reported = write(projects() / "b" / "reported.jsonl")
+        runtime.topology.mark()
+        server._inventory_wakeup.set()
+        # Long enough for a look at directories alone, were it not to wait its turn.
+        await asyncio.sleep(1.5)
+        release.set()
+        await sweep
+
+        async def settled() -> bool:
+            return await catalogued(server, reported) is not None and not runtime.topology.pending()
+
+        await eventually(settled)
+        await asyncio.sleep(1.5)
+        parser = next(p for p in all_parsers({}) if p.source.value == "claude_code")
+        view = server._source_views.get(parser, database_epoch=server._database_epoch)
+        assert view is not None and reported.parent.resolve() in view.scope.directories
+        assert server._inventory_error is None
+        assert "reconciliation inventory failed" not in caplog.text
 
     with_inventory(server, scenario)
 

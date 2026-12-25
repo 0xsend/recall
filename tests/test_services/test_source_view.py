@@ -140,8 +140,11 @@ def test_a_write_between_the_walk_and_its_view_is_found(tree: Tree) -> None:
         return persist(source)
 
     tree.catalog.present_signatures = overtaken
-    assert tree.walk() is not None
+    view = tree.walk()
+    assert view is not None
 
+    # The look at active transcripts must not wait for the look at every one.
+    assert view.changed_since(time.time()) == [str(tree.first)]
     assert tree.look() == {tree.first}
 
 
@@ -287,6 +290,29 @@ def test_a_session_created_during_a_walk_does_not_cost_the_view(tree: Tree, name
     assert tree.walk() is not None
     assert tree.look(files=False) == set(created)
     assert tree.look() == set()
+
+
+@pytest.mark.parametrize("name", ["brief.jsonl", "nested/brief.jsonl"])
+def test_a_session_that_leaves_before_the_first_look_after_a_walk_asks_for_a_walk(
+    tree: Tree, name: str
+) -> None:
+    """The directory holds again what the walk listed, but the catalog holds more."""
+    present_signatures = tree.catalog.present_signatures
+    brief = tree.project / name
+
+    def with_brief(source: str):
+        _write(brief)
+        root, source_path, signature = capture_path(tree.parser, brief)
+        tree.catalog.observe(source, root, source_path, signature)
+        return present_signatures(source)
+
+    tree.catalog.present_signatures = with_brief
+    assert tree.walk() is not None
+
+    brief.unlink()
+
+    assert isinstance(look_at(tree.view, files=False), Unexplained)
+    assert isinstance(look_at(tree.view), Unexplained)
 
 
 def test_a_view_is_not_changed_by_what_happens_after_it_was_read(walked: Tree) -> None:

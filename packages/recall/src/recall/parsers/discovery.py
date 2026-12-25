@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -399,6 +399,18 @@ class DiscoveryScope:
             entered = entered.parent
         listed = self.directories[entered.parent]
         return entered.name not in listed.transcripts | listed.subdirectories
+
+    def unlisted(self, paths: Iterable[str]) -> str | None:
+        """The first of these transcripts that no directory here lists, if any."""
+        listed = {
+            str(directory.path): directory.transcripts for directory in self.directories.values()
+        }
+        for path in paths:
+            parent, name = os.path.split(path)
+            names = listed.get(parent, frozenset())
+            if name not in names and name not in map(plain_transcript_name, names):
+                return path
+        return None
 
     def refreshed(self) -> tuple[DiscoveryScope, tuple[Path, ...]]:
         """The scope as the filesystem now stands, and the transcripts that appeared.

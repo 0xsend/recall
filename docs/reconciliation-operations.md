@@ -197,7 +197,7 @@ every root has been scanned since the daemon started, since only such a scan
 sees what was written while it was down. Readiness covers only writes the daemon
 is told about: in poll mode, or under a root whose watch could not be placed (a
 `failed to watch source root` warning), a write is seen at the next inventory
-walk, and the flags can read true until then.
+look, and the flags can read true until then.
 
 Raw indexing progresses independently of model work (`REQ-RECON-008`): a
 deferred embed phase does not hold up the reconciliation drain, and an empty
@@ -321,7 +321,7 @@ All of these live under `reconciliation` in `recall daemon status`:
 | `keyword_publish_error` | The last deferred keyword publication's cause, prefixed `keyword index` (for example another process holding the sidecar's lock, or a missing sidecar file), until a publication or keyword repair succeeds. The raw turn and its DuckDB rows are committed; the keyword changes wait as intents, retried after 1 s and then backing off up to `fts_debounce`. A sidecar file removed while the daemon runs is not recreated by publication, repair or search: keyword search reports that the index does not exist until the next daemon start rebuilds it. |
 | `enrichment_deferred` | Why the embed phase last stood down (for example host load above threshold). Does not block the drain. |
 | `error` | The inventory error, when a scan itself failed. |
-| `coverage[]` | Per source and root: configuration, `available`, `pending`, `oldest_pending_age` (seconds), `scan_complete`, `failure_count`, `errors`, `unsupported`, `missing`. Live RPC adds `scan_current_process`: disabled roots need no scan; enabled roots require a scan started by this daemon. |
+| `coverage[]` | Per source and root: configuration, `available`, `pending`, `oldest_pending_age` (seconds), `scan_complete`, `failure_count`, `errors`, `unsupported`, `missing`. Live RPC adds `scan_current_process`: disabled roots need no scan; enabled roots require a scan started by this daemon. The scan times are those of the last complete walk, at most about an hour old: between walks the daemon compares every known directory and transcript with the disk each 30 s and records no scan, so an old time alone does not mean that changes go unseen. |
 | `unsupported_summary` | Parked parser gaps an agent can file: source, record detail, file count, and up to three sample paths. Kind-only rows from an older daemon say the detail was omitted. |
 | `index_migration.backup_path` / `backup_path_present` | Exact recorded identity and nullable local presence; [four-state table](#migration-backup-status). |
 | `source_page` / `next_cursor` | A bounded page of per-file catalog records with diagnostics; `next_cursor` is an opaque token to pass back verbatim. A cursor that is empty, malformed, or names no catalogued file (mangled, truncated, edited) is a validation error (exit 2), never a silently different page. Paging is by key: a file added behind the cursor during a walk appears in the next walk, not this one. |
