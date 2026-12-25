@@ -17,7 +17,7 @@ from recall.core.models import (
     ClaudeUsageFull,
     ClaudeUsageSuffix,
     Message,
-    NormalizationCheckpoint,
+    NormalizationBoundary,
     ParseDiagnostic,
     ParseResult,
     Session,
@@ -322,7 +322,7 @@ class ClaudeCodeParser:
         with JsonlCapture(path, start=read_resume_start(state, offset=offset)) as capture:
             diagnostics = capture.diagnostics
 
-            def checkpoint() -> NormalizationCheckpoint | None:
+            def checkpoint() -> NormalizationBoundary | None:
                 return resume_checkpoint(
                     capture,
                     diagnostics=diagnostics,
@@ -530,8 +530,7 @@ class ClaudeCodeParser:
             session=session,
             next_byte_offset=next_byte_offset,
             diagnostics=tuple(diagnostics),
-            captured_prefix_sha256=capture.captured_prefix_sha256,
-            initial_prefix_sha256=capture.initial_prefix_sha256,
+            captured_sha256=capture.captured_sha256,
             source_dev=capture.source_dev,
             source_inode=capture.source_inode,
             captured_size=capture.captured_size,
@@ -544,8 +543,6 @@ class ClaudeCodeParser:
                 if is_full_parse
                 else ClaudeUsageSuffix(
                     scope_token,
-                    offset,
-                    capture.initial_prefix_sha256,
                     usage.projection(),
                     usage.anonymous,
                 )

@@ -28,8 +28,9 @@ from recall.core.models import (
     NormalizationCheckpoint,
     ParseResult,
     Session,
+    StoredPrefix,
 )
-from recall.core.source_io import open_source
+from recall.core.source_io import open_source, read_blocks
 from recall.core.source_path import SourcePath
 from recall.core.telemetry import Stage, measured
 from recall.core.transcripts import require_transcript_path, transcript_file, transcript_identity
@@ -58,6 +59,7 @@ from recall.parsers.checkpoint import (
 from recall.parsers.compressed import CompressedCaptureLimitError
 from recall.parsers.discovery import DiscoveryScope, current_scope
 from recall.parsers.revision import parser_revision
+from recall.services.indexer import StoredPrefixRewritten
 from recall.services.moves import (
     MovedDuplicate,
     plan_vanished_moves,
@@ -859,37 +861,32 @@ def select_raw_sources(
     return tuple(selected)
 
 
-# Prefix verification rereads every byte the checkpoint claims, so it is read in
-# the same sized blocks the parser capture uses rather than one allocation.
-_PREFIX_HASH_BLOCK_BYTES = 1024 * 1024
-
-
-def _on_disk_prefix_sha256(path: Path, size: int) -> str | None:
-    """Digest exactly the first `size` bytes, or None when the source is shorter."""
-    assert size > 0
+def _holds(path: Path, stored: StoredPrefix) -> bool:
+    """Whether the source still begins with the stored prefix."""
     digest = hashlib.sha256()
-    remaining = size
-    with open_source(path) as source:
-        while remaining:
-            block = source.read(min(_PREFIX_HASH_BLOCK_BYTES, remaining))
-            if not block:
-                return None
-            digest.update(block)
-            remaining -= len(block)
-    return digest.hexdigest()
+    try:
+        with open_source(path) as source:
+            for block in read_blocks(source, stored.offset):
+                digest.update(block)
+    except OSError:
+        return False
+    return digest.hexdigest() == stored.sha256
 
 
-def _verified_resume_checkpoint(
-    item: SourceFile, parser: SessionParser, path: Path, size: int
+def _resume_checkpoint(
+    item: SourceFile, parser: SessionParser, size: int
 ) -> NormalizationCheckpoint | None:
-    """The stored proof, when every precondition for a suffix parse holds.
+    """The stored checkpoint, when a suffix parse from it is worth trying.
 
     Preparation runs outside the writer with no connection, so the catalog
     values this compares against are the ones the acknowledgement committed in
     the same statement as the envelope (REQ-INDEX-025). A proof that describes
     a different offset or digest than the acknowledged prefix came from an
-    older generation and is worth nothing, and only rereading the bytes
-    themselves separates an append from a rewrite that happens to have grown.
+    older generation and is worth nothing.
+
+    Only rereading the bytes separates an append from a rewrite that happens
+    to have grown. The writer has to do that immediately before it publishes,
+    whatever was read here, so its reread is the one that decides.
 
     Returning None is the full reference parse, never an error: no fallback
     here costs rows, only time.
@@ -918,8 +915,6 @@ def _verified_resume_checkpoint(
     # answer none of them. Shorter is the truncation REQ-INDEX-012 names.
     if size <= checkpoint.offset:
         return None
-    if _on_disk_prefix_sha256(path, checkpoint.offset) != checkpoint.prefix_sha256:
-        return None
     return checkpoint
 
 
@@ -927,7 +922,10 @@ def _verified_resume_checkpoint(
 def _parse_verified_source(
     parser: SessionParser, path: Path, item: SourceFile, size: int, *, full: bool
 ) -> ParseResult:
-    """Normalize the suffix the stored proof justifies, else the whole source.
+    """Normalize the suffix after the stored prefix, else the whole source.
+
+    The suffix names the prefix it extends and the writer proves it, so nothing
+    here rereads the bytes before it.
 
     A suffix that a record stopped is discarded rather than committed: only a
     parse that saw the whole file can say what the source really holds.
@@ -945,9 +943,10 @@ def _parse_verified_source(
     """
     if full or transcript_file(path).name.endswith(".jsonl.zst"):
         return parser.parse(path, offset=0)
-    checkpoint = _verified_resume_checkpoint(item, parser, path, size)
+    checkpoint = _resume_checkpoint(item, parser, size)
     if checkpoint is None:
         return parser.parse(path, offset=0)
+    stored = StoredPrefix(checkpoint.offset, checkpoint.prefix_sha256)
     try:
         suffix = parser.parse(
             path,
@@ -962,17 +961,21 @@ def _parse_verified_source(
         # checkpoint this adapter no longer honors, not a parser defect, so
         # the source takes the reference path instead of failing.
         return parser.parse(path, offset=0)
-    # Verification and parsing open the path separately. The prefix captured
-    # on the parser's own handle must still be the one we authorized; otherwise
-    # a replacement in that interval would merge a new suffix onto old rows.
+    except Exception:
+        # A rewritten source can put the offset anywhere, even past its end.
+        # The error is the parser's own only if the stored prefix is intact.
+        if _holds(path, stored):
+            raise
+        return parser.parse(path, offset=0)
+    # The catalog was checked before the parser opened the path, so the file
+    # may have been replaced in between.
     if (
-        suffix.initial_prefix_sha256 != checkpoint.prefix_sha256
-        or suffix.source_dev != checkpoint.source_dev
+        suffix.source_dev != checkpoint.source_dev
         or suffix.source_inode != checkpoint.source_inode
         or any(diagnostic.stops_capture for diagnostic in suffix.diagnostics)
     ):
         return parser.parse(path, offset=0)
-    return suffix
+    return replace(suffix, stored_prefix=stored)
 
 
 def _read_all_of(result: ParseResult, before: SourceSignature, observed: SourceSignature) -> bool:
@@ -1403,7 +1406,8 @@ def _commit_raw_content(
                 prefix = result.committed_prefix_sha256
                 if prefix is None:
                     raise RuntimeError("raw reconciliation requires a captured prefix digest")
-                checkpoint = result.normalization_checkpoint
+                boundary = result.normalization_checkpoint
+                checkpoint = boundary.proven(prefix) if boundary is not None else None
                 # Only a full parse opens a usage scope. A suffix carries the one
                 # its own checkpoint named, so a chunk stores the state its cut
                 # was judged on.
@@ -1472,6 +1476,12 @@ def _commit_raw_content(
             )
             committed += int(result.changed)
             searchable_changed = searchable_changed or result.searchable_changed
+        except StoredPrefixRewritten:
+            # Nothing was published, and no later suffix can be either. Asking
+            # for an explicit reparse keeps the source owed without an error or
+            # a retry delay, and makes its next turn a full parse.
+            logger.info("stored prefix rewritten, reparsing in full path=%s", item.source_path)
+            catalog.force_reconcile(item.source, item.source_path)
         except Exception as err:
             if lease.observe(err, "source_commit"):
                 raise

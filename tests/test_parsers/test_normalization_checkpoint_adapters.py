@@ -24,6 +24,7 @@ file rather than of its last record.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +38,7 @@ from recall.core.models import (
     StopMarker,
 )
 from recall.parsers.antigravity_cli import AntigravityCliParser
-from recall.parsers.checkpoint import storable_checkpoint
+from recall.parsers.checkpoint import is_storable
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
 from recall.parsers.grok import GrokParser
@@ -744,13 +745,14 @@ def test_full_parse_declares_a_verified_checkpoint(case: AdapterCase, tmp_path: 
     path = case.write(tmp_path, len(case.records))
     result = parser.parse(path)
 
-    checkpoint = result.normalization_checkpoint
-    assert checkpoint is not None
+    assert result.normalization_checkpoint is not None
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert result.committed_prefix_sha256 == digest
+    checkpoint = result.normalization_checkpoint.proven(digest)
     assert checkpoint.version == NORMALIZATION_CHECKPOINT_VERSION
     # The revision the catalog stores; a parser change must invalidate resume.
     assert checkpoint.parser_revision == parser_revision(type(parser))
     assert checkpoint.offset == result.next_byte_offset
-    assert checkpoint.prefix_sha256 == result.committed_prefix_sha256
     assert checkpoint.message_idx_base == len(result.session.messages)
     assert checkpoint.orphan_tool_call_idx_base == len(result.session.orphan_tool_calls)
     source_stat = path.stat()
@@ -781,7 +783,6 @@ def test_resumed_append_matches_the_full_parse(case: AdapterCase, tmp_path: Path
     assert _stop_markers(prefix, resumed) == _stop_markers(reference)
     assert resumed.tail_facts.session_ended == reference.tail_facts.session_ended
     assert resumed.diagnostics == reference.diagnostics
-    assert resumed.committed_prefix_sha256 == reference.committed_prefix_sha256
     # The resumed pass must leave the same proof a full parse would have left,
     # or the next append inherits a weaker checkpoint than a reparse would.
     assert resumed.normalization_checkpoint == reference.normalization_checkpoint
@@ -1136,9 +1137,10 @@ def test_codex_large_open_correlation_state_remains_durably_resumable(tmp_path: 
     assert checkpoint is not None
     assert len(json.dumps(checkpoint.adapter_state)) > NORMALIZATION_CHECKPOINT_BYTES_MAX
 
-    encoded = checkpoint.encode()
+    proven = checkpoint.proven("a" * 64)
+    encoded = proven.encode()
     durable = NormalizationCheckpoint.decode(encoded)
-    assert durable == checkpoint
+    assert durable == proven
     assert len(encoded) <= NORMALIZATION_CHECKPOINT_BYTES_MAX
 
     response = _codex_response_message("unmatched-899")
@@ -1157,7 +1159,7 @@ def test_codex_checkpoint_decline_is_operator_visible(tmp_path: Path, caplog: An
     assert checkpoint is not None
 
     with caplog.at_level("WARNING", logger="recall.parsers.checkpoint"):
-        assert storable_checkpoint(checkpoint, path=path) is None
+        assert not is_storable(checkpoint, path=path)
 
     assert any(
         "normalization checkpoint declined" in record.message

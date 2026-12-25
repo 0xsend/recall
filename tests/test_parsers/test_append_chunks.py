@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from recall.parsers.checkpoint import ChunkTarget, storable_checkpoint
+from recall.parsers.checkpoint import ChunkTarget, is_storable
 
 from tests.test_parsers.test_normalization_checkpoint_adapters import (
     CASES,
@@ -186,7 +186,7 @@ def test_req_index_028_codex_envelope_decline_extends_to_eof(
     reference = parser.parse(path)
     assert part.reached_end
     assert part.normalization_checkpoint is not None
-    assert storable_checkpoint(part.normalization_checkpoint, path=path) is None
+    assert not is_storable(part.normalization_checkpoint, path=path)
     assert any("normalization checkpoint declined" in record.message for record in caplog.records)
     assert _message_facts(prefix) + _message_facts(part) == _message_facts(reference)
 

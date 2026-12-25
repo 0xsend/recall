@@ -15,7 +15,7 @@ from recall.core.ids import session_id as make_session_id
 from recall.core.ids import tool_call_id as make_tool_call_id
 from recall.core.models import (
     Message,
-    NormalizationCheckpoint,
+    NormalizationBoundary,
     ParseDiagnostic,
     ParseResult,
     Session,
@@ -419,7 +419,7 @@ class KimiCodeParser:
         with JsonlCapture(path, start=read_resume_start(carried, offset=offset)) as capture:
             diagnostics = capture.diagnostics
 
-            def checkpoint() -> NormalizationCheckpoint | None:
+            def checkpoint() -> NormalizationBoundary | None:
                 return resume_checkpoint(
                     capture,
                     diagnostics=diagnostics,
@@ -719,8 +719,7 @@ class KimiCodeParser:
             session=session,
             next_byte_offset=next_byte_offset,
             diagnostics=tuple(diagnostics),
-            captured_prefix_sha256=capture.captured_prefix_sha256,
-            initial_prefix_sha256=capture.initial_prefix_sha256,
+            captured_sha256=capture.captured_sha256,
             source_dev=capture.source_dev,
             source_inode=capture.source_inode,
             captured_size=capture.captured_size,
