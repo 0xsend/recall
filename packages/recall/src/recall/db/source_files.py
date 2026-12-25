@@ -879,6 +879,9 @@ class SourceCatalog:
             recent_args.append(active_since_ns)
             activity_evidence += f" OR ({recent})"
             activity_args.append(active_since_ns)
+        # A reread that owes no bytes is not live work, however recent its file:
+        # an upgrade reopens every park at once, and appends must not queue behind them.
+        activity_evidence = f"NOT ({_CAUGHT_UP}) AND ({activity_evidence})"
         if requested_paths:
             placeholders_requested = ", ".join("?" for _ in requested_paths)
             activity_evidence += f" OR source_key IN ({placeholders_requested})"

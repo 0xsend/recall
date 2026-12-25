@@ -7,6 +7,7 @@ import pytest
 from recall import _native
 from recall.core.config import AppConfig, SourceConfig
 from recall.core.models import DIAGNOSTIC_DETAIL_LIMIT, ParseDiagnostic
+from recall.core.source_path import SourcePath
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, SourceSignature, source_key
 from recall.parsers import get_parser
@@ -175,6 +176,39 @@ def test_reopen_retries_legacy_parks_but_not_current_parser_or_missing_sources(
     assert _retry_at(conn, advanced) > 1e300
     assert _retry_at(conn, missing) > 1e300
     assert reopen_outdated_parks(conn, 10.0) == 0
+
+
+def test_an_append_is_served_before_a_burst_of_reopened_parks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upgrade reopens every park; rereads that owe no bytes must not delay live work."""
+    conn, catalog, root = _catalog(tmp_path, monkeypatch)
+    now = 1_000.0
+    written = int((now - 5) * 1e9)  # all of them were written seconds before the upgrade
+    parks = [str(root / f"park-{i:02}.jsonl") for i in range(20)]
+    for inode, path in enumerate(parks, start=1):
+        signature = SourceSignature(1, inode, written, written, 5)
+        catalog.observe("kimi_code", str(root), path, signature)
+        assert catalog.acknowledge("kimi_code", path, 1, 5, "0" * 64)
+        catalog.defer_unsupported(
+            "kimi_code", path, {"records": []}, parser_revision="older", expected_generation=1
+        )
+    assert reopen_outdated_parks(conn, now) == len(parks)
+
+    def served(requested: tuple[SourcePath, ...] = ()) -> str:
+        active, _recent, _oldest = catalog.priority_pending(
+            set(parks), active_since_ns=int((now - 300) * 1e9), requested_paths=requested
+        )
+        return active[0].source_path if active else "no live work"
+
+    assert served() == "no live work"
+    asked = SourcePath("kimi_code", parks[7])
+    assert served((asked,)) == asked.path
+    live = parks[-1]
+    catalog.observe(
+        "kimi_code", str(root), live, SourceSignature(1, len(parks), written + 1, written + 1, 9)
+    )
+    assert served() == live
 
 
 def test_raw_scheduling_leaves_opaque_parks_parked(
