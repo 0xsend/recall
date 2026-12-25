@@ -8,6 +8,7 @@ import pwd
 import re
 import selectors
 import shlex
+import shutil
 import subprocess
 import time
 from collections.abc import Callable, Iterable
@@ -202,7 +203,17 @@ def query(
     args: list[str], *, timeout_seconds: float = QUERY_TIMEOUT_SECONDS
 ) -> subprocess.CompletedProcess[str]:
     """Capture bounded scheduler output, terminating and reaping on every failure."""
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+    # The daemon polls the scheduler, and on macOS `fork` costs CPU in proportion
+    # to its resident memory. Python uses `posix_spawn`, which does not, only for
+    # a resolved path and with `close_fds=False`. Python opens every descriptor
+    # close-on-exec, and so do DuckDB and SQLite.
+    with subprocess.Popen(
+        args,
+        executable=shutil.which(args[0]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=False,
+    ) as child:
         assert child.stdout is not None and child.stderr is not None
         output = {child.stdout.fileno(): bytearray(), child.stderr.fileno(): bytearray()}
         deadline = time.monotonic() + timeout_seconds
