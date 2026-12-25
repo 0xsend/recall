@@ -24,6 +24,13 @@ UNSUPPORTED_SUMMARY_FILE_LIMIT = 256
 UNSUPPORTED_SUMMARY_GROUP_LIMIT = 8
 UNSUPPORTED_SUMMARY_PATH_LIMIT = 3
 
+# The record that ended a capture is listed first; older payloads hold bare kinds.
+_TORN_PARK = (
+    "last_error = 'incomplete capture' AND COALESCE("
+    "json_extract_string(diagnostics, '$.records[0].kind'), "
+    "json_extract_string(diagnostics, '$.records[0]')) = 'unterminated_tail'"
+)
+
 
 @dataclass
 class UnsupportedGroup:
@@ -65,13 +72,17 @@ def diagnostic_payload(diagnostics: Sequence[ParseDiagnostic]) -> dict[str, obje
     return {"records": records}
 
 
-def reopen_unsupported_parks(conn: duckdb.DuckDBPyConnection, now: float) -> int:
-    """Retry only parks whose parser identity is absent or no longer matches.
+def reopen_outdated_parks(conn: duckdb.DuckDBPyConnection, now: float) -> int:
+    """Retry parks whose parser identity is absent or no longer matches.
 
-    The next unsupported commit stamps the parser that actually parsed it. A
-    successful retry clears the park; a rejected capture becomes an ordinary
+    The next commit that parks the source stamps the parser that actually parsed
+    it. A successful retry clears the park; a rejected capture becomes an ordinary
     retryable failure. Startup itself changes only eligibility, so an interrupted
     retry remains owed. Supported sources and missing files are never reopened.
+
+    An unterminated tail is retried too: builds up to 0.50.9 could park a source
+    whose line was finished while they read it. A malformed record is not, since
+    every parse stops at it until the bytes change.
     """
     revisions = [(parser.source.value, parser_revision(type(parser))) for parser in all_parsers()]
     placeholders = ", ".join("(?, ?)" for _ in revisions)
@@ -81,7 +92,7 @@ def reopen_unsupported_parks(conn: duckdb.DuckDBPyConnection, now: float) -> int
                SET next_retry_at = 0
               FROM (VALUES {placeholders}) AS parser(source, revision)
              WHERE source_files.source = parser.source
-               AND last_error = 'unsupported'
+               AND (last_error = 'unsupported' OR {_TORN_PARK})
                AND NOT missing
                AND next_retry_at > ?
                AND json_extract_string(diagnostics, '$.parser_revision')

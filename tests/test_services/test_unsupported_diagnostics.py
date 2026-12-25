@@ -17,7 +17,7 @@ from recall.services.coordinator import reconciliation_status, select_raw_source
 from recall.services.reconciler import FairScheduler
 from recall.services.unsupported_diagnostics import (
     diagnostic_payload,
-    reopen_unsupported_parks,
+    reopen_outdated_parks,
     unsupported_summary,
 )
 
@@ -169,12 +169,12 @@ def test_reopen_retries_legacy_parks_but_not_current_parser_or_missing_sources(
     )
     catalog.mark_missing([source_key("kimi_code", missing)])
 
-    assert reopen_unsupported_parks(conn, 10.0) == 2
+    assert reopen_outdated_parks(conn, 10.0) == 2
     assert _retry_at(conn, opaque) == 0
     assert _retry_at(conn, stalled) == 0
     assert _retry_at(conn, advanced) > 1e300
     assert _retry_at(conn, missing) > 1e300
-    assert reopen_unsupported_parks(conn, 10.0) == 0
+    assert reopen_outdated_parks(conn, 10.0) == 0
 
 
 def test_raw_scheduling_leaves_opaque_parks_parked(
@@ -273,8 +273,8 @@ def test_parser_upgrade_retries_detailed_parks_without_reparsing_supported_sourc
         parser.source.value, parked, "unsupported", payload, expected_generation=1
     )
     assert unsupported_summary(conn)["files"] == 1
-    assert reopen_unsupported_parks(conn, 10.0) == 1
-    assert reopen_unsupported_parks(conn, 10.0) == 0
+    assert reopen_outdated_parks(conn, 10.0) == 1
+    assert reopen_outdated_parks(conn, 10.0) == 0
     selected = select_raw_sources(
         {parser.source.value: parser},
         conn=conn,
@@ -289,7 +289,7 @@ def test_parser_upgrade_retries_detailed_parks_without_reparsing_supported_sourc
     )
     assert unsupported_summary(conn)["files"] == 0
     assert catalog.get(parser.source.value, supported) == supported_before
-    assert reopen_unsupported_parks(conn, 10.0) == 0
+    assert reopen_outdated_parks(conn, 10.0) == 0
     assert conn.execute("SELECT count(*) FROM messages").fetchone() == (
         6 if "replacement-history" in fixture else 4,
     )
@@ -323,7 +323,7 @@ def test_still_unsupported_reparks_once_per_parser_build(
     item = observe_path(parser, capture_path(parser, path), conn=conn)
     commit_prepared_raw_sources(prepare_raw_sources((item,), {"codex": parser}), config, conn=conn)
     # A completed attempt, even with a torn suffix, never loops on startup.
-    assert reopen_unsupported_parks(conn, 10.0) == 0
+    assert reopen_outdated_parks(conn, 10.0) == 0
     current = catalog.get("codex", str(path))
     assert current is not None and current.last_error == "unsupported"
     assert current.diagnostics is not None
@@ -334,7 +334,7 @@ def test_still_unsupported_reparks_once_per_parser_build(
     catalog.defer_until_changed(
         "codex", str(path), "unsupported", payload, expected_generation=current.desired_generation
     )
-    assert reopen_unsupported_parks(conn, 10.0) == 1
+    assert reopen_outdated_parks(conn, 10.0) == 1
     selected = select_raw_sources(
         {"codex": parser},
         conn=conn,
@@ -347,7 +347,7 @@ def test_still_unsupported_reparks_once_per_parser_build(
         config,
         conn=conn,
     )
-    assert reopen_unsupported_parks(conn, 10.0) == 0
+    assert reopen_outdated_parks(conn, 10.0) == 0
     assert (
         select_raw_sources(
             {"codex": parser},

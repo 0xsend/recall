@@ -240,7 +240,7 @@ def test_kind_only_unsupported_park_is_rewritten_with_detail_once_per_start(
 
         # Scheduling alone never reopens the park.
         assert not await server._serve_raw_turn()
-        assert await server._reopen_unsupported_parks() == 1
+        assert await server._reopen_outdated_parks() == 1
         assert await server._serve_raw_turn()
 
         item = server._database.call(
@@ -267,7 +267,7 @@ def test_kind_only_unsupported_park_is_rewritten_with_detail_once_per_start(
 
         # The rewritten park stays parked, including across a later start.
         assert not await server._serve_raw_turn()
-        assert await server._reopen_unsupported_parks() == 0
+        assert await server._reopen_outdated_parks() == 0
         assert not await server._serve_raw_turn()
 
     asyncio.run(scenario())

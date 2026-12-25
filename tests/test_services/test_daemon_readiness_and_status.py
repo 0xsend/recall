@@ -34,7 +34,7 @@ from recall.services.coordinator import (
     prepare_raw_sources,
     reconciliation_status,
 )
-from recall.services.unsupported_diagnostics import reopen_unsupported_parks, unsupported_summary
+from recall.services.unsupported_diagnostics import reopen_outdated_parks, unsupported_summary
 
 
 def _config(tmp_path: Path, *, codex_root: Path | None = None) -> AppConfig:
@@ -167,7 +167,7 @@ def test_compressed_limit_parks_as_unsupported_and_excludes_from_pending(
             expected_generation=requeued.desired_generation,
         )
         assert unsupported_summary(conn)["files"] == 1
-        assert reopen_unsupported_parks(conn, 2000.0) == 1
+        assert reopen_outdated_parks(conn, 2000.0) == 1
         assert unsupported_summary(conn)["files"] == 0
         assert reconciliation_status(config, conn=conn)["pending"] == 1
     finally:
@@ -429,7 +429,7 @@ def test_reopened_park_growing_past_limit_records_new_signature_and_exits_source
             parser_revision="older-rev",
             expected_generation=item.desired_generation,
         )
-        assert reopen_unsupported_parks(conn, 2000.0) == 1
+        assert reopen_outdated_parks(conn, 2000.0) == 1
 
         # File grows on disk past limit BEFORE any catalog observation!
         big_body = body * 50
@@ -467,7 +467,7 @@ def test_reopened_park_growing_past_limit_records_new_signature_and_exits_source
             parser_revision="older-rev-2",
             expected_generation=parked.desired_generation,
         )
-        assert reopen_unsupported_parks(conn, 3000.0) == 1
+        assert reopen_outdated_parks(conn, 3000.0) == 1
         assert reconciliation_status(config, conn=conn)["pending"] == 1
         assert reconciliation_status(config, conn=conn)["raw_indexing_ready"] is False
     finally:

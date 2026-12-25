@@ -1465,7 +1465,7 @@ def _commit_raw_content(
                             source.source,
                             source.source_path,
                             "incomplete capture",
-                            details,
+                            {**details, "parser_revision": revision},
                             expected_generation=source.desired_generation,
                         )
                 if result.reached_end and migration_status(conn).phase == "running":

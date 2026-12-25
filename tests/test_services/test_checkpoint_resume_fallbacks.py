@@ -1812,6 +1812,82 @@ def test_an_append_the_parse_already_read_needs_no_second_turn(
     assert harness.catalog.pending() == []
 
 
+@pytest.mark.parametrize("unread", [True, False], ids=["bytes-unread", "all-read"])
+@pytest.mark.parametrize(
+    ("captured", "recorded_revision"),
+    [(UNSUPPORTED_RECORD, "older-build"), (APPEND[:-20], None)],
+    ids=["unsupported", "torn"],
+)
+def test_a_park_an_older_build_left_behind_its_source_is_read_at_startup(
+    harness: Harness, captured: bytes, recorded_revision: str | None, unread: bool
+) -> None:
+    """Builds up to 0.50.9 could park a source that had grown during its capture.
+
+    They left either a claimed generation with bytes unread, or every byte read
+    under a generation nobody claimed. Neither file changes again by itself.
+    """
+    from recall.services.unsupported_diagnostics import reopen_outdated_parks
+
+    appended = APPEND[-20:] if captured != UNSUPPORTED_RECORD else APPEND
+    content = PREFIX + captured + appended
+    harness.path.write_bytes(PREFIX + captured if unread else content)
+    harness.reconcile()
+    harness.path.write_bytes(content)
+    observe_path(harness.parser, capture_path(harness.parser, harness.path), conn=harness.conn)
+    diagnostics = {
+        "records": [
+            {
+                "kind": "unsupported_record" if recorded_revision else "unterminated_tail",
+                "detail": "left by an older build",
+                "byte_offset": len(PREFIX),
+            }
+        ]
+    }
+    if recorded_revision:
+        diagnostics["parser_revision"] = recorded_revision
+    harness.conn.execute(
+        """UPDATE source_files SET last_error = ?, diagnostics = ?, next_retry_at = 1e308,
+               desired_generation = committed_generation + ?""",
+        [
+            "unsupported" if recorded_revision else "incomplete capture",
+            json.dumps(diagnostics),
+            0 if unread else 1,
+        ],
+    )
+    assert not harness.item.current and harness.catalog.pending() == []
+
+    assert reopen_outdated_parks(harness.conn, time.time()) == 1
+    harness.drain()
+
+    assert harness.item.current
+    assert harness.catalog.pending() == []
+    assert reopen_outdated_parks(harness.conn, time.time()) == 0
+    assert _reconciled(harness) == _reference_reconciled(harness, content)
+
+
+def test_a_line_left_unfinished_is_reread_once_per_parser_build(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer that died mid-line must not cost a read at every daemon start."""
+    from recall.services.unsupported_diagnostics import reopen_outdated_parks
+
+    harness.path.write_bytes(PREFIX + APPEND[:-20])
+    harness.reconcile()
+    assert harness.item.last_error == "incomplete capture"
+    assert reopen_outdated_parks(harness.conn, time.time()) == 0
+
+    later = "recall.services.unsupported_diagnostics.parser_revision"
+    monkeypatch.setattr(later, lambda _: "later-build")
+    monkeypatch.setattr("recall.services.coordinator.parser_revision", lambda _: "later-build")
+    rows = harness.rows()
+    assert reopen_outdated_parks(harness.conn, time.time()) == 1
+    harness.drain()
+    assert harness.item.last_error == "incomplete capture"
+    assert harness.catalog.pending() == []
+    assert reopen_outdated_parks(harness.conn, time.time()) == 0
+    assert harness.rows() == rows
+
+
 def test_more_unsupported_records_than_a_checkpoint_carries_report_like_a_full_parse(
     harness: Harness,
 ) -> None:
@@ -1833,7 +1909,7 @@ def test_a_parser_that_learns_the_record_reparses_the_source_once(
 ) -> None:
     """The carried diagnostic belongs to one parser build and dies with it."""
     from recall.services import coordinator
-    from recall.services.unsupported_diagnostics import reopen_unsupported_parks
+    from recall.services.unsupported_diagnostics import reopen_outdated_parks
 
     future = json.loads(UNSUPPORTED_RECORD)["type"]
     known = UNSUPPORTED_RECORD.replace(future.encode(), b"world_state")
@@ -1858,11 +1934,11 @@ def test_a_parser_that_learns_the_record_reparses_the_source_once(
     )
     monkeypatch.setattr("recall.parsers.codex.parser_revision", lambda _: "later-build")
     monkeypatch.setattr("recall.parsers.capture.json.loads", learned)
-    assert reopen_unsupported_parks(harness.conn, 0.0) == 1
+    assert reopen_outdated_parks(harness.conn, 0.0) == 1
     assert harness.drain() is False
     item = harness.item
     assert item.current and item.last_error is None
-    assert reopen_unsupported_parks(harness.conn, 0.0) == 0
+    assert reopen_outdated_parks(harness.conn, 0.0) == 0
 
     harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND * 2)
     assert harness.reconcile() is True
