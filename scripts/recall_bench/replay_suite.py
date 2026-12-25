@@ -38,6 +38,7 @@ Progress = Callable[[dict[str, object]], None]
 POLL_SECONDS = 0.5
 STOP_SECONDS = 120.0
 RUNS_MAX = 100
+SETTLE_SECONDS = 3600.0
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -183,6 +184,7 @@ def run(
                         *("--build", args.build, "--run-dir", str(run_dir)),
                         *("--output", str(tree.path / label)),
                         *("--warmup", str(args.warmup), "--tail", str(args.tail)),
+                        *("--settle-timeout", str(SETTLE_SECONDS)),
                         *(("--unobserved",) if args.unobserved else ()),
                         *(("--quiet",) if kind == "quiet" else ()),
                         *(("--window", str(window)) if window else ()),

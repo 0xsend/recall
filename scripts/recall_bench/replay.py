@@ -411,6 +411,8 @@ def run(profile: Profile, plan: Plan) -> None:
     result = profile.result
     due = [] if plan.quiet else schedule(plan.content, profile.run_dir.path, plan.window_seconds)
     result.step("schedule", appends=len(due), append_bytes=sum(len(item.data) for item in due))
+    # A run's files are copies, so the daemon first verifies every one of them again.
+    profile.catalog_seconds_max = profile.args.settle_timeout
     daemon, settled_stats = profile.boot()
     with ExitStack() as held:
         clients = Clients(profile, daemon)
