@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import inspect
 import os
 import pwd
@@ -13,6 +14,7 @@ import tempfile
 from functools import cache, wraps
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
+from zlib import crc32
 
 import pytest
 
@@ -33,6 +35,40 @@ _RECALL_PATHS = {
     "RECALL_FLEET_PATH": "config/fleet.toml",
     "RECALL_DUCKDB_TEMP_DIR": "spill",
 }
+
+
+def _part(value: str) -> tuple[int, int]:
+    index, total = map(int, value.split("/"))
+    if not 0 <= index < total:
+        raise argparse.ArgumentTypeError(f"{value}: INDEX must be at least 0 and below TOTAL")
+    return index, total
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--part",
+        type=_part,
+        metavar="INDEX/TOTAL",
+        help="run one of TOTAL parts of the selected tests; INDEX starts at 0",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep the tests of one part.
+
+    A test's own ID alone decides its part. However many machines run the parts, and
+    whatever else they collect, each test is in exactly one, new tests included.
+    """
+    part = config.getoption("part")
+    if part is None:
+        return
+    index, total = part
+    kept: list[pytest.Item] = []
+    others: list[pytest.Item] = []
+    for item in items:
+        (kept if crc32(item.nodeid.encode()) % total == index else others).append(item)
+    items[:] = kept
+    config.hook.pytest_deselected(items=others)
 
 
 @pytest.fixture(params=["~no-such-user", "~no-such-user/", "~no-such-user/existing-root"])

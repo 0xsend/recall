@@ -17,7 +17,7 @@ concurrency:
 jobs:
   # Draft PRs intentionally allocate no runners. Marking a PR ready starts full CI;
   # converted_to_draft still triggers this workflow so concurrency cancels in-flight CI.
-  check:
+  static:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
@@ -51,5 +51,42 @@ jobs:
       - name: Release metadata sync
         run: uv run pytest -q tests/test_release_metadata.py
 
+  # One failed part does not stop the others, so a run reports every failure.
+  # Skipped with `static` on a draft, and when `static` fails.
+  test:
+    needs: static
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          download-from-astral-mirror: false
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked
+
       - name: Test
-        run: uv run pytest -n auto
+        # The matrix's own size is the number of parts, so they cannot disagree.
+        run: uv run pytest -n auto --part ${{ strategy.job-index }}/${{ strategy.job-total }}
+
+  # `main` requires this job, and GitHub counts a skipped required job as passed.
+  # So it must run after a failed, skipped or cancelled job too: that takes always(),
+  # because !cancelled() would skip it in a cancelled run. Only a draft skips it.
+  check:
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    needs: [static, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq --exit-status 'all(.[]; .result == "success")' <<< "$NEEDS"
