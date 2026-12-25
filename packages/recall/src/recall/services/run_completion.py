@@ -514,6 +514,9 @@ def _apply_completion_in(
         released = RepairRow.model_validate(
             row.model_dump() | {"success_since_attempt": True, "success_since_failure": True}
         )
-        transaction.call("completion:repair_flags", lambda conn: save_repair_row(conn, released))
+        if released != row:
+            transaction.call(
+                "completion:repair_flags", lambda conn: save_repair_row(conn, released)
+            )
     barrier("after_completion_flags")
     return _Finalized(completion, memberships)

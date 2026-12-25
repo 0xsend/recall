@@ -508,19 +508,30 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
     ConstraintException without this cleanup in test_orphan_message_state.
     Retire it only when another writer-owned path reconciles orphan companions
     before insertion and those real-database repair cases still pass.
+
+    New messages have no such rows, so one keyed read finds the tables that do:
+    an empty delete still scans its table.
     """
-    with _bound_identifiers(conn, message_ids):
-        conn.execute(
-            "DELETE FROM semantic_repair_queue WHERE kind = 'message'"
-            " AND target_id IN (SELECT id FROM _recall_bound_ids)"
+    owned = {
+        table: id_set_predicate(key, message_ids)
+        for table, key in (
+            ("semantic_repair_queue", "kind = 'message' AND target_id"),
+            ("message_embeddings", "message_id"),
+            ("message_state", "message_id"),
+            ("messages", "id"),
         )
-        conn.execute(
-            "DELETE FROM message_embeddings WHERE message_id IN (SELECT id FROM _recall_bound_ids)"
-        )
-        conn.execute(
-            "DELETE FROM message_state WHERE message_id IN (SELECT id FROM _recall_bound_ids)"
-        )
-        conn.execute("DELETE FROM messages WHERE id IN (SELECT id FROM _recall_bound_ids)")
+    }
+    rows = conn.execute(
+        " UNION ALL ".join(
+            f"(SELECT '{table}' FROM {table} WHERE {predicate} LIMIT 1)"
+            for table, (predicate, _) in owned.items()
+        ),
+        [value for _, parameters in owned.values() for value in parameters],
+    ).fetchall()
+    occupied = {row[0] for row in rows}
+    for table, (predicate, parameters) in owned.items():
+        if table in occupied:
+            conn.execute(f"DELETE FROM {table} WHERE {predicate}", parameters)
 
 
 def insert_messages(
