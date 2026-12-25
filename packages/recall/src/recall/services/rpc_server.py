@@ -6165,15 +6165,14 @@ class RpcServer:
             repair_pending_batch_on,
         )
 
-        config = self._load_runtime_config()
-        if (
-            is_paused(config)
-            or self._shutdown_event.is_set()
-            or time.monotonic() < self._next_fts_repair_at
-            or not self._keyword_gate.is_due
-        ):
+        if self._shutdown_event.is_set() or time.monotonic() < self._next_fts_repair_at:
             return 0
+        config = self._load_runtime_config()
+        # Set before the refusals below, so the loop that waits for this time
+        # does not spin while the operator or the gate holds repair back.
         self._next_fts_repair_at = time.monotonic() + max(1, config.daemon.fts_debounce)
+        if is_paused(config) or not self._keyword_gate.is_due:
+            return 0
         try:
             if config.fts.backend == "duckdb":
                 if self._keyword_dirty:
