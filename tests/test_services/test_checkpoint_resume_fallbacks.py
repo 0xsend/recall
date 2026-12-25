@@ -18,7 +18,7 @@ import shutil
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import duckdb
 import pytest
@@ -1399,8 +1399,9 @@ def test_appends_past_an_unsupported_record_commit_what_a_full_parse_commits(
             prefix + UNSUPPORTED_RECORD + b"".join(lines),
         ):
             expected = _reference_reconciled(harness, content)
+            proven = harness.stored_checkpoint() is not None
             harness.path.write_bytes(content)
-            harness.reconcile()
+            assert harness.reconcile() is proven
 
             assert _reconciled(harness) == expected
             assert harness.rows()["messages"][: len(indexed)] == indexed
@@ -1428,7 +1429,7 @@ def test_appends_past_an_unsupported_record_commit_what_a_full_parse_commits(
 
 
 def test_an_unsupported_append_keeps_stored_llm_context(harness: Harness) -> None:
-    """The reference reparse of a parked source keeps every stored summary (REQ-CTX-004)."""
+    """An append to a parked source keeps every stored summary (REQ-CTX-004)."""
     harness.path.write_bytes(PREFIX)
     harness.reconcile()
     harness.conn.execute(
@@ -1440,7 +1441,7 @@ def test_an_unsupported_append_keeps_stored_llm_context(harness: Harness) -> Non
     ).fetchall()
 
     harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND)
-    assert harness.reconcile() is False
+    assert harness.reconcile() is True
 
     assert harness.item.committed_offset == len(PREFIX + UNSUPPORTED_RECORD + APPEND)
     kept = harness.conn.execute(
@@ -1685,19 +1686,85 @@ def test_req_index_028_partial_acknowledgement_stays_pending_until_final_chunk(
         harness.conn.close()
 
 
-def test_req_index_028_diagnosed_suffix_takes_full_reference_path(
+def test_req_index_028_chunks_past_an_unsupported_record_stay_owed_until_the_last(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from recall.parsers.checkpoint import ChunkTarget
 
     monkeypatch.setattr("recall.services.coordinator.RESUMED_APPEND_TARGET", ChunkTarget(2, 100000))
     _seed_resumable_checkpoint(harness)
-    content = PREFIX + b'{"type":"unrecognized"}\n' + APPEND
-    expected = _reference(harness, content)
+    content = PREFIX + UNSUPPORTED_RECORD + APPEND * 3
+    expected = _reference_reconciled(harness, content)
     harness.path.write_bytes(content)
-    assert harness.reconcile() is False
-    assert harness.rows() == expected
-    assert harness.item.normalization_checkpoint is None
+    assert harness.reconcile() is True
+    assert harness.item.committed_offset < len(content)
+    turns = 0
+    while not harness.item.current:
+        # A parked source is never offered again, which would strand the rest.
+        assert [item.source_path for item in harness.catalog.pending()] == [harness.key_path]
+        assert harness.drain() is True
+        turns += 1
+        assert turns < len(APPEND)
+    assert turns > 0
+    assert _reconciled(harness) == expected
+    assert harness.item.last_error == "unsupported"
+
+
+def test_more_unsupported_records_than_a_checkpoint_carries_report_like_a_full_parse(
+    harness: Harness,
+) -> None:
+    """The carried slice is the stored slice, so status cannot tell the paths apart."""
+    _seed_resumable_checkpoint(harness)
+    content = PREFIX
+    for _ in range(3):
+        content += UNSUPPORTED_RECORD * 20 + APPEND
+        expected = _reference_reconciled(harness, content)
+        harness.path.write_bytes(content)
+        assert harness.reconcile() is True
+        assert _reconciled(harness) == expected
+    assert harness.item.diagnostics is not None
+    assert len(json.loads(harness.item.diagnostics)["records"]) == 32
+
+
+def test_a_parser_that_learns_the_record_reparses_the_source_once(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carried diagnostic belongs to one parser build and dies with it."""
+    from recall.services import coordinator
+    from recall.services.unsupported_diagnostics import reopen_unsupported_parks
+
+    future = json.loads(UNSUPPORTED_RECORD)["type"]
+    known = UNSUPPORTED_RECORD.replace(future.encode(), b"world_state")
+    _seed_resumable_checkpoint(harness)
+    harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND)
+    assert harness.reconcile() is True
+    assert harness.item.last_error == "unsupported"
+
+    # The later build: another fingerprint, and a decoder to which the record is
+    # one the adapter already knows.
+    decode = json.loads
+
+    def learned(raw: str | bytes, **options: Any) -> object:
+        entry = decode(raw, **options)
+        if isinstance(entry, dict) and entry.get("type") == future:
+            return decode(known)
+        return entry
+
+    monkeypatch.setattr(coordinator, "parser_revision", lambda _: "later-build")
+    monkeypatch.setattr(
+        "recall.services.unsupported_diagnostics.parser_revision", lambda _: "later-build"
+    )
+    monkeypatch.setattr("recall.parsers.codex.parser_revision", lambda _: "later-build")
+    monkeypatch.setattr("recall.parsers.capture.json.loads", learned)
+    assert reopen_unsupported_parks(harness.conn, 0.0) == 1
+    assert harness.drain() is False
+    item = harness.item
+    assert item.current and item.last_error is None
+    assert reopen_unsupported_parks(harness.conn, 0.0) == 0
+
+    harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD + APPEND * 2)
+    assert harness.reconcile() is True
+    assert harness.item.last_error is None
 
 
 def test_req_index_028_pending_chunks_do_not_starve_other_sources(

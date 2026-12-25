@@ -33,6 +33,7 @@ from recall.parsers.checkpoint import (
     UnsupportedResumeState,
     read_resume_flag,
     read_resume_metadata,
+    read_resume_start,
     read_resume_state,
     resume_checkpoint,
 )
@@ -303,7 +304,9 @@ class CodexParser:
         accepted_identities = 0
 
         with (
-            CompressedCapture(path) if compressed else JsonlCapture(path, offset=offset)
+            CompressedCapture(path)
+            if compressed
+            else JsonlCapture(path, start=read_resume_start(carried, offset=offset))
         ) as capture:
             diagnostics = capture.diagnostics
 

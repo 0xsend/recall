@@ -28,6 +28,7 @@ from recall.parsers.checkpoint import (
     ChunkBudget,
     ChunkTarget,
     read_resume_metadata,
+    read_resume_start,
     read_resume_state,
     resume_checkpoint,
 )
@@ -105,7 +106,7 @@ class PiAgentParser:
         output_tokens: int | None = None
         cached_input_tokens: int | None = None
 
-        with JsonlCapture(path, offset=offset) as capture:
+        with JsonlCapture(path, start=read_resume_start(carried, offset=offset)) as capture:
             diagnostics = capture.diagnostics
 
             def checkpoint() -> NormalizationCheckpoint | None:

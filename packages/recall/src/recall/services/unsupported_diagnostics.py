@@ -14,14 +14,12 @@ from dataclasses import dataclass, field
 
 import duckdb
 
-from recall.core.models import ParseDiagnostic
+from recall.core.models import DIAGNOSTIC_RECORD_LIMIT, ParseDiagnostic
 from recall.db.mutations import execute_count
 from recall.db.source_files import SOURCE_PARKED_UNSUPPORTED
 from recall.parsers import all_parsers
 from recall.parsers.revision import parser_revision
 
-DIAGNOSTIC_RECORD_LIMIT = 32
-DIAGNOSTIC_DETAIL_LIMIT = 160
 UNSUPPORTED_SUMMARY_FILE_LIMIT = 256
 UNSUPPORTED_SUMMARY_GROUP_LIMIT = 8
 UNSUPPORTED_SUMMARY_PATH_LIMIT = 3
@@ -53,19 +51,14 @@ def diagnostic_payload(diagnostics: Sequence[ParseDiagnostic]) -> dict[str, obje
     Unsupported records come last: a transcript can hold more of them than the
     slice, and the record that stopped a capture is the one to act on.
     """
-    ordered = sorted(diagnostics, key=lambda diagnostic: diagnostic.kind == "unsupported_record")
+    ordered = sorted(diagnostics, key=lambda diagnostic: diagnostic.is_unsupported_record)
     records: list[dict[str, object]] = []
     for diagnostic in ordered[:DIAGNOSTIC_RECORD_LIMIT]:
-        detail = diagnostic.detail.strip()
-        # An empty detail would read as an older kind-only payload in status.
-        assert detail, f"{diagnostic.kind} diagnostic has no detail"
-        if len(detail) > DIAGNOSTIC_DETAIL_LIMIT:
-            detail = detail[: DIAGNOSTIC_DETAIL_LIMIT - 3] + "..."
         assert diagnostic.byte_offset >= 0
         records.append(
             {
                 "kind": diagnostic.kind,
-                "detail": detail,
+                "detail": diagnostic.bounded_detail,
                 "byte_offset": diagnostic.byte_offset,
             }
         )

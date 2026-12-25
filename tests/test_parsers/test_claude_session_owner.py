@@ -144,7 +144,10 @@ def test_unknown_owner_type_remains_diagnostic(tmp_path: Path) -> None:
         ("unsupported_record", "record: 'session-owner-future'")
     ]
     assert [m.content for m in result.session.messages] == ["Orchard question", "Orchard answer"]
-    assert result.normalization_checkpoint is None
+    assert result.normalization_checkpoint is not None
+    assert result.normalization_checkpoint.adapter_state["unsupported_records"] == [
+        [result.diagnostics[0].byte_offset, "record: 'session-owner-future'"]
+    ]
 
 
 def test_indexed_owner_identifiers_are_absent_from_all_tables_and_output(

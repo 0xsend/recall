@@ -34,6 +34,7 @@ from recall.parsers.checkpoint import (
     UnsupportedResumeState,
     read_resume_flag,
     read_resume_metadata,
+    read_resume_start,
     read_resume_state,
     resume_checkpoint,
 )
@@ -415,7 +416,7 @@ class KimiCodeParser:
                 )
             )
 
-        with JsonlCapture(path, offset=offset) as capture:
+        with JsonlCapture(path, start=read_resume_start(carried, offset=offset)) as capture:
             diagnostics = capture.diagnostics
 
             def checkpoint() -> NormalizationCheckpoint | None:

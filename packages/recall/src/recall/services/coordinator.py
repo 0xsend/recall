@@ -934,13 +934,15 @@ def _parse_verified_source(
 ) -> ParseResult:
     """Normalize the suffix the stored proof justifies, else the whole source.
 
-    A suffix that diagnoses a record is discarded rather than committed: the
-    diagnosis is about records the adapter met while carrying state it was
-    handed, and only a parse that saw the whole file can say what the source
-    really holds. Publishing the speculative rows first and reconciling later
-    would put them in front of a reader (REQ-INDEX-025).
+    A suffix that a record stopped is discarded rather than committed: only a
+    parse that saw the whole file can say what the source really holds.
+    Publishing the speculative rows first and reconciling later would put them
+    in front of a reader (REQ-INDEX-025).
 
-    An unterminated tail is not such a record. The capture stopped before it
+    An unsupported record stops nothing: a full parse skips it the same way,
+    and the suffix reports it beside the ones its checkpoint carried.
+
+    An unterminated tail is not such a record either. The capture stopped before it
     without yielding it, so the suffix ends at the same complete boundary a
     full parse of these bytes reaches, with the rows that parse would append
     after the proven prefix. It is the steady state of a session being
@@ -972,7 +974,7 @@ def _parse_verified_source(
         suffix.initial_prefix_sha256 != checkpoint.prefix_sha256
         or suffix.source_dev != checkpoint.source_dev
         or suffix.source_inode != checkpoint.source_inode
-        or not all(diagnostic.is_unterminated_tail for diagnostic in suffix.diagnostics)
+        or any(diagnostic.stops_capture for diagnostic in suffix.diagnostics)
     ):
         return parser.parse(path, offset=0)
     return suffix
@@ -1403,10 +1405,14 @@ def _commit_raw_content(
                 ):
                     raise RuntimeError("catalog generation changed before acknowledgement")
                 # The park rides in the same transaction, so committed bytes
-                # and their parser limitation become visible together.
-                if result.diagnostics:
+                # and their parser limitation become visible together. A
+                # bounded chunk is not parked, because the rest of its suffix
+                # is still owed; its checkpoint carries the diagnostics to the
+                # chunk that reaches the end.
+                owes_suffix = not result.is_full_parse and not result.reached_end
+                if result.diagnostics and not owes_suffix:
                     details = diagnostic_payload(result.diagnostics)
-                    if any(d.kind == "unsupported_record" for d in result.diagnostics):
+                    if any(d.is_unsupported_record for d in result.diagnostics):
                         catalog.defer_unsupported(
                             source.source,
                             source.source_path,

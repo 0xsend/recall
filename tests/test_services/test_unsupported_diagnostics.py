@@ -6,7 +6,7 @@ import duckdb
 import pytest
 from recall import _native
 from recall.core.config import AppConfig, SourceConfig
-from recall.core.models import ParseDiagnostic
+from recall.core.models import DIAGNOSTIC_DETAIL_LIMIT, ParseDiagnostic
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, SourceSignature, source_key
 from recall.parsers import get_parser
@@ -16,7 +16,6 @@ from recall.parsers.revision import parser_revision
 from recall.services.coordinator import reconciliation_status, select_raw_sources
 from recall.services.reconciler import FairScheduler
 from recall.services.unsupported_diagnostics import (
-    DIAGNOSTIC_DETAIL_LIMIT,
     diagnostic_payload,
     reopen_unsupported_parks,
     unsupported_summary,
