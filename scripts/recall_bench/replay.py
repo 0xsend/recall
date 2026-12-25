@@ -11,7 +11,8 @@ found. Afterwards the same calls are repeated on the settled daemon to price
 them, and the estimate is reported beside the headline, never subtracted.
 
 Product floors are reported, not judged: a slow build is a result here. Losing,
-duplicating or failing to find a row, or an unanswered call, fails the run.
+duplicating or failing to find a row, work left undone, or an unanswered call, fails
+the run, after its numbers are recorded.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from .cli import Command
-from .evidence import JobEnded, JobFailed
+from .evidence import JobEnded, JobFailed, JobIncomplete
 from .idle import Observer
 from .isolation import Template
 from .load import percentile
@@ -52,6 +53,10 @@ PROBE_INTERVAL_SECONDS = 1.0
 PROBE_SECONDS_MAX = 120.0
 CHECK_WORKERS = 4
 CHECK_LIMIT = 200
+# Work still undone this long after the window is never going to be done. With embedding,
+# a session first waits ten idle minutes, and then its turn.
+DRAIN_SECONDS_MAX = 300.0
+DRAIN_EMBEDDING_SECONDS_MAX = 2400.0
 PRICE_CALLS = 20
 PRICE_IDLE_SECONDS = 20.0
 
@@ -442,7 +447,16 @@ def run(profile: Profile, plan: Plan) -> None:
         profile.phase("drain")
         while time.monotonic() < started + plan.window_seconds + plan.tail_seconds:
             window.tick()
-        profile.settle(profile.cli_json(Command.daemon_status()), daemon.exited)
+        profile.settle_seconds_max = (
+            DRAIN_EMBEDDING_SECONDS_MAX if plan.provenance.embedded else DRAIN_SECONDS_MAX
+        )
+        settled = True
+        try:
+            profile.settle(profile.cli_json(Command.daemon_status()), daemon.exited)
+        except JobIncomplete as error:
+            if error.kind != "settle_timeout":
+                raise
+            settled = False
         window.samples.append(sample(daemon.process))
         whole = summarize(window.samples)
         profile.phase("price")
@@ -452,6 +466,7 @@ def run(profile: Profile, plan: Plan) -> None:
         result.step(
             "replay",
             quiet=plan.quiet,
+            settled=settled,
             observed=plan.observed,
             mode=plan.provenance.mode,
             history_files=plan.provenance.history_files,
@@ -497,7 +512,12 @@ def run(profile: Profile, plan: Plan) -> None:
             failed_calls=failed[:20],
         )
         result.scope["replay"] = plan.provenance.model_dump()
-        if found["missing"] or found["duplicated"]:
-            raise JobFailed("loss", "an appended row is missing or duplicated in search", **found)
+        if found["missing"] or found["duplicated"] or not settled:
+            raise JobFailed(
+                "loss",
+                "an appended row is missing or duplicated, or work was left undone",
+                settled=settled,
+                **found,
+            )
         if failed or turns["generation_errors"]:
             raise JobFailed("calls", "a call failed or the daemon counted errors", failed=failed)

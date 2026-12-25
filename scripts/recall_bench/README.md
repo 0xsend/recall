@@ -417,8 +417,9 @@ Record types matter because a parser that does not know one can stop resuming th
 file and read all of it on every append. So `record` names each type its vocabulary
 does not cover, whatever the current parser knows, and a synthetic file holds the
 types its original held. An unknown payload inside a known Codex record is not
-traced. After each run, `resume` counts the touched files the build could continue
-(`with_checkpoint`) and those it met unknown records in.
+traced. After each run, `sources` counts the touched files the build could continue
+(`with_checkpoint`), those it met unknown records in, and those it left partly
+unindexed.
 
 `replay` makes synthetic transcripts of the traced sizes and kinds, which anyone
 can run. With `--private-map <private.json>` it copies this host's own bytes
@@ -463,8 +464,11 @@ A run fails if any appended message or command is not found by keyword search,
 or a synthetic one is found twice. `replay-verify` then compares the stopped
 database with a from-scratch index of the touched files by the same build, with
 the ids this checkout's parser reads from them, and, for every other file, with
-the starting index. Any row missing, extra or different fails it. A failed run
-keeps the build's `r` and `s` directories for diagnosis; remove them before the next run.
+the starting index. Any row missing, extra or different fails it, and so does work
+still undone five minutes after the window (forty with embedding). A lossy run still
+reports its numbers, with what was `lost`; the comparison goes on and fails at the
+end. Any other failure ends it and keeps the build's `r` and `s` directories for
+diagnosis; remove them before the next run.
 
 Embedding is off unless `--model-cache` names a scratch `HF_HOME` holding
 `BAAI/bge-small-en-v1.5`. Measured runs then embed at the product's own pace, with

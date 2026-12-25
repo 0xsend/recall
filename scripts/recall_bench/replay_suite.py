@@ -83,6 +83,7 @@ class Arm:
     measured: dict[str, list[dict[str, Any]]] = field(
         default_factory=lambda: {"busy": [], "quiet": []}
     )
+    lossy: list[str] = field(default_factory=list)
 
     @classmethod
     def of(cls, build: Build, work: Path) -> Arm:
@@ -114,9 +115,19 @@ def wait_for_load(limit: float | None, cancellation: Cancellation, progress: Pro
 
 
 def child(
-    job: str, arguments: list[str], tree: NewTree, label: str, cancellation: Cancellation
+    job: str,
+    arguments: list[str],
+    tree: NewTree,
+    label: str,
+    cancellation: Cancellation,
+    *,
+    loss_allowed: bool = False,
 ) -> dict[str, Any]:
-    """Run another bench job to its outcome line; stop it if this one is cancelled."""
+    """Run another bench job to its outcome line; stop it if this one is cancelled.
+
+    With `loss_allowed`, a job that failed only because rows were lost is returned:
+    its numbers are complete.
+    """
     command = [sys.executable, str(TOOL_ROOT / "scripts/bench.py"), job, *arguments]
     with ExitStack() as files:
         stdout: IO[bytes] = files.enter_context(open(tree.path / f"{label}.stdout", "xb"))
@@ -140,7 +151,8 @@ def child(
     if not lines:
         raise JobFailed("child", f"{label} printed no outcome", status=process.returncode)
     outcome = json.loads(lines[-1])
-    if outcome["outcome"] != "passed":
+    lost = outcome["outcome"] == "failed" and outcome["error"]["kind"] == "loss"
+    if outcome["outcome"] != "passed" and not (lost and loss_allowed):
         failure = JobIncomplete if outcome["outcome"] == "incomplete" else JobFailed
         raise failure("child", f"{label} did not pass", child_error=outcome.get("error"))
     return outcome
@@ -231,11 +243,15 @@ def run(
                 builds=[
                     {
                         "head": arm.identity["head"],
+                        "lossy_runs": arm.lossy,
                         **{kind: summarize(runs) for kind, runs in arm.measured.items() if runs},
                     }
                     for arm in arms
                 ],
             )
+            lossy = [label for arm in arms for label in arm.lossy]
+            if lossy:
+                raise JobFailed("loss", "a build lost or duplicated rows", runs=lossy)
         finally:
             result.end(sys.exc_info()[1])
             tree.publish(PurePosixPath("result.json"), result.to_json())
@@ -297,6 +313,7 @@ def measure(
         tree,
         f"{label}-replay",
         cancellation,
+        loss_allowed=True,
     )
     scratch = arm.work / "s"
     verified = child(
@@ -310,8 +327,12 @@ def measure(
         tree,
         f"{label}-verify-job",
         cancellation,
+        loss_allowed=True,
     )
-    # Kept on failure, for diagnosis; the next run needs the same path.
+    lost = [item["error"] for item in (replayed, verified) if item["outcome"] != "passed"]
+    if lost:
+        arm.lossy.append(label)
+    # Kept on any other failure, for diagnosis; the next run needs the same path.
     shutil.rmtree(arm.run_dir)
     shutil.rmtree(scratch)
     numbers = headline(replayed)
@@ -322,7 +343,17 @@ def measure(
         build=arm.identity["head"],
         **numbers,
         search=step(replayed, "search"),
-        resume={name: value for name, value in step(verified, "resume").items() if name != "step"},
+        sources={
+            name: value for name, value in step(verified, "sources").items() if name != "step"
+        },
+        lost=lost,
         rows={name: step(verified, name)["tables"] for name in ("scratch", "parser", "history")},
     )
-    progress({"event": "run", "label": label, "cpu_seconds": numbers["cpu_seconds"]})
+    progress(
+        {
+            "event": "run",
+            "label": label,
+            "cpu_seconds": numbers["cpu_seconds"],
+            "lost": bool(lost),
+        }
+    )

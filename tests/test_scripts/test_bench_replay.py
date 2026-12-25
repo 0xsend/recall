@@ -327,6 +327,14 @@ TOUCHED = "(SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id W
             ),
             ["history"],
         ),
+        (
+            "unindexed",
+            lambda paths: (
+                "UPDATE source_files s SET size = size + 9 WHERE session_id = "
+                f"(SELECT session_id FROM messages WHERE id = {TOUCHED.format(paths)})"
+            ),
+            ["sources"],
+        ),
     ],
 )
 def test_a_damaged_index_fails_verification(
@@ -382,4 +390,5 @@ def test_the_suite_prepares_once_then_measures_and_verifies_each_run(
     assert [step["step"] for step in line["steps"]] == ["prepare", "run", "summary"]
     [arm] = work.iterdir()
     assert [path.name for path in arm.iterdir()] == ["template"]
-    assert measured["resume"]["files"] == measured["resume"]["with_checkpoint"] > 0
+    assert measured["sources"]["files"] == measured["sources"]["with_checkpoint"] > 0
+    assert (measured["sources"]["unindexed_bytes"], measured["lost"]) == (0, [])

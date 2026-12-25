@@ -138,18 +138,27 @@ def parsed_ids(run_pool: Path, files: list[TracedFile], seed: int) -> dict[str, 
     return expected
 
 
-def resumable(databases: Databases) -> dict[str, int]:
-    """How many touched files the build can continue from their last committed record.
+def sources(databases: Databases) -> dict[str, int]:
+    """What the build holds of the touched files.
 
-    Every append to any other file makes the build read the whole file again.
+    Without a checkpoint, an append makes the build read the whole file again.
+    Unindexed bytes were on disk and observed, and the build stopped without them.
     """
-    [(files, resumed, unknown)] = databases.rows(
+    [(files, resumed, unknown, short, unindexed)] = databases.rows(
         """
         SELECT count(*), count(s.normalization_checkpoint),
-            count(*) FILTER (WHERE s.last_error = 'unsupported')
+            count(*) FILTER (WHERE s.last_error = 'unsupported'),
+            count(*) FILTER (WHERE s.committed_offset < s.size),
+            sum(greatest(s.size - s.committed_offset, 0))::BIGINT
         FROM run_db.source_files s JOIN run_touched f ON f.id = s.session_id"""
     )
-    return {"files": files, "with_checkpoint": resumed, "with_unknown_records": unknown}
+    return {
+        "files": files,
+        "with_checkpoint": resumed,
+        "with_unknown_records": unknown,
+        "with_unindexed_bytes": short,
+        "unindexed_bytes": unindexed or 0,
+    }
 
 
 def differs(comparison: dict[str, Any]) -> bool:
@@ -221,7 +230,8 @@ def run(
                     "only_run": len(stored) - len(ids & set(stored)),
                     "only_expected": len(ids - set(stored)),
                 }
-            result.step("resume", **resumable(databases))
+            held_sources = sources(databases)
+            result.step("sources", **held_sources)
             databases.connection.close()
             result.step("scratch", touched_files=len(touched), tables=scratch_rows)
             result.step("parser", tables=parsed)
@@ -235,6 +245,8 @@ def run(
                 )
                 if differs(found)
             ]
+            if held_sources["unindexed_bytes"]:
+                wrong.append("sources")
             if wrong:
                 raise JobFailed("loss", "the replayed index is not the expected one", wrong=wrong)
         finally:

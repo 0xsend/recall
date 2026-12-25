@@ -632,6 +632,7 @@ class Profile:
         self.witnesses: dict[int, Witness] = {}
         # A first index of a whole history reports its catalog incomplete for longer.
         self.catalog_seconds_max = RECOVERY_SECONDS
+        self.settle_seconds_max: float = args.settle_timeout
 
     def phase(self, name: str) -> None:
         self.progress({"event": "phase", "phase": name})
@@ -1221,8 +1222,10 @@ class Profile:
         if exited():
             raise JobFailed("daemon_exited", f"the daemon exited during {phase}")
         self.supervisor.check()
-        if time.monotonic() - started > self.args.settle_timeout:
-            raise JobIncomplete("settle_timeout", f"{phase} did not finish within --settle-timeout")
+        if time.monotonic() - started > self.settle_seconds_max:
+            raise JobIncomplete(
+                "settle_timeout", f"{phase} did not finish within {self.settle_seconds_max:.0f} s"
+            )
 
     def settle(
         self, status: dict[str, object], exited: Callable[[], bool]
