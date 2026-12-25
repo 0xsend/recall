@@ -31,6 +31,7 @@ from watchdog.utils import platform as watchdog_platform
 from recall.core.config import AppConfig, ContextConfig
 from recall.core.failure_observation import FailureObserver
 from recall.core.models import ParseResult, Session
+from recall.core.source_path import SourcePath
 from recall.core.transcripts import (
     require_transcript_path,
     transcript_file,
@@ -51,15 +52,13 @@ from recall.parsers.discovery import (
 )
 from recall.services.indexer import (
     ContextRun,
-    DiscoveredSessionPath,
     SessionContextStats,
     SessionWriteSnapshot,
-    _load_session_state,
     _load_session_write_snapshot,
     _normalize_session_identity,
+    _path_is_indexed,
     _prepare_context_run,
     _require_committable_capture,
-    _resolve_parse_offset,
     _write_parsed_session,
 )
 from recall.services.live_events import live_path_key
@@ -1399,39 +1398,14 @@ def _index_single_session(
 
     if prepared_result is None:
         path = transcript_identity(path)
+        # Only a checkpoint proven against the catalog may resume a suffix, and
+        # this caller holds none.
+        parse_result = parser.parse(path, offset=0)
+        _normalize_session_identity(conn, parse_result.session)
     else:
         require_transcript_path(path)
         if prepared_result.session.source_path != str(path):
             raise RuntimeError("prepared capture belongs to a different transcript path")
-    stat = transcript_file(path).stat()
-    discovered = DiscoveredSessionPath(
-        parser=parser,
-        path=path,
-        resolved_path=str(path),
-        file_mtime=stat.st_mtime,
-        file_size=stat.st_size,
-    )
-
-    # Load existing state for this single session (not all sessions)
-    try:
-        state = lease.call(
-            "watch:load_session_state", lambda active: _load_session_state(active, discovered.key)
-        )
-    except Exception as error:
-        if lease.observe(error, "watch:load_session_state"):
-            raise
-        state = None
-    if prepared_result is None:
-        parse_offset = _resolve_parse_offset(state, discovered)
-        msg_base = state.message_count if state and parse_offset > 0 else 0
-        orphan_base = state.orphan_tool_count if state and parse_offset > 0 else 0
-        parse_result = parser.parse(
-            path,
-            offset=parse_offset,
-            message_idx_base=msg_base,
-            orphan_tool_call_idx_base=orphan_base,
-        )
-    else:
         # The coordinator captured complete raw input before taking the writer,
         # and already decided between the whole source and a suffix it verified
         # against the committed prefix. Re-deciding here would discard that
@@ -1457,15 +1431,15 @@ def _index_single_session(
             )
             require_transcript_path(path)
             parse_result = parser.parse(path, offset=0)
+            _normalize_session_identity(conn, parse_result.session)
     session = parse_result.session
 
     # A watch write is the same destructive full-normalization boundary
     # as a batch index. Do not let a torn/malformed/unsupported captured
     # result replace valid history; the next event or reconciliation
-    # pass retries it.
-    _normalize_session_identity(conn, session)
-    has_history = (
-        state is not None
+    # pass retries it. A suffix extends proven history, so only a full parse asks.
+    has_history = parse_result.is_full_parse and (
+        _path_is_indexed(conn, SourcePath(parser.source.value, str(path)))
         or conn.execute("SELECT 1 FROM sessions WHERE id = ?", [session.id]).fetchone() is not None
     )
     snapshot = (

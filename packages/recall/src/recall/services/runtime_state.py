@@ -369,4 +369,7 @@ def clear_fatal_memory_columns(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def _ensure_runtime_state_row(conn: duckdb.DuckDBPyConnection) -> None:
-    conn.execute("INSERT OR IGNORE INTO runtime_state (singleton) VALUES (TRUE)")
+    # Every commit asks. On a stored row the insert changes nothing, and planning
+    # its conflict check costs about 50 times this read.
+    if conn.execute("SELECT 1 FROM runtime_state WHERE singleton").fetchone() is None:
+        conn.execute("INSERT OR IGNORE INTO runtime_state (singleton) VALUES (TRUE)")

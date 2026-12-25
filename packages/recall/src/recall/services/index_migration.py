@@ -164,6 +164,11 @@ def migration_status(conn: duckdb.DuckDBPyConnection) -> IndexMigrationStatus:
     )
 
 
+def migration_running(conn: duckdb.DuckDBPyConnection) -> bool:
+    """Whether captured sources still owe a reparse; `migration_status` has the detail."""
+    return _job(conn)["phase"] == "running"
+
+
 def captured_keys(conn: duckdb.DuckDBPyConnection) -> tuple[str, ...]:
     rows = conn.execute(
         "SELECT source_key FROM index_migration_scope ORDER BY source_key"

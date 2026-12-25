@@ -221,7 +221,7 @@ def test_raw_global_producer_failure_records_its_outcome_once(
         if cancelled
         else ValueError("raw producer failed")
     )
-    original = index_migration.migration_status
+    original = index_migration.migration_running
     failures = 0
 
     def fail_once(conn):
@@ -231,7 +231,7 @@ def test_raw_global_producer_failure_records_its_outcome_once(
             raise origin
         return original(conn)
 
-    monkeypatch.setattr(index_migration, "migration_status", fail_once)
+    monkeypatch.setattr(index_migration, "migration_running", fail_once)
 
     async def scenario():
         try:
@@ -405,7 +405,7 @@ def test_raw_reporting_failure_keeps_original_and_never_retries(
         diagnostic_attempts += 1
         raise OSError("outcome diagnostic unavailable")
 
-    monkeypatch.setattr(index_migration, "migration_status", producer_failed)
+    monkeypatch.setattr(index_migration, "migration_running", producer_failed)
     monkeypatch.setattr(coordinator, "record_completion_on", unavailable)
     if diagnostics:
         monkeypatch.setattr(run_completion.logger, "error", diagnostic_unavailable)

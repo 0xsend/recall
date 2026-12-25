@@ -1324,11 +1324,13 @@ def _commit_raw_content(
     from recall.db.source_files import source_key as catalog_key
     from recall.services.index_migration import (
         mark_captured_complete_in_tx,
-        migration_status,
+        migration_running,
         require_original_backup,
     )
 
-    if migration_status(conn).phase == "running":
+    # A migration starts and completes in writer turns of its own, never inside this one.
+    migrating = migration_running(conn)
+    if migrating:
         require_original_backup(conn, config)
     catalog = SourceCatalog(conn, clock=time.time)
     committed = 0
@@ -1396,7 +1398,8 @@ def _commit_raw_content(
                 # not seen a later change. An older verified generation can commit
                 # while later appends remain pending; observations never move back.
                 # Prefix validation below still rejects growth plus a prefix edit.
-                current = observe_path(capture.parser, capture.observed, conn=conn)
+                if current.missing or current.signature != capture.observed[2]:
+                    current = observe_path(capture.parser, capture.observed, conn=conn)
                 if capture.read_observed:
                     item = current
             if capture.error is not None or capture.result is None:
@@ -1468,7 +1471,7 @@ def _commit_raw_content(
                             {**details, "parser_revision": revision},
                             expected_generation=source.desired_generation,
                         )
-                if result.reached_end and migration_status(conn).phase == "running":
+                if result.reached_end and migrating:
                     mark_captured_complete_in_tx(
                         conn, catalog_key(source.source, source.source_path)
                     )
