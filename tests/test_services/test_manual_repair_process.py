@@ -1,6 +1,9 @@
 """A dead manual actor leaves a held source or a verifiable installed receipt."""
 
+import shutil
 import signal
+import tempfile
+from functools import cache
 from pathlib import Path
 
 import duckdb
@@ -11,6 +14,7 @@ from tests.test_services.test_repair_process import (
     _assert_content,
     _child,
     _diagnostic_copy,
+    _environment,
     _file_hashes,
     _fixture,
 )
@@ -51,6 +55,30 @@ _VECTORS = tuple(
 )
 
 
+_PENDING = "SELECT kind,id,op,queued_at FROM fts_sidecar_pending ORDER BY ALL"
+
+
+@cache
+def _interrupted_repair(backend: str, probe: bool) -> tuple[Path, list[tuple[object, ...]]]:
+    """Kill an automatic repair between its drop and create once; tests only copy the result.
+
+    Returns the interrupted directory and the keyword rows that were pending at the kill.
+    """
+    root = Path(tempfile.mkdtemp(prefix="interrupted-repair-"))
+    database, _, environment = _fixture(root, probe)
+    config = root / "config.toml"
+    config.write_text(config.read_text() + f'\n[fts]\nbackend="{backend}"\n')
+    with duckdb.connect(str(database)) as seed:
+        seed.execute(
+            "INSERT INTO fts_sidecar_pending(kind,id,op) VALUES "
+            "('message','outside','delete'),('message','outside','delete')"
+        )
+        pending = seed.execute(_PENDING).fetchall()
+    interrupted = _child(environment, "repair", "after_drop:main.witness", "kill")
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr
+    return root, pending
+
+
 @pytest.mark.parametrize("backend,operation,stage", _VECTORS)
 @pytest.mark.parametrize(
     "probe", [pytest.param(False, id="index_trigger"), pytest.param(True, id="probe_trigger")]
@@ -60,19 +88,11 @@ _VECTORS = tuple(
 def test_manual_native_process_boundaries(
     tmp_path: Path, backend: str, operation: str, stage: str, probe: bool, fault: str, refusal: bool
 ) -> None:
-    database, data, environment = _fixture(tmp_path, probe)
-    config = Path(environment["RECALL_CONFIG_PATH"])
-    config.write_text(config.read_text() + f'\n[fts]\nbackend="{backend}"\n')
-    with duckdb.connect(str(database)) as seed:
-        seed.execute(
-            "INSERT INTO fts_sidecar_pending(kind,id,op) VALUES "
-            "('message','outside','delete'),('message','outside','delete')"
-        )
-        pending = seed.execute(
-            "SELECT kind,id,op,queued_at FROM fts_sidecar_pending ORDER BY ALL"
-        ).fetchall()
-    interrupted = _child(environment, "repair", "after_drop:main.witness", "kill")
-    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr
+    template, pending = _interrupted_repair(backend, probe)
+    shutil.copytree(template, tmp_path, dirs_exist_ok=True)
+    data = tmp_path / "data"
+    database = data / "recall.duckdb"
+    environment = _environment(tmp_path)
     if refusal:
         (data / "daemon-refused").write_text("retained manual hold")
     origin = (data / "daemon-failure.json").read_bytes()
@@ -98,12 +118,7 @@ def test_manual_native_process_boundaries(
         if row.phase == "running":
             assert not row.success_since_attempt and not row.success_since_failure
             assert row.release_certificate is None
-            assert (
-                fresh.execute(
-                    "SELECT kind,id,op,queued_at FROM fts_sidecar_pending ORDER BY ALL"
-                ).fetchall()
-                == pending
-            )
+            assert fresh.execute(_PENDING).fetchall() == pending
         else:
             assert row.release_certificate is not None
             assert fresh.execute("SELECT count(*) FROM fts_sidecar_pending").fetchone() == (0,)
