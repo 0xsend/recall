@@ -170,6 +170,8 @@ def headline(outcome: dict[str, Any]) -> dict[str, Any]:
     latencies = replay["latency_seconds"]
     return {
         "cpu_seconds": whole["cpu_seconds"],
+        "work_yardsticks": replay["work_yardsticks"],
+        "load1_mean": replay["load1_mean"],
         "warmup_cpu_percent": replay["warmup"]["cpu_percent"],
         "window_cpu_seconds": replay["window"]["cpu_seconds"],
         "measured_seconds": whole["seconds"],
@@ -185,18 +187,21 @@ def headline(outcome: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize(runs: list[dict[str, Any]]) -> dict[str, object]:
-    cpu = [run["cpu_seconds"] for run in runs]
-    middle = statistics.median(cpu)
-    return {
-        "runs": len(runs),
-        "cpu_seconds_median": middle,
-        "cpu_seconds_worst": max(cpu),
-        "cpu_seconds_range": max(cpu) - min(cpu),
-        # Two builds closer than the range of one build's own runs are not told apart.
-        "smallest_visible_difference_percent": 100 * (max(cpu) - min(cpu)) / middle
-        if len(cpu) >= 3
-        else None,
-    }
+    found: dict[str, object] = {"runs": len(runs)}
+    for name in ("cpu_seconds", "work_yardsticks"):
+        values = [run[name] for run in runs]
+        middle = statistics.median(values)
+        found[name] = {
+            "median": middle,
+            "worst": max(values),
+            "range": max(values) - min(values),
+            # Two builds closer than the range of one build's own runs are not told apart.
+            "smallest_visible_difference_percent": 100 * (max(values) - min(values)) / middle
+            if len(values) >= 3
+            else None,
+        }
+    found["load1_mean"] = [run["load1_mean"] for run in runs]
+    return found
 
 
 def run(
@@ -230,7 +235,12 @@ def run(
         model = ["--model-cache", args.model_cache] if args.model_cache else []
         try:
             turns = ["busy"] * args.runs + ["quiet"] * args.quiet_runs
-            planned = [(kind, arm) for kind in turns for arm in arms]
+            # A different build opens each round, so none always meets the same hour.
+            planned = [
+                (kind, arms[(place + turn) % len(arms)])
+                for turn, kind in enumerate(turns)
+                for place in range(len(arms))
+            ]
             for number, (kind, arm) in enumerate(planned, 1):
                 if not arm.template.exists():
                     wait_for_load(args.load5_max, cancellation, progress)

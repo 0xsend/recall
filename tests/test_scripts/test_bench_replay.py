@@ -275,6 +275,7 @@ def test_a_replay_reports_its_cost_and_finds_every_append(replayed: Replayed) ->
     assert (steps["search"]["missing"], steps["search"]["duplicated"]) == (0, 0)
     measured = steps["replay"]
     assert measured["whole"]["cpu_seconds"] >= measured["window"]["cpu_seconds"] > 0
+    assert measured["work_yardsticks"] > 0
     assert measured["freshness_seconds"]["count"] == 12
     assert {kind for kind, seen in measured["latency_seconds"].items() if seen["count"]} == {
         "search",

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import os
 import queue
+import statistics
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -35,7 +36,7 @@ from .idle import Observer
 from .isolation import Template
 from .load import percentile
 from .replay_prepare import Provenance, library
-from .samplers import Sample, host_load, sample, summarize
+from .samplers import Sample, Yardstick, host_load, sample, summarize, yardsticks
 from .trace import Read
 from .transcripts import Library, Witness, location
 
@@ -274,9 +275,17 @@ class Window:
     due: list[Due]
     plan: Plan
     samples: list[Sample] = field(default_factory=list)
+    yardstick: Yardstick = field(default_factory=Yardstick)
+    yardstick_seconds: list[float] = field(default_factory=list)
+    loads: list[float] = field(default_factory=list)
     probes: list[Found] = field(default_factory=list)
     late_seconds_max: float = 0.0
     done: threading.Event = field(default_factory=threading.Event)
+
+    def take(self) -> None:
+        self.samples.append(sample(self.daemon.process))
+        self.yardstick_seconds.append(self.yardstick.cpu_seconds())
+        self.loads.append(os.getloadavg()[0])
 
     def run(self) -> float:
         """Return the monotonic time the window opened."""
@@ -329,7 +338,7 @@ class Window:
             if self.daemon.exited():
                 raise JobFailed("daemon_exited", "the daemon exited during the window")
             self.profile.supervisor.check()
-            self.samples.append(sample(self.daemon.process))
+            self.take()
         self.profile.supervisor.wait_quietly(seconds, self.profile.deadline)
 
     def _reads(self, started: float) -> None:
@@ -438,10 +447,11 @@ def run(profile: Profile, plan: Plan) -> None:
         profile.supervisor.wait_quietly(plan.warmup_seconds, profile.deadline)
         profile.phase("window")
         load_before = host_load()
-        window = Window(profile, daemon, clients, due, plan, [sample(daemon.process)])
+        window = Window(profile, daemon, clients, due, plan)
+        window.take()
         warmup = summarize([booted, *window.samples])
         started = window.run()
-        window.samples.append(sample(daemon.process))
+        window.take()
         in_window = list(window.samples)
         window_calls = {kind: clients.calls(kind) for kind in ("status", "search", "live", "list")}
         profile.phase("drain")
@@ -457,7 +467,7 @@ def run(profile: Profile, plan: Plan) -> None:
             if error.kind != "settle_timeout":
                 raise
             settled = False
-        window.samples.append(sample(daemon.process))
+        window.take()
         whole = summarize(window.samples)
         profile.phase("price")
         costs = price(profile, daemon, clients.new(), due)
@@ -475,6 +485,9 @@ def run(profile: Profile, plan: Plan) -> None:
             warmup=warmup,
             window=summarize(in_window),
             whole=whole,
+            work_yardsticks=yardsticks(window.samples, window.yardstick_seconds),
+            yardstick_seconds=spread(window.yardstick_seconds),
+            load1_mean=statistics.fmean(window.loads),
             observer={
                 **costs,
                 "probe_searches": searches,

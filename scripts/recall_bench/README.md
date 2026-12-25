@@ -429,7 +429,8 @@ Before its first run, each build indexes the starting files itself (`--history-f
 quiet ones, plus every file the window appends to) and keeps the result as
 `<work>/<commit>/template`. Its later runs start from that index, so no run includes
 one build catching up on another's. With several `--build` options the builds take
-turns, so a change in the host's other work falls on all of them. Session ids depend
+turns, and a different one opens each round, so a change in the host's other work
+falls on all of them. Session ids depend
 on absolute paths, so a build reuses `<work>/<commit>/r`, and runs go one at a time.
 Use a new work directory to change the trace, mode, history size or embedding.
 
@@ -444,7 +445,13 @@ time compression. The `summary` step gives each kind of window its median, worst
 and range. `cpu_seconds` runs from the window's first instant until everything is
 settled, at least `--tail` seconds after it, so deferred work still counts. Two
 builds closer than `smallest_visible_difference_percent` are not told apart.
-Compare CPU, not elapsed time, on a shared host; each run records the host load.
+Compare CPU, not elapsed time.
+
+CPU-seconds still rise with other work on the host: runs of one build have differed by
+more than two releases did. `work_yardsticks` is the same CPU counted in units of a
+small fixed job that the bench times every second, so a slower core raises both and
+mostly cancels. Compare it as well as `cpu_seconds`, between runs on one host only, and
+prefer pairs with a similar `load1_mean`.
 
 The bench's own calls cost the daemon CPU: one status a minute, and for up to 40
 appends one keyword search a second until the append is found. The run prices
