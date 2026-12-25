@@ -28,8 +28,10 @@ import pytest
 from recall import _native
 
 from scripts.recall_bench import load
+from scripts.recall_bench.catalog import RECOVERY_SECONDS
 from scripts.recall_bench.daemon import Profile
 from scripts.recall_bench.evidence import JobFailed, Result
+from scripts.recall_bench.isolation import SOURCES
 from scripts.recall_bench.load import (
     Appended,
     Call,
@@ -152,10 +154,7 @@ def independent_counts(run: Path, scratch: Path) -> dict[str, int]:
     data.mkdir()
     config = scratch / "config.toml"
     config.write_text(
-        "".join(
-            f'[sources.{source}]\nroots = ["{roots / source}"]\n'
-            for source in ("claude_code", "codex", "pi_agent", "grok", "kimi_code")
-        )
+        "".join(f'[sources.{source}]\nroots = ["{roots / source}"]\n' for source in SOURCES)
     )
     script = textwrap.dedent(
         """
@@ -406,7 +405,12 @@ def test_a_writer_turn_over_five_seconds_fails_the_run(slow_run: Finished) -> No
 def test_settle_distinguishes_new_failures_from_historical_status(
     initial_failure: str | None, observed_failure: str | None, new_failure: bool
 ) -> None:
-    profile = Mock(spec=Profile, supervisor=Mock(), deadline=Mock())
+    profile = Mock(
+        spec=Profile,
+        supervisor=Mock(),
+        deadline=Mock(),
+        catalog_seconds_max=RECOVERY_SECONDS,
+    )
     ready: dict[str, object] = {
         "runtime_status": {"last_failure_at": initial_failure},
         "reconciliation": {

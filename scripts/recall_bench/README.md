@@ -387,6 +387,107 @@ ONNX and MLX qualifications and the full fixed-query retrieval controls; #139
 needs the affected populated MLX database at 2GB plus a matched 4GB control.
 CUDA and native GPU-kernel utilization remain outside this profile's claims.
 
+## Recorded workload replay
+
+`replay` answers one question: how much daemon CPU does a build spend on a real
+day's work? It records a host's transcript appends as counts, makes the same
+appends at the same speed against an isolated daemon, and checks that nothing
+was lost. It is the before-and-after instrument for performance work.
+
+```text
+bench record --source-root claude_code=<dir> --source-root codex=<dir> \
+  --start 2026-01-01T07:00:00Z --window 1800 \
+  [--diagnostics <data-dir>/diagnostics.jsonl] --output <new-directory>
+
+bench replay --trace <trace.json> --build <checkout> \
+  [--build <another-checkout>] [--model-cache <scratch HF_HOME>] \
+  --work <existing-short-directory> --output <new-evidence-directory> \
+  --history-files 400 --runs 3 --quiet-runs 1 [--load5-max 50]
+```
+
+`record` only reads. `trace.json` holds, per file, an opaque number, its source,
+starting size, age, and the time and record sizes of each append, plus the host's
+read rates. Its schema admits only numbers, fixed vocabularies and the `type` of
+records outside them, held to a short lower-case identifier, so it cannot hold text,
+a session name or a path. `private.json` maps the numbers back to paths; it
+never leaves the host. Append times are the records' own timestamps. Grok, Kimi
+and Antigravity files are counted under `excluded` and are not replayed.
+
+Record types matter because a parser that does not know one can stop resuming the
+file and read all of it on every append. So `record` names each type its vocabulary
+does not cover, whatever the current parser knows, and a synthetic file holds the
+types its original held. An unknown payload inside a known Codex record is not
+traced. After each run, `sources` counts the touched files the build could continue
+(`with_checkpoint`), those it met unknown records in, and those it left partly
+unindexed.
+
+`replay` makes synthetic transcripts of the traced sizes and kinds, which anyone
+can run. With `--private-map <private.json>` it copies this host's own bytes
+instead; its work directory then holds private text.
+
+Before its first run, each build indexes the starting files itself (`--history-files`
+quiet ones, plus every file the window appends to) and keeps the result as
+`<work>/<commit>/template`. Its later runs start from that index, so no run includes
+one build catching up on another's. With several `--build` options the builds take
+turns, and a different one opens each round, so a change in the host's other work
+falls on all of them. Session ids depend
+on absolute paths, so a build reuses `<work>/<commit>/r`, and runs go one at a time.
+Use a new work directory to change the trace, mode, history size or embedding.
+
+A window opens only once the daemon has caught up: its catalog scan is complete, no
+source is pending or noticed, catch-up is over and nothing waits for embedding. The
+`--warmup` seconds after that are not measured; `warmup_cpu_percent` shows whether
+the daemon was really idle in them.
+
+Reads are spaced evenly at the traced rate; a kind the host makes less than once in
+two windows is left out. Appends run at real speed because coalescing depends on real time; there is no
+time compression. The `summary` step gives each kind of window its median, worst
+and range. `cpu_seconds` runs from the window's first instant until everything is
+settled, at least `--tail` seconds after it, so deferred work still counts. Two
+builds closer than `smallest_visible_difference_percent` are not told apart.
+Compare CPU, not elapsed time.
+
+CPU-seconds still rise with other work on the host: runs of one build have differed by
+more than two releases did. `work_yardsticks` is the same CPU counted in units of a
+small fixed job that the bench times every second, so a slower core raises both and
+mostly cancels. Compare it as well as `cpu_seconds`, between runs on one host only, and
+prefer pairs with a similar `load1_mean`.
+
+The bench's own calls cost the daemon CPU: one status a minute, and for up to 40
+appends one keyword search a second until the append is found. The run prices
+those calls afterwards and reports `observer_cpu_seconds_estimate` beside the
+headline without subtracting it. Freshness is therefore accurate to about a
+second. Product floors are reported, not judged.
+
+Those calls cost about 2 CPU-seconds in a 30-minute window. When a build's total is
+of that order, take its CPU from runs with `--unobserved`, which makes only the
+trace's own reads, and its freshness and latency from separate observed runs. Compare
+builds only in the same mode.
+
+`--load5-max` holds each preparation and run back until the host's 5-minute load is
+below the limit.
+
+A run fails if any appended message or command is not found by keyword search,
+or a synthetic one is found twice. `replay-verify` then compares the stopped
+database with a from-scratch index of the touched files by the same build, with
+the ids this checkout's parser reads from them, and, for every other file, with
+the starting index. Any row missing, extra or different fails it, and so does work
+still undone five minutes after the window (forty with embedding). A lossy run still
+reports its numbers, with what was `lost`; the comparison goes on and fails at the
+end. Any other failure ends it and keeps the build's `r` and `s` directories for
+diagnosis; remove them before the next run.
+
+Embedding is off unless `--model-cache` names a scratch `HF_HOME` holding
+`BAAI/bge-small-en-v1.5`. Measured runs then embed at the product's own pace, with
+template context, batches of 64 and the host-load limit out of the way, so every run
+does the same work. A session is embedded once it has been idle for ten minutes, and
+the measurement ends only when nothing is pending, so these windows last longer:
+compare them only with each other. Preparation embeds the whole starting index without
+pauses, which takes about 0.1 CPU-seconds a row with ONNX. Verification does not
+compare vectors. The jobs
+`replay-prepare`, `daemon-run --profile replay` and `replay-verify` can also be
+run one by one.
+
 ## Conditioned idle CPU
 
 ```text

@@ -546,7 +546,14 @@ def validate_admission_paths(paths: object, root: Path) -> dict[str, object]:
         "duckdb_temp_dir": str(root / "spill"),
         "sources": {
             name: [str(root / "pool" / name)]
-            for name in ("claude_code", "codex", "pi_agent", "grok", "kimi_code")
+            for name in (
+                "claude_code",
+                "codex",
+                "pi_agent",
+                "grok",
+                "kimi_code",
+                "antigravity_cli",
+            )
         },
         "scheduler": "auto",
         "mode": "watch",
@@ -848,6 +855,7 @@ def main() -> int:
     parser.add_argument("--usage-log", type=Path, required=True)
     parser.add_argument("--ungated", action="store_true")
     parser.add_argument("--scheduling-trace", action="store_true")
+    parser.add_argument("--without-model-observer", action="store_true")
     parser.add_argument("mode", choices=("check", "preflight", "daemon", "cli", "admission"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -898,7 +906,7 @@ def main() -> int:
     sys.argv = [str(Path(sys.executable).with_name("recall")), *argv]
     if args.mode == "daemon":
         config = importlib.import_module("recall.core.config").AppConfig.load()
-        if config.daemon.embed:
+        if config.daemon.embed and not args.without_model_observer:
             observer = runpy.run_path(str(Path(__file__).with_name("embedding_trace.py")))
             backend = config.embedding.backend
             if backend not in ("onnx", "mlx"):

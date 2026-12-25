@@ -1,11 +1,19 @@
-"""CPU, memory and I/O of one owned process, sampled with psutil on every platform."""
+"""CPU, memory and I/O of one owned process, sampled with psutil on every platform.
+
+A CPU-second does less work on a busy host: hardware threads share a core, and its
+clock drops. `Yardstick` prices a fixed piece of work beside each sample, so CPU can
+also be given as an amount of work that a neighbour's load changes far less.
+"""
 
 from __future__ import annotations
 
+import json
 import os
+import random
 import sys
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 
 import psutil
 
@@ -44,6 +52,30 @@ def sample(process: psutil.Process) -> Sample:
                 "write_chars": counters.write_chars,
             }
     return Sample(time.monotonic(), times.user + times.system, rss, threads, io)
+
+
+class Yardstick:
+    """A fixed piece of parsing and sorting, about 5 ms of CPU on a current core."""
+
+    def __init__(self) -> None:
+        rng = random.Random("recall-bench-yardstick")
+        rows = [{"id": rng.random(), "text": f"{rng.getrandbits(256):x}"} for _ in range(9000)]
+        self._text = json.dumps(rows)
+
+    def cpu_seconds(self) -> float:
+        """What the work costs this thread now."""
+        started = time.thread_time()
+        sorted(row["text"] for row in json.loads(self._text))
+        return time.thread_time() - started
+
+
+def yardsticks(samples: list[Sample], costs: list[float]) -> float:
+    """The process's CPU between samples, in units of the work priced beside each."""
+    assert len(samples) == len(costs), "every sample has its own price"
+    return sum(
+        (after.cpu_seconds - before.cpu_seconds) / cost
+        for (before, after), cost in zip(pairwise(samples), costs[1:], strict=True)
+    )
 
 
 def summarize(samples: list[Sample]) -> dict[str, object]:

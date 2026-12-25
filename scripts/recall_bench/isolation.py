@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
+from recall.core.types import Source
+
 from .evidence import TOOL_ROOT
 from .fs import (
     ALIAS_REASON,
@@ -57,7 +59,9 @@ ACCOUNT_TREES = (
     ".config/systemd/user",
 )
 XDG_HOMES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
-SOURCES = ("claude_code", "codex", "pi_agent", "grok", "kimi_code")
+# Every source the product discovers: one left out would fall back to its parser's
+# default roots, which are the account's own transcripts.
+SOURCES = tuple(source.value for source in Source)
 WRITE_ROOTS_VARIABLE = "BENCH_WRITE_ROOTS"
 WRITE_ROOTS_MAX = 4
 
@@ -69,8 +73,9 @@ USAGE_LOG_NAME = "usage.jsonl"
 CONFIG_NAME = "config.toml"
 SOCKET_NAME = "recall.sock"
 BIN_DIR = "bin"
+HOME_DIR = "home"
 CANARY_DIR = "canary"
-RUN_DIRECTORIES = ("tmp", "spill", "hf", BIN_DIR, CANARY_DIR)
+RUN_DIRECTORIES = ("tmp", "spill", "hf", HOME_DIR, BIN_DIR, CANARY_DIR)
 ATTEMPTS_NAME = "bench-attempts.jsonl"
 CANARY_LOG_NAME = "bench-canary.log"
 EMPTY_USAGE_NAME = "bench-empty-usage.jsonl"
@@ -104,7 +109,7 @@ SHEBANG_BYTES = 4096
 INTERPRETER_HOPS_MAX = 16
 MOUNTINFO = Path("/proc/self/mountinfo")
 SYSTEM_PATH = "/usr/bin:/bin"
-INHERITED_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE")
+INHERITED_ENVIRONMENT = ("USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE")
 
 
 def _plain_absolute(argument: str, raw: str | Path) -> Path:
@@ -777,6 +782,20 @@ class ContextMode(StrEnum):
     LLM_CODEX = "llm-codex"
 
 
+# Above any load a host reaches.
+LOAD_THRESHOLD = 1000.0
+
+
+class ReplayEmbedding(StrEnum):
+    """How a replay's daemon embeds."""
+
+    OFF = "off"
+    # The product's own pacing, so its cost is the cost people pay.
+    PRODUCT = "product"
+    # Without pauses, to embed a whole starting index before any measurement.
+    DRAIN = "drain"
+
+
 @dataclass(frozen=True)
 class RunDir:
     """A fresh isolated environment, optionally holding a verified template clone.
@@ -804,6 +823,7 @@ class RunDir:
     model_timeout: int = 10
     enrichment: bool = False
     context_mode: ContextMode = ContextMode.OFF
+    replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF
 
     @classmethod
     def create(
@@ -824,6 +844,7 @@ class RunDir:
         enrichment: bool = False,
         idle_model_cache: str | None = None,
         context_mode: ContextMode = ContextMode.OFF,
+        replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
     ) -> RunDir:
         return cls._create(
             roots,
@@ -841,6 +862,7 @@ class RunDir:
             enrichment,
             idle_model_cache,
             context_mode,
+            replay_embedding,
         )
 
     @classmethod
@@ -851,9 +873,22 @@ class RunDir:
         raw: str | Path,
         build: Build,
         cancellation: Cancellation,
+        *,
+        model_cache: Path | None = None,
+        replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
     ) -> RunDir:
-        """An isolated environment for build inspection, with no template bytes."""
-        return cls._create(roots, argument, raw, None, build, UsageLog.EMPTY, cancellation)
+        """An isolated environment with no template bytes."""
+        return cls._create(
+            roots,
+            argument,
+            raw,
+            None,
+            build,
+            UsageLog.EMPTY,
+            cancellation,
+            model_cache=model_cache,
+            replay_embedding=replay_embedding,
+        )
 
     @classmethod
     def _create(
@@ -873,6 +908,7 @@ class RunDir:
         enrichment: bool = False,
         idle_model_cache: str | None = None,
         context_mode: ContextMode = ContextMode.OFF,
+        replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
     ) -> RunDir:
         if usage == UsageLog.TEMPLATE and (
             template is None
@@ -960,6 +996,7 @@ class RunDir:
                         model_timeout,
                         enrichment,
                         context_mode,
+                        replay_embedding,
                     ).encode(),
                 )
                 tree.commit(cancellation)
@@ -978,6 +1015,7 @@ class RunDir:
                     model_timeout,
                     enrichment,
                     context_mode,
+                    replay_embedding,
                 )
 
     @property
@@ -1009,11 +1047,16 @@ class RunDir:
             self.model_timeout,
             self.enrichment,
             self.context_mode,
+            self.replay_embedding,
         )
 
     def launcher_argv(self, build: Build, mode: str) -> list[str]:
         """The build's interpreter running the guarded launcher in `mode`, gated on stdin."""
-        return _launcher_argv(self.path, self.usage, build, mode, gated=True)
+        argv = _launcher_argv(self.path, self.usage, build, mode, gated=True)
+        if self.replay_embedding != ReplayEmbedding.OFF:
+            # The model observer samples ten times a second: CPU a replay must not count.
+            argv.insert(-1, "--without-model-observer")
+        return argv
 
     @contextmanager
     def held(self) -> Generator[Directory, None, None]:
@@ -1115,6 +1158,7 @@ def _config_text(
     model_timeout: int = 10,
     enrichment: bool = False,
     context_mode: ContextMode = ContextMode.OFF,
+    replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
 ) -> str:
     """Pin every source root and the spill directory inside the run.
 
@@ -1128,7 +1172,18 @@ def _config_text(
     """
     assert embedding or context_mode == ContextMode.OFF, "context needs embedding"
     spill = _toml_string(path / "spill")
-    lines = ["[daemon]", 'mode = "watch"', f"embed = {str(embedding or enrichment).lower()}", ""]
+    replayed = replay_embedding != ReplayEmbedding.OFF
+    embeds = embedding or enrichment or replayed
+    lines = ["[daemon]", 'mode = "watch"', f"embed = {str(embeds).lower()}", ""]
+    if replayed:
+        # The product puts embedding off on a busy host. A replay must embed whatever
+        # else the host is doing, or two runs would do different work.
+        lines += [
+            f"load_threshold = {LOAD_THRESHOLD}",
+            "battery_threshold = 1",
+        ]
+    if replay_embedding == ReplayEmbedding.DRAIN:
+        lines += ["embed_interval = 1", "embed_backoff = 1", "embed_idle_session = 1", ""]
     if embedding or enrichment:
         lines += [
             "embed_interval = 1",
@@ -1156,6 +1211,17 @@ def _config_text(
             ),
             "[embedding.context]",
             f"mode = {json.dumps(context_mode.value if embedding else ContextMode.TEMPLATE.value)}",
+            "",
+        ]
+    if replayed:
+        # The product's default batch grows with the host's memory; a fixed one compares.
+        lines += [
+            "[embedding]",
+            f"backend = {json.dumps('mlx' if sys.platform == 'darwin' else 'onnx')}",
+            'model = "BAAI/bge-small-en-v1.5"',
+            "batch_size = 64",
+            "[embedding.context]",
+            f"mode = {json.dumps(ContextMode.TEMPLATE.value)}",
             "",
         ]
     for source in SOURCES:
@@ -1354,20 +1420,19 @@ def child_environment(
 def _environment(build: Build, path: Path, environ: Mapping[str, str]) -> dict[str, str]:
     """Every `RECALL_*` path, `TMPDIR` and `HF_HOME` inside the run directory.
 
-    HOME stays the real account home because the build's resolvers require
-    one. PATH starts with the run's guarded `recall` wrapper and its
+    HOME is an empty directory of the run, so a location the build derives
+    from it is never the account's own. PATH starts with the run's guarded `recall` wrapper and its
     service-manager canaries, then the build's virtualenv, then the fixed
     system path, so a service manager or recall found by name is always the
     run's own. The service-manager variables are absent, so `systemctl
     --user` cannot reach the account's manager.
     """
-    if not environ.get("HOME"):
-        raise Refused("HOME", "", "a recall child needs HOME")
     env = {name: environ[name] for name in INHERITED_ENVIRONMENT if environ.get(name)}
     env.update(_recall_paths(path))
     env.update(
         {
             "PATH": f"{path / BIN_DIR}:{path / CANARY_DIR}:{build.bin}:{SYSTEM_PATH}",
+            "HOME": str(path / HOME_DIR),
             "TMPDIR": str(path / "tmp"),
             "HF_HOME": str(path / "hf"),
             "HF_HUB_OFFLINE": "1",

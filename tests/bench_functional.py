@@ -25,6 +25,7 @@ def run(*, product_floors: bool) -> None:
         patches.enter_context(
             patch.multiple("recall_bench.idle", QUIET_SECONDS=0.0, WINDOW_SECONDS=0.001)
         )
+        patches.enter_context(patch.multiple("recall_bench.replay", PRICE_IDLE_SECONDS=0.1))
         if not product_floors:
             # Finite limits keep saved results valid JSON for summarize's strict parser.
             patches.enter_context(

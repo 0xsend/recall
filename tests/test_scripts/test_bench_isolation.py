@@ -29,7 +29,8 @@ import pytest
 import typer.main
 from recall import _native
 from recall.cli.app import app
-from recall.core.config import AppConfig
+from recall.core.config import AppConfig, DaemonConfig
+from recall.services.system_state import LoadThreshold, check_load
 
 from scripts.recall_bench import cli, fs, isolation
 from scripts.recall_bench.fs import Cancellation, Cancelled, Identity, Refused, identity
@@ -39,6 +40,7 @@ from scripts.recall_bench.isolation import (
     ContextMode,
     Mounts,
     Policy,
+    ReplayEmbedding,
     RunDir,
     Template,
     UsageLog,
@@ -54,7 +56,9 @@ DUCK_SHA256 = "2d2370db2447ff8cf4f3accd68c85aa119a9c893effd200a9b69176e9fc5eb98"
 FTS_SHA256 = "dd8f6640e1c144ff8cb56e681948ad4690c9333e62121f8fb8395feb04769ad0"
 SESSION_SHA256 = "e9d6e33fc2fea3757c6a1e121276a412ca43028a7a1efc9b6a68b1182bd55c8e"
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-POOL_REASON = "files must be under one of claude_code, codex, pi_agent, grok, kimi_code"
+POOL_REASON = (
+    "files must be under one of claude_code, codex, pi_agent, grok, kimi_code, antigravity_cli"
+)
 ALIAS_REASON = "multiply linked file; it may alias another file"
 SOCKET_LIMIT = {"darwin": 104, "linux": 108}[sys.platform]
 NEVER = Cancellation()
@@ -695,6 +699,33 @@ def test_a_run_dir_is_a_verified_clone_with_every_path_pinned_inside(
     (run.path / "recall.duckdb").write_bytes(b"used")
     with opened(template) as again:
         assert again.path == template
+
+
+@pytest.mark.parametrize(
+    ("pace", "interval", "idle_session"),
+    [
+        (ReplayEmbedding.PRODUCT, DaemonConfig().embed_interval, DaemonConfig().embed_idle_session),
+        (ReplayEmbedding.DRAIN, 1, 1),
+    ],
+)
+def test_a_replay_embeds_at_its_pace_on_a_host_of_any_load(
+    lane: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pace: ReplayEmbedding,
+    interval: int,
+    idle_session: int,
+) -> None:
+    with write_roots(lane) as roots:
+        run = RunDir.empty(
+            roots, "--run-dir", lane / "r", own_build(), NEVER, replay_embedding=pace
+        )
+
+    assert _embedding_context_mode(run, monkeypatch) == "template"
+    daemon = AppConfig.load().daemon
+    assert (daemon.embed_interval, daemon.embed_idle_session) == (interval, idle_session)
+    monkeypatch.setattr(os, "getloadavg", lambda: (500.0, 500.0, 500.0))
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    assert check_load(LoadThreshold(daemon.load_threshold, on_ac=True)).ok
 
 
 def _embedding_context_mode(run: RunDir, monkeypatch: pytest.MonkeyPatch) -> str:
@@ -1374,6 +1405,7 @@ def test_a_recall_child_sees_only_the_run_dir_and_its_own_tools_first(
         "RECALL_FLEET_PATH": f"{run_root}/fleet.toml",
     }
     assert env["PATH"] == f"{run_root}/bin:{run_root}/canary:{ROOT}/.venv/bin:/usr/bin:/bin"
+    assert env["HOME"] == f"{run_root}/home"
     assert env["TMPDIR"] == f"{run_root}/tmp"
     assert env["HF_HOME"] == f"{run_root}/hf"
     assert env["HF_HUB_OFFLINE"] == "1"
