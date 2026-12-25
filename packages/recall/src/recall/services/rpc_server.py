@@ -162,6 +162,11 @@ _INVENTORY_RESCAN_SECONDS_MAX = 30
 _RAW_IDLE_RESCAN_SECONDS = 300.0
 # How soon a turn that was refused or failed before it could look is tried again.
 _RAW_RETRY_SECONDS = 5.0
+# How soon a pause file removed by hand, without `daemon resume`, is noticed.
+_PAUSED_RECHECK_SECONDS = 5.0
+# Every writer turn that can grow the WAL asks for a size check; this one covers
+# growth no turn announced.
+_CHECKPOINT_RECHECK_SECONDS = 30.0
 _WAL_BLOCK_ALL_BYTES = 192 * 1024 * 1024
 _RAW_PREPARATION_BYTES = 512 * 1024 * 1024
 _RAW_ACTIVE_PROTECTED_BYTES = 128 * 1024 * 1024
@@ -996,6 +1001,7 @@ class RpcServer:
         self._migration_check_needed = False
         self._pause_generation = object()
         self._inventory_wakeup = asyncio.Event()
+        self._watch_wakeup = asyncio.Event()
         # When the raw scheduler next has work without being woken (monotonic).
         self._raw_due_at = 0.0
         self._enrichment_lock = asyncio.Lock()
@@ -3739,6 +3745,7 @@ class RpcServer:
         self._pause_generation = object()
         self._migration_check_needed = True
         self._raw_wakeup.set()
+        self._watch_wakeup.set()
         return {"paused": paused}
 
     async def _handle_migrate_storage(
@@ -3920,8 +3927,7 @@ class RpcServer:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._shutdown_event.wait(), timeout=retry_delay)
                 continue
-            with suppress(TimeoutError):
-                await asyncio.wait_for(self._checkpoint_wakeup.wait(), timeout=1.0)
+            await self._wait_for_edge(self._checkpoint_wakeup, timeout=_CHECKPOINT_RECHECK_SECONDS)
             self._checkpoint_wakeup.clear()
             if self._shutdown_event.is_set():
                 break
@@ -6749,6 +6755,11 @@ class RpcServer:
         runtime.cancelled = self._shutdown_event.is_set
         self._watch_runtime = runtime
         self._watch_metrics = WatchIndexMetrics()
+        loop = asyncio.get_running_loop()
+        runtime.announce(
+            marked=lambda: loop.call_soon_threadsafe(self._watch_wakeup.set),
+            topology=lambda: loop.call_soon_threadsafe(self._inventory_wakeup.set),
+        )
 
         async def _discovery_loop() -> None:
             await self._await_shared_conn_work(
@@ -6783,18 +6794,23 @@ class RpcServer:
                 await self._harvest_usage_once(None, None, "usage harvest")
 
         async def _drain_loop() -> None:
-            notified_topology_generation = 0
-            while not self._shutdown_event.is_set():
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=0.25)
-                from recall.services.coordinator import WATCH_OBSERVATION_LIMIT, is_paused
+            from recall.services.coordinator import WATCH_OBSERVATION_LIMIT, is_paused
 
+            while not self._shutdown_event.is_set():
+                self._watch_wakeup.clear()
                 if is_paused(self._load_runtime_config()):
+                    await self._wait_for_edge(self._watch_wakeup, timeout=_PAUSED_RECHECK_SECONDS)
                     continue
-                topology_generation = runtime.topology.generation()
-                if topology_generation != notified_topology_generation:
-                    self._inventory_wakeup.set()
-                    notified_topology_generation = topology_generation
+                ready_in = runtime.next_ready_in()
+                if ready_in is None:
+                    await self._wait_for_edge(self._watch_wakeup, timeout=None)
+                    continue
+                if ready_in > 0:
+                    # A later mark only postpones its path, so no edge can make
+                    # anything ready before this.
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._shutdown_event.wait(), timeout=ready_in)
+                    continue
                 # Observation never waits for service: otherwise a burst's first
                 # pending source prevents later notices from reaching the scheduler.
                 ready = sorted(set(runtime.discovered.ready()) | set(runtime.queue.ready()))
@@ -6809,6 +6825,9 @@ class RpcServer:
                         raise
                     except Exception as err:
                         logger.warning("watch observation batch failed: %s", err)
+                # What is still ready was marked again or failed; do not spin on it.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=0.25)
 
         drain_task = self._jobs.spawn("async:start_watch_mode", lambda: _drain_loop())
         discovery_task = self._jobs.spawn("async:start_watch_mode", lambda: _discovery_loop())

@@ -177,6 +177,10 @@ _live_snapshot = _zero_live_snapshot()
 _snapshot_live_set: LiveSessionSet | None = None
 
 
+def _unannounced() -> None:
+    """The mark waits to be read; nothing asked to be told of it."""
+
+
 class TopologyChanges:
     """A level-triggered structural notice, settled only by a covering inventory."""
 
@@ -184,11 +188,13 @@ class TopologyChanges:
         self._lock = threading.Lock()
         self._generation = 0
         self._settled = 0
+        self.on_mark: Callable[[], object] = _unannounced
 
     def mark(self) -> None:
         with self._lock:
             assert self._generation < (1 << 63) - 1
             self._generation += 1
+        self.on_mark()
 
     def generation(self) -> int:
         with self._lock:
@@ -232,6 +238,21 @@ class LiveWatchRuntime:
     structural_watch_error: str | None = None
     topology: TopologyChanges = field(default_factory=TopologyChanges)
     cancelled: Callable[[], bool] = lambda: False
+
+    def announce(self, *, marked: Callable[[], object], topology: Callable[[], object]) -> None:
+        """Say when a path is queued and when directories changed, from any thread."""
+        self.queue.on_mark = marked
+        self.discovered.on_mark = marked
+        self.topology.on_mark = topology
+
+    def next_ready_in(self) -> float | None:
+        """Seconds until a queued path is ready to observe; None with nothing queued."""
+        ready_at = [
+            at
+            for at in (self.queue.next_ready_at(), self.discovered.next_ready_at())
+            if at is not None
+        ]
+        return max(0.0, min(ready_at) - self.clock.monotonic()) if ready_at else None
 
     def noticed_pending(self) -> int:
         """Transcripts with a reported write that no observation has reached (REQ-DAEMON-079)."""
@@ -365,6 +386,7 @@ class DebouncedIndexQueue:
         self._events: dict[str, float] = {}
         self._lock = threading.Lock()
         self._generation = 0
+        self.on_mark: Callable[[], object] = _unannounced
 
     def mark(self, path: str, now: float | None = None) -> None:
         now = now if now is not None else time.monotonic()
@@ -373,8 +395,16 @@ class DebouncedIndexQueue:
         # settle cannot find would hold readiness false for good.
         key = live_path_key(path)
         with self._lock:
+            first = not self._events
             self._events[key] = now
             self._generation += 1
+        if first:
+            self.on_mark()
+
+    def next_ready_at(self) -> float | None:
+        """When the first queued path will have been quiet long enough, if any is queued."""
+        with self._lock:
+            return min(self._events.values()) + self._debounce if self._events else None
 
     def ready(self, now: float | None = None) -> list[str]:
         """Paths whose writes have been quiet for the debounce; they stay queued."""
