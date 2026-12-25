@@ -359,6 +359,8 @@ class DaemonJobs:
                 def run() -> Completed[T] | ObservedFailure:
                     return self.inline(operation, work)
 
+                # The executor's span is labelled with the callable's name.
+                run.__qualname__ = operation
                 future = pool.submit(run)
             except BaseException as error:
                 slot.release()
