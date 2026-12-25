@@ -15,7 +15,7 @@ from enum import Enum
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict, cast
+from typing import BinaryIO, Literal, NamedTuple, TypedDict, cast
 
 import duckdb
 
@@ -37,7 +37,7 @@ from recall.core.models import (
     ToolCall,
     check_claude_aggregate,
 )
-from recall.core.source_io import open_source
+from recall.core.source_io import open_source, read_blocks
 from recall.core.source_path import SourcePath
 from recall.core.telemetry import Stage, measured
 from recall.core.time import to_naive_utc, utcnow_naive
@@ -938,14 +938,14 @@ def _index_sessions(
                         if result.is_full_parse
                         else None
                     )
-                    _require_committable_capture(
+                    result = _require_committable_capture(
                         Path(discovered.resolved_path),
                         result,
                         has_indexed_history=(snapshot is not None and snapshot.rows is not None)
                         or _path_is_indexed(conn, discovered.key),
                         conn=conn,
                         snapshot=snapshot,
-                    )
+                    ).result
                     session = result.session.model_copy(
                         update={"sidecar_mtime": discovered.sidecar_mtime}
                     )
@@ -1877,28 +1877,82 @@ def _emit_progress(
     )
 
 
-def _capture_still_matches(path: Path, result: ParseResult) -> bool:
-    """Verify the source prefix about to be committed is the parser's capture."""
+class StoredPrefixRewritten(RuntimeError):
+    """The bytes a suffix extends are no longer the committed ones."""
+
+
+class _SourceChanged(RuntimeError):
+    """The source stopped holding the bytes the parser captured."""
+
+    def __init__(self) -> None:
+        super().__init__("source changed while parser capture was in flight")
+
+
+def _prove_capture(path: Path, result: ParseResult) -> ParseResult:
+    """Reread the captured bytes once and return the result with its committed digest.
+
+    The parser hashed the bytes it read. For a suffix those start at the stored
+    prefix, which nothing has reread since it was committed, so the same pass
+    checks that prefix too and takes the new committed digest on its way.
+    """
     if result.session.source_path != str(path):
-        return False
+        raise _SourceChanged
     try:
         require_transcript_path(path)
-        if result.captured_prefix_sha256 is None:
+        if result.captured_sha256 is None:
             # Adapters without a digest cannot claim a validated prefix.
-            return result.is_full_parse
-        digest = hashlib.sha256()
-        remaining = result.captured_size
+            if not result.is_full_parse:
+                raise _SourceChanged
+            return result
         with open_source(transcript_file(path)) as source:
-            while remaining:
-                chunk = source.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    return False
-                digest.update(chunk)
-                remaining -= len(chunk)
+            committed = (
+                _prove_full_capture(source, result)
+                if result.is_full_parse
+                else _prove_suffix(source, result)
+            )
         require_transcript_path(path)
-    except OSError:
-        return False
-    return digest.hexdigest() == result.captured_prefix_sha256
+    except OSError as err:
+        raise _SourceChanged from err
+    return replace(result, committed_prefix_sha256=committed)
+
+
+def _prove_full_capture(source: BinaryIO, result: ParseResult) -> str | None:
+    captured = hashlib.sha256()
+    for block in read_blocks(source, result.captured_size):
+        captured.update(block)
+    if captured.hexdigest() != result.captured_sha256:
+        raise _SourceChanged
+    return result.committed_prefix_sha256
+
+
+def _prove_suffix(source: BinaryIO, result: ParseResult) -> str:
+    stored = result.stored_prefix
+    assert stored is not None, "a suffix names the stored prefix it extends"
+    assert stored.offset <= result.next_byte_offset <= result.captured_size
+    whole = hashlib.sha256()
+    for block in read_blocks(source, stored.offset):
+        whole.update(block)
+    if whole.hexdigest() != stored.sha256:
+        raise StoredPrefixRewritten("the committed prefix was rewritten")
+    captured = hashlib.sha256()
+    for block in read_blocks(source, result.next_byte_offset - stored.offset):
+        whole.update(block)
+        captured.update(block)
+    for block in read_blocks(source, result.captured_size - result.next_byte_offset):
+        captured.update(block)
+    if captured.hexdigest() != result.captured_sha256:
+        raise _SourceChanged
+    return whole.hexdigest()
+
+
+@dataclass(frozen=True)
+class CommittableCapture:
+    """A capture the writer has just found on disk, ready to publish."""
+
+    result: ParseResult
+    # A full parse that drops or changes an indexed fact, which a live cursor
+    # must be told about (REQ-LIVE-004).
+    rewrites_history: bool
 
 
 def _require_committable_capture(
@@ -1908,14 +1962,12 @@ def _require_committable_capture(
     has_indexed_history: bool,
     conn: duckdb.DuckDBPyConnection,
     snapshot: SessionWriteSnapshot | None = None,
-) -> bool:
+) -> CommittableCapture:
     """Reject a result that cannot safely replace an indexed session.
 
-    Returns whether the result is a semantic rewrite: a full parse that drops
-    or changes an indexed fact, which a live cursor must be told about
-    (REQ-LIVE-004). The capture digest and the history comparison are each one
-    pass inside the writer, so the publisher calls this once, immediately
-    before its write, and acknowledges with the verdict.
+    The capture proof and the history comparison are each one pass inside the
+    writer, so the publisher calls this once, immediately before its write, and
+    publishes and acknowledges what it returns.
 
     A full parse is a replacement operation.  Publishing a parse that stopped
     at a malformed or oversized record would delete the valid rows after that
@@ -1931,9 +1983,10 @@ def _require_committable_capture(
     bytes, so an amendment the complete records make (a later record closing
     an open message) is the reference result and publishes as a rewrite.
 
-    A verified suffix appends after the prefix it was proven against, so it
+    A suffix appends after the stored prefix it is proven against here, so it
     can neither drop an indexed fact nor be a rewrite. No record may have
-    stopped it.
+    stopped it. `StoredPrefixRewritten` says the prefix is not there any more:
+    only a full parse can answer that source.
     """
     torn = any(diagnostic.is_unterminated_tail for diagnostic in result.diagnostics)
     unsupported = any(d.is_unsupported_record for d in result.diagnostics)
@@ -1963,9 +2016,7 @@ def _require_committable_capture(
         rewrites_history = history is not IndexedHistory.PRESERVED
     # Last, so the bytes the verdict describes are the ones on disk as the
     # write begins, however long the history comparison took.
-    if not _capture_still_matches(path, result):
-        raise RuntimeError("source changed while parser capture was in flight")
-    return rewrites_history
+    return CommittableCapture(_prove_capture(path, result), rewrites_history)
 
 
 _PREFIX_BATCH_ROWS = 256

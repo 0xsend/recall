@@ -325,6 +325,36 @@ def _checkpoint_state_nesting_within_bound(value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class NormalizationBoundary:
+    """An adapter's declaration that a parse can resume at ``offset`` (REQ-INDEX-026).
+
+    It says nothing about the bytes before ``offset``: a resumed parse never
+    read them. ``proven`` adds their digest, and only that can be stored.
+    """
+
+    parser_revision: str
+    offset: int
+    message_idx_base: int
+    orphan_tool_call_idx_base: int
+    source_dev: int
+    source_inode: int
+    adapter_state: dict[str, Any] = field(default_factory=dict)
+
+    def proven(self, prefix_sha256: str) -> NormalizationCheckpoint:
+        """The checkpoint whose first ``offset`` bytes have this digest."""
+        return NormalizationCheckpoint(
+            parser_revision=self.parser_revision,
+            offset=self.offset,
+            prefix_sha256=prefix_sha256,
+            message_idx_base=self.message_idx_base,
+            orphan_tool_call_idx_base=self.orphan_tool_call_idx_base,
+            source_dev=self.source_dev,
+            source_inode=self.source_inode,
+            adapter_state=self.adapter_state,
+        )
+
+
+@dataclass(frozen=True)
 class NormalizationCheckpoint:
     """Proof that the parse boundary at ``offset`` can be resumed (REQ-INDEX-025).
 
@@ -567,10 +597,16 @@ class ClaudeUsageSuffix:
     """
 
     scope_token: str | None
-    base_offset: int
-    base_prefix_sha256: str
     responses: tuple[ClaudeResponseUsage, ...]
     anonymous: ClaudeAnonymousCounters
+
+
+@dataclass(frozen=True)
+class StoredPrefix:
+    """The committed bytes a suffix extends, as the catalog last acknowledged them."""
+
+    offset: int
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -589,19 +625,22 @@ class ParseResult:
     is_full_parse: bool
     tail_facts: TailFacts = field(default_factory=TailFacts)
     diagnostics: tuple[ParseDiagnostic, ...] = ()
-    # SHA-256 of exactly the bytes captured for this parse, never a later
-    # reread of a concurrently written source.
-    captured_prefix_sha256: str | None = None
-    # SHA-256 of the bytes before the requested parse offset, read from the
-    # same file handle as the suffix. This closes the verification/parse race.
-    initial_prefix_sha256: str | None = None
+    # SHA-256 of exactly the bytes this parse read, from its requested offset
+    # through `captured_size`, never a later reread of a concurrently written
+    # source.
+    captured_sha256: str | None = None
+    # What a suffix claims to extend. The caller that resumed the parse names
+    # it, and nothing has checked it until the writer rereads the source.
+    stored_prefix: StoredPrefix | None = None
     source_dev: int | None = None
     source_inode: int | None = None
     captured_size: int = 0
+    # SHA-256 of the first `next_byte_offset` bytes. A suffix did not read them
+    # all, so it has none until the writer's reread supplies it.
     committed_prefix_sha256: str | None = None
     # The adapter's own declaration that the boundary it just captured can be
     # resumed (REQ-INDEX-026). None means "re-read this source from zero"; it
     # is the only safe reading of an open normalization boundary.
-    normalization_checkpoint: NormalizationCheckpoint | None = None
+    normalization_checkpoint: NormalizationBoundary | None = None
     reached_end: bool = True
     claude_usage: ClaudeUsageFull | ClaudeUsageSuffix | None = None

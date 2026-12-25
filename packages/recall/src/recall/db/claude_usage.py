@@ -107,8 +107,9 @@ def resolve_suffix(
         "FROM claude_usage_scopes WHERE session_id = ?",
         [session_id],
     ).fetchone()
-    expected = (patch.scope_token, 1, patch.base_offset, patch.base_prefix_sha256)
-    if patch.scope_token is None or scope != expected:
+    stored = result.stored_prefix
+    assert stored is not None, "a suffix is published only after its stored prefix was proven"
+    if patch.scope_token is None or scope != (patch.scope_token, 1, stored.offset, stored.sha256):
         raise UnprovedClaudeScope("Claude usage scope does not cover the prepared prefix")
     assert result.committed_prefix_sha256 is not None
     totals = list(patch.anonymous.cells())

@@ -17,9 +17,9 @@ if sys.version_info >= (3, 14):
 else:
     from backports import zstd
 
-from recall.core.source_io import open_source
+from recall.core.source_io import READ_BLOCK_BYTES, open_source
 from recall.core.transcripts import MAX_COMPRESSED_CAPTURE_BYTES
-from recall.parsers.capture import HASH_BUFFER_BYTES, JsonlCapture
+from recall.parsers.capture import JsonlCapture
 
 
 class CompressedCaptureLimitError(ValueError):
@@ -56,13 +56,13 @@ class CompressedCapture(JsonlCapture):
                 total = 0
                 frames = 0
                 while remaining:
-                    chunk = source.read(min(HASH_BUFFER_BYTES, remaining))
+                    chunk = source.read(min(READ_BLOCK_BYTES, remaining))
                     if not chunk:
                         raise OSError("compressed rollout shortened during capture")
                     remaining -= len(chunk)
                     self._physical_digest.update(chunk)
                     while chunk or not decoder.needs_input:
-                        output = decoder.decompress(chunk, max_length=HASH_BUFFER_BYTES)
+                        output = decoder.decompress(chunk, max_length=READ_BLOCK_BYTES)
                         total += len(output)
                         if total > MAX_COMPRESSED_CAPTURE_BYTES:
                             raise CompressedCaptureLimitError(

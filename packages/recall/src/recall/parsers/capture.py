@@ -15,7 +15,6 @@ from typing import Any, BinaryIO, Self
 from recall.core.models import ParseDiagnostic
 from recall.core.source_io import open_source
 
-HASH_BUFFER_BYTES = 1024 * 1024
 MAX_RECORD_BYTES = 64 * 1024 * 1024
 # Bound JSON integer parsing well above 64-bit integers and well below Python's
 # 4,300-digit int_max_str_digits ValueError guard. Returning None preserves
@@ -53,11 +52,12 @@ START_OF_SOURCE = CaptureStart(0, ())
 
 
 class JsonlCapture:
-    """Read only the prefix present when opened, retaining an exact checkpoint.
+    """Read from the start offset to the end present when opened, and no other byte.
 
     The source path is never replaced with a temporary filename, so adapters
     retain their normal session identity and sidecar lookup. A caller verifies
-    the captured digest against the source before publishing derived rows.
+    the captured digest against the source before publishing derived rows, and
+    with it any bytes before the start offset, which this capture never saw.
     """
 
     def __init__(
@@ -78,7 +78,6 @@ class JsonlCapture:
         self.diagnostics: list[ParseDiagnostic] = list(start.unsupported)
         self._digest = hashlib.sha256()
         self._committed_digest = hashlib.sha256()
-        self._initial_prefix_sha256: str | None = None
         self.source_dev: int | None = None
         self.source_inode: int | None = None
         self._handle: BinaryIO | None = None
@@ -87,19 +86,14 @@ class JsonlCapture:
         self._resources = ExitStack()
 
     @property
-    def captured_prefix_sha256(self) -> str:
+    def captured_sha256(self) -> str:
+        """Digest of the bytes read, from the start offset on."""
         return self._digest.hexdigest()
 
     @property
-    def committed_prefix_sha256(self) -> str:
-        return self._committed_digest.hexdigest()
-
-    @property
-    def initial_prefix_sha256(self) -> str:
-        """Digest of the bytes before the requested parse offset on this handle."""
-        if self._initial_prefix_sha256 is None:
-            raise RuntimeError("capture must be opened before reading its initial prefix digest")
-        return self._initial_prefix_sha256
+    def committed_prefix_sha256(self) -> str | None:
+        """Digest of every byte before `next_byte_offset`, when this capture read them all."""
+        return self._committed_digest.hexdigest() if self.offset == 0 else None
 
     def __enter__(self) -> Self:
         if self._handle is not None or self._iterated:
@@ -112,14 +106,8 @@ class JsonlCapture:
             self.source_inode = source_stat.st_ino
             if self.offset > self._end:
                 raise ValueError("parse offset exceeds captured source size")
-            while self.captured_size < self.offset:
-                chunk = handle.read(min(HASH_BUFFER_BYTES, self.offset - self.captured_size))
-                if not chunk:
-                    raise OSError("source shrank while capturing checkpoint prefix")
-                self._digest.update(chunk)
-                self.captured_size += len(chunk)
-            self._committed_digest = self._digest.copy()
-            self._initial_prefix_sha256 = self._digest.hexdigest()
+            handle.seek(self.offset)
+            self.captured_size = self.offset
             self.next_byte_offset = self.offset
         except BaseException:
             self._resources.close()

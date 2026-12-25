@@ -22,16 +22,16 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 import duckdb
 import pytest
 from recall import _native
 from recall.core.config import AppConfig
-from recall.core.models import ParseResult, Session
+from recall.core.models import NormalizationCheckpoint, ParseResult, Session
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, SourceFile, source_key
-from recall.parsers.checkpoint import ChunkTarget, storable_checkpoint
+from recall.parsers.checkpoint import ChunkTarget, is_storable
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
 from recall.parsers.protocol import SessionParser
@@ -350,10 +350,6 @@ def _checkpoint_from_an_older_generation(harness: Harness) -> bytes:
     return FULL
 
 
-def _prefix_rewritten_and_grown(harness: Harness) -> bytes:
-    return PREFIX.replace(b"list the repo", b"list the tree") + APPEND
-
-
 def _same_size_rewrite(harness: Harness) -> bytes:
     rewritten = PREFIX.replace(b"Working on it.", b"Working on it!")
     assert len(rewritten) == len(PREFIX)
@@ -393,7 +389,6 @@ FALLBACKS = (
     pytest.param(_parser_revision_mismatch, id="parser-revision-mismatch"),
     pytest.param(_unsupported_adapter_state, id="unsupported-adapter-state"),
     pytest.param(_checkpoint_from_an_older_generation, id="stale-generation"),
-    pytest.param(_prefix_rewritten_and_grown, id="prefix-rewrite-plus-growth"),
     pytest.param(_same_size_rewrite, id="same-size-rewrite"),
     pytest.param(_shrink_below_the_committed_offset, id="shrink"),
     pytest.param(_replaced_file, id="replacement"),
@@ -435,25 +430,37 @@ def test_a_fallback_leaves_a_checkpoint_the_next_append_can_use(
 
 
 def test_a_rewrite_is_never_mistaken_for_an_append(harness: Harness) -> None:
-    """Growth alone must not authorize a suffix parse.
+    """Growth alone must not authorize a suffix.
 
     A prefix edit plus an append is the failure that silently corrupts a
     session: the bytes past the old offset really are new, so only the prefix
-    digest can tell the two apart.
+    digest can tell the two apart. The writer finds the edit when it rereads
+    the source, publishes nothing, and leaves the source owed a full parse.
     """
     _seed_resumable_checkpoint(harness)
+    before = harness.rows()
     rewritten = PREFIX.replace(b"list the repo", b"list the tree") + APPEND
     assert len(rewritten) > len(PREFIX)
+    expected = _reference(harness, rewritten)
 
     harness.path.write_bytes(rewritten)
-    assert harness.reconcile() is False
+    assert harness.reconcile() is True
+    assert harness.rows() == before
+    assert harness.item.last_error is None
+    assert [owed.source_path for owed in harness.catalog.pending()] == [harness.key_path]
 
-    contents = [row[5] for row in harness.rows()["messages"]]
-    assert "list the tree" in contents
-    assert "list the repo" not in contents
+    assert harness.drain() is False
+    assert harness.rows() == expected
     item = harness.item
+    assert item.current
     # A semantic rewrite bumps the epoch; an append must not.
     assert item.content_epoch == 1
+    # The full parse leaves a proof the next append can use.
+    checkpoint = harness.stored_checkpoint()
+    assert checkpoint is not None
+    envelope = json.loads(checkpoint)
+    assert envelope["offset"] == item.committed_offset
+    assert envelope["prefix_sha256"] == item.committed_prefix_sha256
 
 
 def test_a_replacement_with_an_identical_prefix_falls_back(harness: Harness) -> None:
@@ -471,37 +478,11 @@ def test_a_replacement_with_an_identical_prefix_falls_back(harness: Harness) -> 
     assert harness.rows() == expected
 
 
-def test_a_prefix_replaced_between_verification_and_parse_falls_back(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The parser's own handle must start with the prefix that was verified."""
-    _seed_resumable_checkpoint(harness)
-    rewritten = FULL.replace(b"list the repo", b"show the tree")
-    assert len(rewritten) == len(FULL)
-    expected = _reference(harness, rewritten)
-    harness.path.write_bytes(FULL)
-
-    import recall.services.coordinator as coordinator
-
-    original_verify = coordinator._on_disk_prefix_sha256
-
-    def verify_then_replace(path: Path, size: int) -> str | None:
-        digest = original_verify(path, size)
-        path.write_bytes(rewritten)
-        return digest
-
-    monkeypatch.setattr(coordinator, "_on_disk_prefix_sha256", verify_then_replace)
-
-    assert harness.reconcile() is False
-    assert harness.rows() == expected
-    assert harness.item.content_epoch == 1
-
-
 TORN = FULL + b'{"type": "event_msg"'
 AFTER_TORN = FULL + _event({"type": "task_started"}, at="2026-02-01T09:00:09Z")
 
 
-def test_a_replacement_between_verification_and_parse_falls_back(
+def test_a_replacement_between_the_catalog_check_and_the_parse_falls_back(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The parser-handle identity closes the window after the catalog check."""
@@ -513,16 +494,16 @@ def test_a_replacement_between_verification_and_parse_falls_back(
 
     import recall.services.coordinator as coordinator
 
-    original_verify = coordinator._on_disk_prefix_sha256
+    resume_checkpoint = coordinator._resume_checkpoint
 
-    def verify_then_replace(path: Path, size: int) -> str | None:
-        digest = original_verify(path, size)
-        _replace_with_distinct_identity(path, FULL)
-        current = path.stat()
+    def check_then_replace(*args: Any) -> NormalizationCheckpoint | None:
+        checkpoint = resume_checkpoint(*args)
+        _replace_with_distinct_identity(harness.path, FULL)
+        current = harness.path.stat()
         assert (current.st_dev, current.st_ino) != committed_identity
-        return digest
+        return checkpoint
 
-    monkeypatch.setattr(coordinator, "_on_disk_prefix_sha256", verify_then_replace)
+    monkeypatch.setattr(coordinator, "_resume_checkpoint", check_then_replace)
 
     assert harness.reconcile() is False
     assert harness.rows() == expected
@@ -574,12 +555,12 @@ def test_a_full_torn_commit_reads_the_capture_and_the_history_once(
     harness.set_checkpoint(None)
     expected = _reference(harness, TORN)
     calls = {"capture": 0, "history": 0}
-    capture_still_matches = indexer._capture_still_matches
+    prove_capture = indexer._prove_capture
     compare_indexed_history = indexer._compare_indexed_history
 
-    def count_capture(path: Path, result: ParseResult) -> bool:
+    def count_capture(path: Path, result: ParseResult) -> ParseResult:
         calls["capture"] += 1
-        return capture_still_matches(path, result)
+        return prove_capture(path, result)
 
     def count_history(
         conn: duckdb.DuckDBPyConnection,
@@ -590,7 +571,7 @@ def test_a_full_torn_commit_reads_the_capture_and_the_history_once(
         calls["history"] += 1
         return compare_indexed_history(conn, session, snapshot=snapshot)
 
-    monkeypatch.setattr(indexer, "_capture_still_matches", count_capture)
+    monkeypatch.setattr(indexer, "_prove_capture", count_capture)
     monkeypatch.setattr(indexer, "_compare_indexed_history", count_history)
 
     harness.path.write_bytes(TORN)
@@ -681,6 +662,104 @@ def test_a_resumed_append_commits_the_rows_a_full_parse_commits(
         assert harness.rows() == expected
         assert harness.item.current
         assert harness.item.committed_offset == len(full)
+    finally:
+        harness.conn.close()
+
+
+class _CountedReads:
+    """A source stream that adds every byte read from it to `total`."""
+
+    def __init__(self, stream: BinaryIO, total: list[int]) -> None:
+        self._stream = stream
+        self._total = total
+
+    def __enter__(self) -> _CountedReads:
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stream.__exit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def _count(self, data: bytes) -> bytes:
+        self._total[0] += len(data)
+        return data
+
+    def read(self, size: int = -1) -> bytes:
+        return self._count(self._stream.read(size))
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._count(self._stream.readline(size))
+
+
+@pytest.mark.parametrize("case", ADAPTER_CASES)
+def test_an_append_reads_the_stored_prefix_once(
+    case: AdapterCase, config: AppConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The writer's reread is the only pass over bytes that were already committed.
+
+    Transcripts grow to hundreds of megabytes a few lines at a time, so every
+    further pass multiplies what an append costs. The new bytes are read twice:
+    parsed, then proven still there.
+    """
+    from recall.core import source_io
+
+    root = tmp_path / "roots"
+    root.mkdir()
+    harness = _adapter_harness(case, config, root, case.closed_split)
+    try:
+        assert harness.reconcile() is False
+        prefix = _case_bytes(case, case.closed_split)
+        full = _case_bytes(case, len(case.records))
+        harness.path.write_bytes(full)
+
+        total = [0]
+        source = harness.path.stat()
+        fdopen = source_io.os.fdopen
+
+        def counted(descriptor: int, *args: Any, **options: Any) -> Any:
+            stream = fdopen(descriptor, *args, **options)
+            opened = source_io.os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (source.st_dev, source.st_ino):
+                return stream
+            return _CountedReads(cast(BinaryIO, stream), total)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(source_io.os, "fdopen", counted)
+            assert harness.reconcile() is True
+        assert harness.item.current
+        assert total == [len(prefix) + 2 * (len(full) - len(prefix))]
+    finally:
+        harness.conn.close()
+
+
+@pytest.mark.parametrize("case", ADAPTER_CASES)
+def test_a_suffix_after_a_rewritten_prefix_is_never_published(
+    case: AdapterCase, config: AppConfig, tmp_path: Path
+) -> None:
+    """Every adapter's suffix parses cleanly here, so only the reread can refuse it."""
+    root = tmp_path / "roots"
+    root.mkdir()
+    harness = _adapter_harness(case, config, root, case.closed_split)
+    try:
+        # The rewrite keeps every offset, and trailing blanks change no row.
+        first, rest = _case_bytes(case, case.closed_split).split(b"\n", 1)
+        appended = _case_bytes(case, len(case.records))[len(first) + 1 + len(rest) :]
+        harness.path.write_bytes(first + b" \n" + rest)
+        harness.reconcile()
+        assert harness.stored_checkpoint() is not None, "a closed boundary must leave a proof"
+        before = harness.rows()
+        rewritten = first + b"\t\n" + rest + appended
+        expected = _reference(harness, rewritten)
+
+        harness.path.write_bytes(rewritten)
+        assert harness.reconcile() is True
+        assert harness.rows() == before
+        assert harness.drain() is False
+        assert harness.rows() == expected
+        assert harness.item.current
     finally:
         harness.conn.close()
 
@@ -1145,6 +1224,110 @@ def test_a_capture_rewritten_before_its_commit_is_refused(
     expected = _reference(harness, rewritten)
     harness.reconcile()
     assert harness.rows() == expected
+
+
+def _rewrite_in_place(path: Path) -> None:
+    path.write_bytes(FULL.replace(b"list the repo", b"show the tree"))
+
+
+def _rewrite_and_grow(path: Path) -> None:
+    path.write_bytes(AFTER_TORN.replace(b"list the repo", b"show the tree"))
+
+
+def _truncate(path: Path) -> None:
+    path.write_bytes(HEAD)
+
+
+def _replace(path: Path) -> None:
+    _replace_with_distinct_identity(path, AFTER_TORN.replace(b"README", b"LICENSE"))
+
+
+def _grow(path: Path) -> None:
+    path.write_bytes(AFTER_TORN)
+
+
+@pytest.mark.parametrize("moment", ["preparation", "parse", "commit", "reread", "write"])
+@pytest.mark.parametrize(
+    "change", [_rewrite_in_place, _rewrite_and_grow, _truncate, _replace, _grow]
+)
+def test_a_source_changed_at_any_moment_of_a_turn_ends_as_a_from_scratch_index(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[Path], None],
+    moment: str,
+) -> None:
+    """The change lands just before `moment` of the turn that commits an append."""
+    from recall.services import coordinator, indexer
+
+    _seed_resumable_checkpoint(harness)
+    harness.path.write_bytes(FULL)
+    whole = [harness.rows(), _reference(harness, FULL)]
+    landed: list[bytes] = []
+
+    def land() -> None:
+        if not landed:
+            change(harness.path)
+            landed.append(harness.path.read_bytes())
+
+    resume_checkpoint = coordinator._resume_checkpoint
+    prove_capture = indexer._prove_capture
+
+    def check_then_land(*args: Any) -> NormalizationCheckpoint | None:
+        checkpoint = resume_checkpoint(*args)
+        land()
+        return checkpoint
+
+    def land_around_the_reread(path: Path, result: ParseResult) -> ParseResult:
+        if moment == "reread":
+            land()
+        proven = prove_capture(path, result)
+        land()
+        return proven
+
+    with monkeypatch.context() as patched:
+        if moment == "preparation":
+            land()
+        if moment == "parse":
+            patched.setattr(coordinator, "_resume_checkpoint", check_then_land)
+        prepared = _prepare(harness)
+        if moment == "commit":
+            land()
+        patched.setattr(indexer, "_prove_capture", land_around_the_reread)
+        commit_prepared_raw_sources(prepared, harness.config, conn=harness.conn)
+    assert landed, "the change must land inside the turn"
+
+    whole.append(_reference(harness, landed[0]))
+    assert harness.rows() in whole, "a turn published rows no single version of the source holds"
+    # One turn observes the change, one may refuse a suffix, one parses in full.
+    for _ in range(3):
+        harness.reconcile()
+    assert harness.item.current
+    assert harness.rows() == whole[-1]
+
+
+def test_a_parser_error_is_believed_only_while_the_stored_prefix_is_intact(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rewrite can hand the adapter anything, and must not strand the source on its error."""
+    _seed_resumable_checkpoint(harness)
+    parse = CodexParser.parse
+
+    def fail_on_a_suffix(
+        self: CodexParser, path: Path, *, offset: int = 0, **options: Any
+    ) -> ParseResult:
+        if offset:
+            raise ValueError("unreadable suffix")
+        return parse(self, path, offset=offset, **options)
+
+    monkeypatch.setattr(CodexParser, "parse", fail_on_a_suffix)
+    harness.path.write_bytes(FULL)
+    assert _prepare(harness)[0].error == "unreadable suffix"
+
+    _rewrite_in_place(harness.path)
+    expected = _reference(harness, harness.path.read_bytes())
+    assert harness.reconcile() is False
+    assert harness.rows() == expected
+    assert harness.item.current
 
 
 def test_a_generation_committed_before_a_stale_capture_is_refused(harness: Harness) -> None:
@@ -1998,7 +2181,7 @@ def _largest_resumable_head(
         harness.path.write_bytes(head(noise[:size]))
         checkpoint = harness.parser.parse(harness.path).normalization_checkpoint
         assert checkpoint is not None
-        return storable_checkpoint(checkpoint, path=harness.path) is not None
+        return is_storable(checkpoint, path=harness.path)
 
     assert fits(1) and not fits(len(noise))
     size = bisect.bisect_left(range(1, len(noise)), True, key=lambda size: not fits(size))

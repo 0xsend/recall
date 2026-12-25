@@ -31,7 +31,7 @@ def test_capture_keeps_complete_boundary_and_reports_torn_tail(tmp_path: Path) -
         assert list(capture.records()) == [{"n": 1}]
         assert capture.next_byte_offset == len(b'{"n": 1}\n')
         assert [d.kind for d in capture.diagnostics] == ["unterminated_tail"]
-        assert capture.captured_prefix_sha256 == hashlib.sha256(content).hexdigest()
+        assert capture.captured_sha256 == hashlib.sha256(content).hexdigest()
 
 
 @pytest.mark.parametrize("raw", [b"{bad}\n", b"\xff\n", b"[]\n"])
@@ -43,14 +43,18 @@ def test_capture_reports_malformed_complete_records(tmp_path: Path, raw: bytes) 
         assert [d.kind for d in capture.diagnostics] == ["malformed_record"]
 
 
-def test_capture_ignores_blank_lines_and_hashes_full_prefix_at_offset(tmp_path: Path) -> None:
+def test_capture_ignores_blank_lines_and_reads_only_past_its_offset(
+    tmp_path: Path,
+) -> None:
     prefix = b"\n{" + b'"n": 1}' + b"\n\n"
     suffix = b'{"n": 2}\n'
     path = tmp_path / "session.jsonl"
     path.write_bytes(prefix + suffix)
     with JsonlCapture(path, start=CaptureStart(len(prefix), ())) as capture:
         assert list(capture.records()) == [{"n": 2}]
-        assert capture.committed_prefix_sha256 == hashlib.sha256(prefix + suffix).hexdigest()
+        assert capture.captured_size == len(prefix + suffix)
+        assert capture.captured_sha256 == hashlib.sha256(suffix).hexdigest()
+        assert capture.committed_prefix_sha256 is None
 
 
 def test_capture_enforces_record_limit(tmp_path: Path) -> None:
@@ -83,7 +87,7 @@ def test_all_parsers_expose_capture_contract(
     result = parser_type().parse(path)
     assert result.next_byte_offset == len(json.dumps(complete_record) + "\n")
     assert result.captured_size == path.stat().st_size
-    assert result.captured_prefix_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert result.captured_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
     assert [d.kind for d in result.diagnostics] == ["unterminated_tail"]
     assert result.session.is_complete is False
     assert (
