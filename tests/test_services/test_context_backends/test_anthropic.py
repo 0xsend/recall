@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -380,3 +381,78 @@ def test_anthropic_strips_think_block_from_response(
     result = backend.generate_prefix(session, session.messages[1])
 
     assert result.prefix == expected_prefix
+
+
+ANSWER_TEXT = "text from the gateway"
+
+
+# Each answer is what the Anthropic SDK returns for the body named in its id. It
+# hands back a non-JSON body as `str` and leaves a missing field as None.
+@pytest.mark.parametrize(
+    "answer",
+    [
+        f"<html>{ANSWER_TEXT}</html>",
+        [ANSWER_TEXT],
+        SimpleNamespace(content=None, usage=None, status=ANSWER_TEXT),
+        SimpleNamespace(content=ANSWER_TEXT, usage=None),
+        SimpleNamespace(content=[ANSWER_TEXT], usage=None),
+        SimpleNamespace(content=[SimpleNamespace(type=None, text=None, x=ANSWER_TEXT)], usage=None),
+        SimpleNamespace(content=[SimpleNamespace(type="text", text=None)], usage=None),
+    ],
+    ids=[
+        "html-page",
+        "json-list",
+        "json-without-content",
+        "content-is-a-string",
+        "content-of-strings",
+        "block-without-type",
+        "text-block-without-text",
+    ],
+)
+def test_anthropic_answer_without_message_content_is_logged_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, answer: object
+) -> None:
+    _install_anthropic(monkeypatch, FakeMessages(answer))
+    session = _session()
+    config = ContextConfig(
+        mode="llm-remote",
+        fallback="template",
+        min_chars=5,
+        api_key="sk-from-config",
+        base_url="http://user:address-password@gateway.test",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = resolve_message_context(
+            session, session.messages[1], config, AnthropicRemoteBackend(config)
+        )
+
+    assert result == ContextResult(prefix="[acme/recall main] ", mode="template")
+    assert [record.levelname for record in caplog.records] == ["ERROR"]
+    assert "llm-remote endpoint answered without message content" in caplog.text
+    for private in (ANSWER_TEXT, "sk-from-config", "address-password"):
+        assert private not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [SimpleNamespace(type="text", text="")],
+        [SimpleNamespace(type="thinking", thinking="reasoning only")],
+    ],
+    ids=["no-blocks", "empty-text", "thinking-only"],
+)
+def test_anthropic_empty_model_answer_is_stored_without_a_prefix(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, content: list[object]
+) -> None:
+    _install_anthropic(monkeypatch, FakeMessages(SimpleNamespace(content=content, usage=None)))
+    session = _session()
+    config = ContextConfig(mode="llm-remote", fallback="template", min_chars=5)
+
+    result = resolve_message_context(
+        session, session.messages[1], config, AnthropicRemoteBackend(config)
+    )
+
+    assert (result.prefix, result.mode) == ("", "off")
+    assert caplog.records == []
