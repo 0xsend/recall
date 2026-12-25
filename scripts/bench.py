@@ -26,6 +26,10 @@ from recall_bench import (  # noqa: E402
     observe,
     pairs,
     prepare,
+    record,
+    replay_prepare,
+    replay_suite,
+    replay_verify,
     summarize,
 )
 from recall_bench.evidence import Result  # noqa: E402
@@ -33,6 +37,10 @@ from recall_bench.fs import Cancellation  # noqa: E402
 
 JOBS = {
     "prepare": prepare,
+    "record": record,
+    "replay-prepare": replay_prepare,
+    "replay-verify": replay_verify,
+    "replay": replay_suite,
     "daemon-run": daemon,
     "idle-observe": observe,
     "summarize": summarize,

@@ -546,7 +546,14 @@ def validate_admission_paths(paths: object, root: Path) -> dict[str, object]:
         "duckdb_temp_dir": str(root / "spill"),
         "sources": {
             name: [str(root / "pool" / name)]
-            for name in ("claude_code", "codex", "pi_agent", "grok", "kimi_code")
+            for name in (
+                "claude_code",
+                "codex",
+                "pi_agent",
+                "grok",
+                "kimi_code",
+                "antigravity_cli",
+            )
         },
         "scheduler": "auto",
         "mode": "watch",

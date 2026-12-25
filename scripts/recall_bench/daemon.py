@@ -18,6 +18,7 @@ settle (catalog complete, nothing pending, no new failures) before sampling:
   by a quiet control of the same length, then a complete drain.
 - `arrival` creates fresh transcript bursts and delayed Claude/Codex probes.
 - `backlog` samples historical work while it drains, with optional appends/arrivals.
+- `replay` makes a recorded trace's appends and reads at their own speed (`replay.py`).
 
 Each takes the final status and stats. `--hold` keeps the daemon up
 afterwards for a guest until it creates the `done` file or the hold times out.
@@ -41,6 +42,7 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from . import idle, launch, pressure
 from .catalog import CatalogNotReady, CatalogWatch, Complete
@@ -89,9 +91,12 @@ from .visibility import Visibility, Witness
 from .visibility import prepare as prepare_visibility
 from .workload import COPIES_MAX, WRITES_MAX, Appender, Workload, check_schedule, seed
 
+if TYPE_CHECKING:
+    from . import replay
+
 Progress = Callable[[dict[str, object]], None]
 
-PROFILES = ("idle", "append", "cohort", "embed", "arrival", "backlog")
+PROFILES = ("idle", "append", "cohort", "embed", "arrival", "backlog", "replay")
 CLI_TIMEOUT_SECONDS = 60.0
 LAUNCHER_TIMEOUT_SECONDS = 120.0
 POLL_SECONDS = 1.0
@@ -184,6 +189,12 @@ MEASUREMENTS = {
         "rss",
     ),
 }
+MEASUREMENTS["replay"] = (
+    "daemon CPU, RSS and written bytes for a recorded workload",
+    "append-to-searchable freshness (sampled)",
+    "status and search latency",
+    "every appended message and command found by keyword search",
+)
 for _profile in ("arrival", "backlog"):
     MEASUREMENTS[_profile] = (
         "readiness",
@@ -336,6 +347,11 @@ def add_profile_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="bounded diagnostic profiling; affects timing",
     )
+    from . import replay, replay_prepare
+
+    replay_options = parser.add_argument_group("replay workload")
+    replay_prepare.add_trace_arguments(replay_options)
+    replay.add_arguments(replay_options)
     parser.add_argument(
         "--settle-timeout", type=_positive, default=900.0, help="readiness and settle seconds"
     )
@@ -353,12 +369,15 @@ def add_profile_arguments(parser: argparse.ArgumentParser) -> None:
 def run(
     args: argparse.Namespace, result: Result, cancellation: Cancellation, progress: Progress
 ) -> None:
-    if args.window is None:
+    is_replay = args.profile == "replay"
+    if not is_replay and (args.trace or args.private_map or args.quiet):
+        raise JobFailed("usage", "--trace, --private-map and --quiet require profile replay")
+    if args.window is None and not is_replay:
         args.window = 600.0 if args.profile == "idle" else 60.0
-    if args.window > WINDOW_SECONDS_MAX:
+    if args.window is not None and args.window > WINDOW_SECONDS_MAX:
         raise JobFailed("usage", f"--window may be at most {WINDOW_SECONDS_MAX} s")
     given = [name for name in WORKLOAD_OPTIONS if getattr(args, name) is not None]
-    if args.profile == "idle" and given:
+    if args.profile in ("idle", "replay") and given:
         options = ", ".join("--" + name.replace("_", "-") for name in given)
         raise JobFailed("usage", f"{options}: workload options apply only to append and cohort")
     if args.profile != "idle" and (args.idle_transition or args.idle_model_cache):
@@ -401,6 +420,9 @@ def run(
         )
         if workload is not None:
             check_schedule(template.root, workload)
+        from . import replay
+
+        plan = replay.plan_from(args, template, args.run_dir) if is_replay else None
         build = Build.resolve(policy, "--build", args.build)
         cache = (
             held.enter_context(policy.open_tree("--model-cache", args.model_cache))
@@ -438,6 +460,7 @@ def run(
             "embed": ("enrichment and vector/hybrid search under load",),
             "arrival": (),
             "backlog": (),
+            "replay": (),
         }[args.profile]
         result.scope = {
             "profile": args.profile,
@@ -469,7 +492,7 @@ def run(
         # Evidence stays whatever the outcome.
         tree.commit(cancellation)
         try:
-            _supervised(args, result, cancellation, progress, deadline, build, run_dir, tree)
+            _supervised(args, result, cancellation, progress, deadline, build, run_dir, tree, plan)
         finally:
             ended = sys.exc_info()[1]
             try:
@@ -506,6 +529,7 @@ def _supervised(
     build: Build,
     run_dir: RunDir,
     tree: NewTree,
+    replay_plan: replay.Plan | None,
 ) -> None:
     ended: BaseException | None = None
     with Supervisor(tree, run_dir, build, cancellation, progress) as supervisor:
@@ -513,6 +537,10 @@ def _supervised(
             profile = Profile(args, result, progress, deadline, build, run_dir, tree, supervisor)
             if args.profile in ("arrival", "backlog"):
                 pressure.run(profile)
+            elif replay_plan is not None:
+                from . import replay
+
+                replay.run(profile, replay_plan)
             else:
                 getattr(profile, args.profile)()
         except ChildStopFailed as error:
@@ -1335,6 +1363,10 @@ def _reconciliation(status: Mapping[str, object]) -> dict[str, object]:
 
 def _dump(document: object) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _line(document: object) -> bytes:
+    return (json.dumps(document, sort_keys=True) + "\n").encode()
 
 
 def _calls_summary(calls: list[Call]) -> dict[str, object]:
