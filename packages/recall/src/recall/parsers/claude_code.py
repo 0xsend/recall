@@ -98,7 +98,17 @@ _CONVERSATION_IDENTITY = "has_conversation_identity"
 # conversation records already carry the turns it copies, and the rest is
 # harness-injected context the adapter does not index (REQ-PARSE-033). These
 # records are routed away before any message, tool or token normalization.
-_REQUEST_LOG_RECORD_TYPES = frozenset({"api-request", "api-request-blob", "api-request-shape"})
+_REQUEST_LOG_RECORD_TYPES = frozenset(
+    {"api-request", "api-request-blob", "api-request-route", "api-request-shape"}
+)
+
+# Written when the harness starts running a tool call. It copies the `id`,
+# `name` and `input` of the assistant message's `tool_use` block, often before
+# that message is written, so indexing it would duplicate the call
+# (REQ-PARSE-048).
+_CALL_LOG_RECORD_TYPES = frozenset({"call-started"})
+
+_LOG_RECORD_TYPES = _REQUEST_LOG_RECORD_TYPES | _CALL_LOG_RECORD_TYPES
 
 # Subagent transcripts live at <project>/<parent sessionId>/subagents/agent-<id>.jsonl
 # beside agent-<id>.meta.json (REQ-PARSE-046).
@@ -341,7 +351,7 @@ class ClaudeCodeParser:
                     # Ownership metadata cannot establish conversation identity
                     # or contribute any session, usage or conversation fields.
                     continue
-                if record_type in _REQUEST_LOG_RECORD_TYPES:
+                if record_type in _LOG_RECORD_TYPES:
                     continue
                 if record_type not in _KNOWN_RECORD_TYPES and "role" not in entry:
                     diagnostics.append(
