@@ -242,7 +242,7 @@ MethodHandler = Callable[[dict[str, Any], "ClientConnection | None"], Awaitable[
 if TYPE_CHECKING:
     from recall.core.daemon_status import ReconciliationStatus
     from recall.db.fts_sidecar_stage import Publication
-    from recall.db.source_files import SourceFile
+    from recall.db.source_files import HeldTranscript, SourceFile
     from recall.parsers import SessionParser
     from recall.parsers.discovery import DiscoveryScope
     from recall.services.coordinator import (
@@ -261,7 +261,7 @@ if TYPE_CHECKING:
     from recall.services.indexer import IndexSummary, SessionContextStats
     from recall.services.live import LiveCoverage, LivePage
     from recall.services.reconciler import ScheduledSource
-    from recall.services.source_view import Explained, SourceView
+    from recall.services.source_view import Explained
     from recall.services.usage_harvest import HarvestResult
     from recall.services.watcher import LiveWatchRuntime
 
@@ -6062,7 +6062,8 @@ class RpcServer:
             await asyncio.gather(*waits, return_exceptions=True)
 
     async def _look(self, cfg: AppConfig, *, files: bool) -> InventoryLook:
-        """Compare every source that has a view with the filesystem."""
+        """Compare every source that has a view with the catalog and the filesystem."""
+        from recall.db.source_files import SourceCatalog
         from recall.parsers import all_parsers
         from recall.services.source_view import look_at
 
@@ -6073,11 +6074,17 @@ class RpcServer:
             parser.source.value: self._source_views.get(parser, database_epoch=epoch)
             for parser in all_parsers(cfg.sources)
         }
+        held = await self._run_readonly(
+            lambda conn: SourceCatalog(conn, clock=time.time).present_transcripts()
+        )
         sources = await self._await_shared_conn_work(
             self._jobs.start(
                 JobLane.WRITER,
                 "inventory look",
-                lambda: {source: look_at(view, files=files) for source, view in views.items()},
+                lambda: {
+                    source: look_at(view, held.get(source, {}), files=files)
+                    for source, view in views.items()
+                },
             ),
             "inventory look",
         )
@@ -6173,7 +6180,7 @@ class RpcServer:
         from recall.db.source_files import SourceCatalog
         from recall.parsers import all_parsers
         from recall.parsers.discovery import renew_scope
-        from recall.services.source_view import Explained, look_at
+        from recall.services.source_view import Explained
 
         epoch = look.database_epoch
         scans = await self._run_readonly(
@@ -6194,10 +6201,7 @@ class RpcServer:
             if view is not None and (found.view is None or view.scope is not found.view.scope):
                 # The look began before the view had its present directories.
                 async with self._look_lock:
-                    found = await self._await_shared_conn_work(
-                        self._jobs.start(JobLane.WRITER, "inventory look", bind(look_at, view)),
-                        "inventory look",
-                    )
+                    found = (await self._look(cfg, files=True)).sources[source]
             reason: str | None = None
             if not isinstance(found, Explained):
                 reason = found.reason
@@ -6269,14 +6273,12 @@ class RpcServer:
         """Walk one source completely; return why it supports no view, None when it does."""
         from recall.db.source_files import PresentSource, SourceCatalog
         from recall.services.coordinator import prepare_raw_cycle
-        from recall.services.reconciler import CapturedSource, InventoryBatch, unobserved
-        from recall.services.source_view import CompleteWalk
+        from recall.services.reconciler import InventoryBatch, unobserved
+        from recall.services.source_view import SourceView
 
-        # What the walk captured is kept for its view until something rules one out.
         events = prepare_raw_cycle(cfg, source=parser.source, cancelled=self._shutdown_event.is_set)
         generation = None
         confirmed_count = 0
-        observed: list[CapturedSource] = []
         unsupported: str | None = None
         scope: DiscoveryScope | None = None
         # The walked root's catalog, read once per walk: filtering batches
@@ -6295,10 +6297,6 @@ class RpcServer:
                 if captured.refused:
                     refusal = captured.refused[0]
                     unsupported = f"{refusal.error}: {refusal.source_path}"
-                if unsupported is None:
-                    observed.extend(captured.files)
-                else:
-                    observed.clear()
                 event = replace(event, event=unobserved(captured, present))
                 confirmed_count += len(captured.files) - len(event.event.files)
                 if not event.event.has_updates:
@@ -6354,29 +6352,21 @@ class RpcServer:
         if scope.irregular is not None:
             return scope.irregular
         walked_scope, walked_at = scope, time.monotonic()
-        walk = await self._await_shared_conn_work(
-            self._jobs.start(
-                JobLane.WRITER,
-                "retain walk",
-                lambda: CompleteWalk.of(
-                    parser, walked_scope, observed, database_epoch=epoch, walked_at=walked_at
-                ),
-            ),
-            "retain walk",
-        )
 
         @self._database.unit("retain_view")
         def retain_view(conn: duckdb.DuckDBPyConnection) -> str | None:
-            # In a writer turn, so no observation falls between the catalog this
-            # reads and the view it installs.
             if epoch != self._database_epoch:
                 return "database replaced"
-            view = walk.view(
+            view = SourceView.after_walk(
+                parser,
+                walked_scope,
                 SourceCatalog(conn, clock=time.time),
+                database_epoch=epoch,
+                walked_at=walked_at,
                 process_started_at=self._process_started_at,
             )
             if view is None:
-                return "the catalog holds something else, or an older scan"
+                return "the catalog holds a departed transcript, or an older scan"
             self._source_views.install(view)
             return None
 
@@ -6418,14 +6408,8 @@ class RpcServer:
                 return None
             return persist_inventory_batch(SourceCatalog(conn, clock=time.time), batch)
 
-        def persist_and_record() -> tuple[str, ...] | None:
-            changed = persist_observations()
-            if changed is not None:
-                self._source_views.record(batch.files)
-            return changed
-
         changed = await self._writer_call(
-            persist_and_record, "known source batch", affects_enrichment=False
+            persist_observations, "known source batch", affects_enrichment=False
         )
         if changed is None:
             return (), failures, refusals
@@ -6437,9 +6421,14 @@ class RpcServer:
         return changed, failures, refusals
 
     async def _run_active_observation_loop(self) -> None:
-        """Look at recently written transcripts whether or not an event named them."""
+        """Look at recently written transcripts whether or not an event named them.
+
+        The catalog names them, so whatever last observed a transcript, and
+        however, this compares the disk with that observation.
+        """
         from recall.parsers import all_parsers
-        from recall.services.coordinator import OBSERVATION_BATCH_LIMIT, active_observation_page
+        from recall.services.coordinator import active_observation_page
+        from recall.services.source_view import is_unchanged
 
         cursor = None
         failures: list[str] = []
@@ -6447,38 +6436,30 @@ class RpcServer:
             config = self._load_runtime_config()
             epoch = self._database_epoch
             try:
-                parsers = all_parsers(config.sources)
-                views = [self._source_views.get(parser, database_epoch=epoch) for parser in parsers]
-                if all(view is not None for view in views):
-                    since = time.time() - config.daemon.live_idle_threshold
-                    held = [view for view in views if view is not None]
+                page = await self._run_readonly(
+                    lambda conn, config=config, cursor=cursor: active_observation_page(
+                        config, conn=conn, cursor=cursor, now=time.time()
+                    )
+                )
+                cursor = page.next_cursor if epoch == self._database_epoch else None
 
-                    def written(held: list[SourceView] = held, since: float = since):
-                        return tuple(
-                            SourcePath(view.source, path)
-                            for view in held
-                            for path in view.changed_since(since)
-                        )
+                def written(
+                    config: AppConfig = config, active: tuple[HeldTranscript, ...] = page.targets
+                ) -> tuple[SourcePath, ...]:
+                    parsers = {item.source.value: item for item in all_parsers(config.sources)}
+                    return tuple(
+                        SourcePath(item.source, item.path)
+                        for item in active
+                        if not is_unchanged(parsers[item.source], item)
+                    )
 
-                    found = await self._await_shared_conn_work(
+                targets: tuple[SourcePath, ...] = ()
+                if page.targets:
+                    targets = await self._await_shared_conn_work(
                         self._jobs.start(JobLane.WRITER, "active observation", written),
                         "active observation",
                     )
-                    cursor = None
-                    batches = [
-                        found[start : start + OBSERVATION_BATCH_LIMIT]
-                        for start in range(0, len(found), OBSERVATION_BATCH_LIMIT)
-                    ]
-                else:
-                    # Until every source has a view, the catalog names the active paths.
-                    page = await self._run_readonly(
-                        lambda conn, config=config, cursor=cursor: active_observation_page(
-                            config, conn=conn, cursor=cursor, now=time.time()
-                        )
-                    )
-                    cursor = page.next_cursor if epoch == self._database_epoch else None
-                    batches = [page.targets] if page.targets else []
-                for targets in batches:
+                if targets:
                     changed, errors, _refusals = await self._observe_known_sources(
                         config, targets, epoch=epoch
                     )
@@ -7004,13 +6985,7 @@ class RpcServer:
                     SourceCatalog(conn, clock=time.time), batch, notification=True
                 )
 
-            def persist_and_record(persist=persist, batch=batch) -> tuple[str, ...] | None:
-                changed = persist()
-                if changed is not None:
-                    self._source_views.record(batch.files)
-                return changed
-
-            changed = await self._writer_call(persist_and_record, "watch observation batch")
+            changed = await self._writer_call(persist, "watch observation batch")
             if changed is None:
                 return observed_any
             for item in batch.refused:

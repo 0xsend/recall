@@ -12,13 +12,13 @@ from recall._native import duckdb_connect
 from recall.core.config import AppConfig
 from recall.core.types import Source
 from recall.db.schema import ensure_schema
-from recall.db.source_files import SourceCatalog
+from recall.db.source_files import SourceCatalog, source_key
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services.coordinator import capture_path, persist_prepared_inventory, prepare_raw_cycle
-from recall.services.reconciler import CapturedSource, InventoryBatch, InventoryResult
+from recall.services.reconciler import InventoryResult
 from recall.services.source_view import (
-    CompleteWalk,
     Explained,
+    SourceLook,
     SourceView,
     SourceViews,
     Unexplained,
@@ -49,22 +49,28 @@ class Tree:
         self.catalog = SourceCatalog(self.conn, clock=time.time)
         self.views = SourceViews()
 
-    def walk(self, *, process_started_at: float = 0.0) -> SourceView | None:
+    def walk(
+        self, *, process_started_at: float = 0.0, before_view: Callable[[], object] = lambda: None
+    ) -> SourceView | None:
         """Walk and catalog the source, and keep the view that the walk supports."""
-        captured: list[CapturedSource] = []
         scope = None
         generation = None
         for prepared in prepare_raw_cycle(AppConfig.load(), source=Source.CLAUDE_CODE):
             generation, _ = persist_prepared_inventory(prepared, generation, conn=self.conn)
-            if isinstance(prepared.event, InventoryBatch):
-                captured.extend(prepared.event.files)
-            elif isinstance(prepared.event, InventoryResult):
+            if isinstance(prepared.event, InventoryResult):
                 scope = prepared.event.scope
         assert scope is not None
         if not scope.complete or scope.irregular is not None:
             return None
-        walk = CompleteWalk.of(self.parser, scope, captured, database_epoch=0, walked_at=0.0)
-        view = walk.view(self.catalog, process_started_at=process_started_at)
+        before_view()
+        view = SourceView.after_walk(
+            self.parser,
+            scope,
+            self.catalog,
+            database_epoch=0,
+            walked_at=0.0,
+            process_started_at=process_started_at,
+        )
         if view is not None:
             self.views.install(view)
         return view
@@ -73,15 +79,22 @@ class Tree:
     def view(self) -> SourceView | None:
         return self.views.get(self.parser, database_epoch=0)
 
+    def observe(self, path: Path) -> None:
+        """Catalog a transcript as an event, a request or a commit would."""
+        root, source_path, signature = capture_path(self.parser, path)
+        self.catalog.observe(self.parser.source.value, root, source_path, signature)
+
+    def compare(self, *, files: bool = True) -> SourceLook:
+        held = self.catalog.present_transcripts().get(self.parser.source.value, {})
+        return look_at(self.view, held, files=files)
+
     def look(self, *, files: bool = True) -> set[Path]:
         """What a look finds due; everything due is then observed, as the daemon does."""
-        found = look_at(self.view, files=files)
+        found = self.compare(files=files)
         assert isinstance(found, Explained), found
         for path in found.due:
             root, source_path, signature = capture_path(self.parser, Path(path), scope=found.scope)
-            item = CapturedSource(self.parser.source.value, root, source_path, signature)
-            self.catalog.observe(item.source, root, source_path, signature)
-            self.views.record([item])
+            self.catalog.observe(self.parser.source.value, root, source_path, signature)
         self.views.advance(found)
         return {Path(path) for path in found.due}
 
@@ -116,7 +129,7 @@ def test_an_unobserved_import_stays_due(walked: Tree) -> None:
     imported = _write(walked.project / "nested" / "import.jsonl")
 
     for _ in range(2):
-        found = look_at(walked.view)
+        found = walked.compare()
         assert isinstance(found, Explained)
         assert found.due == (str(imported),)
 
@@ -128,24 +141,52 @@ def test_a_rewrite_that_keeps_size_and_time_is_found(walked: Tree) -> None:
     assert walked.look() == set()
 
 
-def test_a_write_between_the_walk_and_its_view_is_found(tree: Tree) -> None:
-    """An event may catalog a transcript again before the walk's view is installed."""
-    persist = tree.catalog.present_signatures
+def test_a_write_after_an_observation_the_view_was_not_told_of_is_found(walked: Tree) -> None:
+    """An event, a request or a commit may observe a transcript between two looks."""
+    _write(walked.first, "{}\n{}\n")
+    walked.observe(walked.first)
+    assert walked.look() == set()
 
-    def overtaken(source: str):
-        with tree.first.open("a", encoding="utf-8") as transcript:
-            transcript.write("{}\n")
-        root, path, signature = capture_path(tree.parser, tree.first)
-        tree.catalog.observe(source, root, path, signature)
-        return persist(source)
+    _write(walked.first, "{}\n{}\n{}\n")
 
-    tree.catalog.present_signatures = overtaken
-    view = tree.walk()
-    assert view is not None
+    assert walked.look() == {walked.first}
 
-    # The look at active transcripts must not wait for the look at every one.
-    assert view.changed_since(time.time()) == [str(tree.first)]
-    assert tree.look() == {tree.first}
+
+def test_a_transcript_back_under_its_name_is_found(walked: Tree) -> None:
+    """The directory lists the same names as before, but the catalog holds the source missing."""
+    path = str(walked.first)
+    walked.catalog.mark_missing([source_key(walked.parser.source.value, path)])
+
+    assert walked.look() == {walked.first}
+    assert path in walked.catalog.present_transcripts()[walked.parser.source.value]
+
+
+def test_what_another_root_brought_into_the_catalog_is_not_looked_at(
+    walked: Tree, tmp_path: Path
+) -> None:
+    """`recall index --root` catalogs transcripts the daemon's own roots do not hold."""
+    foreign = _write(tmp_path / "other" / "projects" / "p" / "foreign.jsonl")
+    _, _, signature = capture_path(walked.parser, walked.first)
+    walked.catalog.observe(
+        walked.parser.source.value, str(tmp_path / "other"), str(foreign), signature
+    )
+
+    found = walked.compare()
+
+    assert isinstance(found, Explained)
+    assert found.due == ()
+    assert foreign not in set(found.recent(0))
+
+
+def test_a_transcript_cataloged_under_another_root_asks_for_a_walk(walked: Tree) -> None:
+    """Only a complete walk may give it to the root that lists it (REQ-RECON-031)."""
+    imported = _write(walked.project / "imported.jsonl")
+    _, path, signature = capture_path(walked.parser, imported)
+    walked.catalog.observe(walked.parser.source.value, str(walked.project), path, signature)
+
+    assert isinstance(walked.compare(), Unexplained)
+    assert walked.walk() is not None
+    assert walked.look() == set()
 
 
 def test_a_sidecar_that_appears_or_changes_makes_its_transcript_due(walked: Tree) -> None:
@@ -215,7 +256,7 @@ def test_what_a_view_cannot_explain_asks_for_a_walk(
     """Only a complete walk may conclude that a source is gone or moved (REQ-RECON-001)."""
     change(walked)
 
-    assert isinstance(look_at(walked.view, files=False), Unexplained)
+    assert isinstance(walked.compare(files=False), Unexplained)
 
 
 @pytest.mark.parametrize(
@@ -247,7 +288,7 @@ def test_an_absent_root_that_cannot_be_examined_asks_for_a_walk(
     else:
         volume.chmod(0)
     try:
-        assert isinstance(look_at(tree.view), Unexplained)
+        assert isinstance(tree.compare(), Unexplained)
     finally:
         volume.chmod(0o700)
 
@@ -257,39 +298,26 @@ def test_a_scan_begun_before_the_process_supports_no_view(tree: Tree) -> None:
     assert tree.walk(process_started_at=time.time() + 60) is None
 
 
-def test_a_catalog_that_holds_more_than_the_walk_saw_supports_no_view(tree: Tree) -> None:
+def test_a_walk_that_leaves_a_departed_transcript_supports_no_view(tree: Tree) -> None:
     """A walk can leave a departed source for a later one; until then only walks see it."""
-    root, path, signature = capture_path(tree.parser, tree.first)
-    departed = str(Path(path).with_name("departed.jsonl"))
-    persist = tree.catalog.present_signatures
 
-    def with_departed(source: str):
-        tree.catalog.observe(source, root, departed, signature)
-        return persist(source)
+    def catalog_departed() -> None:
+        root, path, signature = capture_path(tree.parser, tree.first)
+        departed = str(Path(path).with_name("departed.jsonl"))
+        tree.catalog.observe(tree.parser.source.value, root, departed, signature)
 
-    tree.catalog.present_signatures = with_departed
-
-    assert tree.walk() is None
+    assert tree.walk(before_view=catalog_departed) is None
 
 
 @pytest.mark.parametrize("name", ["new.jsonl", "nested/deep/new.jsonl"])
 def test_a_session_created_during_a_walk_does_not_cost_the_view(tree: Tree, name: str) -> None:
-    """Its event may catalog it before the walk ends; the next look must still find it."""
-    created: list[Path] = []
-    present_signatures = tree.catalog.present_signatures
+    """Its event may catalog it before the walk ends; later writes must still be found."""
+    created = tree.project / name
 
-    def with_created(source: str):
-        path = _write(tree.project / name)
-        root, source_path, signature = capture_path(tree.parser, path)
-        tree.catalog.observe(source, root, source_path, signature)
-        created.append(Path(source_path))
-        return present_signatures(source)
-
-    tree.catalog.present_signatures = with_created
-
-    assert tree.walk() is not None
-    assert tree.look(files=False) == set(created)
-    assert tree.look() == set()
+    assert tree.walk(before_view=lambda: tree.observe(_write(created))) is not None
+    assert tree.look(files=False) == set()
+    _write(created, "{}\n{}\n")
+    assert tree.look() == {created}
 
 
 @pytest.mark.parametrize("name", ["brief.jsonl", "nested/brief.jsonl"])
@@ -297,33 +325,22 @@ def test_a_session_that_leaves_before_the_first_look_after_a_walk_asks_for_a_wal
     tree: Tree, name: str
 ) -> None:
     """The directory holds again what the walk listed, but the catalog holds more."""
-    present_signatures = tree.catalog.present_signatures
     brief = tree.project / name
-
-    def with_brief(source: str):
-        _write(brief)
-        root, source_path, signature = capture_path(tree.parser, brief)
-        tree.catalog.observe(source, root, source_path, signature)
-        return present_signatures(source)
-
-    tree.catalog.present_signatures = with_brief
-    assert tree.walk() is not None
+    assert tree.walk(before_view=lambda: tree.observe(_write(brief))) is not None
 
     brief.unlink()
 
-    assert isinstance(look_at(tree.view, files=False), Unexplained)
-    assert isinstance(look_at(tree.view), Unexplained)
+    assert isinstance(tree.compare(files=False), Unexplained)
+    assert isinstance(tree.compare(), Unexplained)
 
 
 def test_a_view_is_not_changed_by_what_happens_after_it_was_read(walked: Tree) -> None:
     before = walked.view
     assert before is not None
-    held, directories = dict(before.files), dict(before.scope.directories)
+    directories = dict(before.scope.directories)
 
     imported = _write(walked.project / "nested" / "import.jsonl")
-    _write(walked.first, "[]\n")
-    assert walked.look() == {imported, walked.first}
+    assert walked.look() == {imported}
 
     assert walked.view is not before
-    assert before.files == held
     assert before.scope.directories == directories

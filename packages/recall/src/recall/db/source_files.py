@@ -7,12 +7,10 @@ import binascii
 import hashlib
 import json
 import re
-import threading
-import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Protocol, cast
+from typing import NamedTuple, cast
 
 import duckdb
 
@@ -93,44 +91,24 @@ SOURCE_CURRENT = (
 )
 
 
-class PresenceObserver(Protocol):
-    """Whoever keeps a copy of which transcripts the catalog holds as present."""
+class HeldTranscript(NamedTuple):
+    """One present transcript as the catalog last observed it."""
 
-    def admitted(self, source: str, paths: Sequence[str]) -> None:
-        """Called before a catalog holds these as present.
-
-        The transaction may still roll back, and the catalog may be another
-        database's, so this says what to look at, not what is there.
-        """
-        ...
-
-
-_presence_lock = threading.Lock()
-_presence_observers: weakref.WeakSet[PresenceObserver] = weakref.WeakSet()
+    source: str
+    path: str
+    root: str
+    dev: int | None
+    inode: int | None
+    ctime_ns: int
+    mtime_ns: int
+    size: int
+    sidecar_signature: str
 
 
-def observe_presence(observer: PresenceObserver) -> None:
-    """Tell `observer`, while it lives, of every transcript any catalog admits."""
-    with _presence_lock:
-        _presence_observers.add(observer)
-
-
-def _admit(arrivals: Iterable[tuple[str, str]]) -> None:
-    """Announce `(source, path)` rows about to become present.
-
-    Every statement that can make a row present is preceded by this, so no copy
-    of the catalog's membership can miss one.
-    """
-    by_source: dict[str, list[str]] = {}
-    for source, path in arrivals:
-        by_source.setdefault(source, []).append(path)
-    if not by_source:
-        return
-    with _presence_lock:
-        observers = list(_presence_observers)
-    for observer in observers:
-        for source, paths in by_source.items():
-            observer.admitted(source, paths)
+# In the order of `HeldTranscript`'s fields.
+HELD_COLUMNS = (
+    "source, source_path, root_path, dev, inode, ctime_ns, mtime_ns, size, sidecar_signature"
+)
 
 
 @dataclass(frozen=True)
@@ -490,11 +468,6 @@ class SourceCatalog:
                 writes.append(observation)
         if not writes:
             return ()
-        _admit(
-            (source, path)
-            for source, _root, path, _signature in writes
-            if (row := persisted.get(source_key(source, path))) is None or row[1]
-        )
         if all(source_key(item[0], item[2]) in persisted for item in writes) and (
             len(writes) <= _KEYED_OBSERVATIONS_MAX
         ):
@@ -689,13 +662,11 @@ class SourceCatalog:
     ) -> None:
         """Record a retryable failure; `present` also clears absence for a source that exists."""
         row = self._conn.execute(
-            "SELECT retry_count, missing FROM source_files WHERE source_key = ?",
+            "SELECT retry_count FROM source_files WHERE source_key = ?",
             [source_key(source, source_path)],
         ).fetchone()
         if row is None:
             raise KeyError(source_path)
-        if present and row[1]:
-            _admit([(source, source_path)])
         retries = min(int(row[0]) + 1, 8)
         delay = min(300.0, float(2**retries))
         self._conn.execute(
@@ -938,15 +909,15 @@ class SourceCatalog:
             list(keys),
         )
 
-    def present_signatures(self, source: str) -> dict[str, SourceSignature]:
-        """Every present transcript of a source, as last observed."""
-        rows = self._conn.execute(
-            """SELECT source_path, dev, inode, ctime_ns, mtime_ns, size,
-                      sidecar_mtime_ns, sidecar_signature
-               FROM source_files WHERE source = ? AND missing = FALSE""",
-            [source],
-        ).fetchall()
-        return {str(row[0]): SourceSignature(*row[1:]) for row in rows}
+    def present_transcripts(self) -> dict[str, dict[str, HeldTranscript]]:
+        """Every present transcript under any root, by source and path."""
+        held: dict[str, dict[str, HeldTranscript]] = {}
+        for row in self._conn.execute(
+            f"SELECT {HELD_COLUMNS} FROM source_files WHERE NOT missing"
+        ).fetchall():
+            item = HeldTranscript._make(row)
+            held.setdefault(item.source, {})[item.path] = item
+        return held
 
     def root_scans(self) -> dict[tuple[str, str], RootScan]:
         """The latest durable scan of each `(source, root)` that ever began one."""

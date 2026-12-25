@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -382,38 +382,16 @@ class DiscoveryScope:
         roots = parser.default_roots() if parser.roots is None else parser.roots
         return self.pattern == parser.file_pattern and self._configured == tuple(roots)
 
-    def arrived_later(self, path: Path) -> bool:
-        """Whether a transcript came after this scope listed the directory it entered.
-
-        That directory's timestamps then differ from the ones held here, or are
-        not settled, so `refreshed` lists it again and finds the transcript.
-        """
-        try:
-            entered = transcript_file(path)
-            entered.lstat()
-        except OSError:
-            return False
-        while entered.parent not in self.directories:
-            if entered.parent == entered:
-                return False
-            entered = entered.parent
-        listed = self.directories[entered.parent]
-        return entered.name not in listed.transcripts | listed.subdirectories
-
-    def unlisted(self, paths: Iterable[str]) -> str | None:
-        """The first of these transcripts that no directory here lists, if any."""
-        listed = {
-            str(directory.path): directory.transcripts for directory in self.directories.values()
+    def listed(self) -> dict[str, str]:
+        """The owning root of every transcript in the listings held here, by its path."""
+        return {
+            os.path.join(directory.path, plain_transcript_name(name)): str(directory.root)
+            for directory in self.directories.values()
+            for name in directory.transcripts
         }
-        for path in paths:
-            parent, name = os.path.split(path)
-            names = listed.get(parent, frozenset())
-            if name not in names and name not in map(plain_transcript_name, names):
-                return path
-        return None
 
-    def refreshed(self) -> tuple[DiscoveryScope, tuple[Path, ...]]:
-        """The scope as the filesystem now stands, and the transcripts that appeared.
+    def refreshed(self) -> DiscoveryScope:
+        """The scope as the filesystem now stands.
 
         Costs one stat for each directory, and a listing for each that changed.
         Raises `WalkRequired`, or the `OSError` met, for anything but plain
@@ -441,24 +419,23 @@ class DiscoveryScope:
                 raise WalkRequired(f"directory replaced: {directory.path}")
             changed.append((directory, identity))
         if not changed:
-            return self, ()
+            return self
         scope = DiscoveryScope(self.source, self.pattern, self.roots, cancelled=self._cancelled)
         scope.directories = dict(self.directories)
         scope.discovered_counts = self.discovered_counts
         scope.root_spellings = self.root_spellings
         scope.source_wide = True
         scope._configured = self._configured
-        appeared = [path for item in changed for path in scope._read_again(*item)]
+        for directory, identity in changed:
+            scope._read_again(directory, identity)
         if not scope.complete:
             raise WalkRequired(scope.failures[0])
         if scope.irregular is not None:
             raise WalkRequired(scope.irregular)
-        return scope, tuple(appeared)
+        return scope
 
-    def _read_again(
-        self, directory: Directory, identity: tuple[int, int, int, int]
-    ) -> Iterator[Path]:
-        """Replace one directory's listing, admit what is new, and yield new transcripts."""
+    def _read_again(self, directory: Directory, identity: tuple[int, int, int, int]) -> None:
+        """Replace one directory's listing and admit what is new."""
         listed_at_ns = time.time_ns()
         entries = self._entries(directory.path, directory.root)
         if entries is None:
@@ -479,17 +456,16 @@ class DiscoveryScope:
         for name in sorted(subdirectories - directory.subdirectories):
             self._visit(directory.path / name, directory.root, depth, parent=directory.path)
         self._unread.clear()
-        added = [(directory.path, transcripts - directory.transcripts)]
+        appeared = [(directory.path, transcripts - directory.transcripts)]
         # Insertion order puts what was just visited after what was held.
-        added += [
+        appeared += [
             (item.path, item.transcripts) for item in islice(self.directories.values(), held, None)
         ]
-        for path, names in added:
-            for name in sorted(names):
+        for path, names in appeared:
+            for name in names:
                 if plain_transcript_name(name) != name:
                     # Its plain sibling decides which of the two is current.
                     raise WalkRequired(f"compressed transcript appeared: {path / name}")
-                yield path / name
 
     def _depth(self, directory: Directory) -> int:
         depth = 0

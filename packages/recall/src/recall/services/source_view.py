@@ -1,10 +1,9 @@
 """What a complete walk found, kept so the next look costs stat calls, not a walk.
 
-A view holds one source's directories and every transcript the catalog holds as
-present: the catalog announces each one it admits, whoever admits it. A look
-compares both with the filesystem. It either explains every difference or reports
-that only a complete walk can, and the walk stays the only authority on absence
-(REQ-RECON-001).
+A view holds one source's directory listings and nothing the catalog knows. A look
+reads the catalog's present transcripts, compares them with the listings and the
+filesystem, and either explains every difference or reports that only a complete
+walk can: the walk stays the only authority on absence (REQ-RECON-001).
 
 Views, looks and everything they hold are values: nothing changes one after it is
 built, so any thread may read one while another replaces it in `SourceViews`.
@@ -14,118 +13,99 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from recall.core.transcripts import transcript_file
-from recall.db.source_files import (
-    RootScan,
-    SourceCatalog,
-    SourceSignature,
-    observe_presence,
-)
+from recall.db.source_files import HeldTranscript, RootScan, SourceCatalog
 from recall.parsers.discovery import DiscoveryParser, DiscoveryScope, WalkRequired
-from recall.services.reconciler import (
-    CapturedSource,
-    InventoryParser,
-    SidecarIdentity,
-    sidecar_digest,
-    sidecar_identities,
-)
+from recall.services.reconciler import InventoryParser, capture_sidecars, sidecar_digest
 
-FileIdentity = tuple[int | None, int | None, int, int, int]
+# What a parser that declares no sidecars for a path records for it.
+_NO_SIDECARS = sidecar_digest(())
 
 
-def _file_identity(path: str) -> FileIdentity:
-    status = os.stat(path)
-    return (
-        status.st_dev,
-        status.st_ino,
-        status.st_ctime_ns,
-        status.st_mtime_ns,
-        status.st_size,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class FileFacts:
-    """One transcript and its sidecars as the catalog holds them."""
-
-    physical: str
-    identity: FileIdentity
-    sidecar_paths: tuple[Path, ...]
-    sidecars: tuple[SidecarIdentity, ...]
-
-    @property
-    def mtime_ns(self) -> int:
-        return self.identity[3]
-
-    def unchanged(self) -> bool:
-        try:
-            return _file_identity(self.physical) == self.identity and (
-                not self.sidecar_paths or sidecar_identities(self.sidecar_paths) == self.sidecars
-            )
-        except OSError:
-            # The capture that follows owns the diagnosis.
-            return False
-
-
-def file_facts(parser: InventoryParser, item: CapturedSource) -> FileFacts | None:
-    """The facts behind an observation, or None when its sidecars have moved on since."""
-    path = Path(item.source_path)
-    signature = item.signature
-    sidecar_paths = tuple(sorted(parser.sidecar_paths(path)))
-    sidecars: tuple[SidecarIdentity, ...] = ()
+def is_unchanged(parser: InventoryParser, held: HeldTranscript) -> bool:
+    """Whether the transcript and its sidecars are still what the catalog recorded."""
     try:
-        physical = transcript_file(path)
-        if sidecar_paths:
-            sidecars = sidecar_identities(sidecar_paths)
-            if sidecar_digest(sidecars) != signature.sidecar_signature:
-                return None
+        try:
+            status = os.stat(held.path)
+        except FileNotFoundError:
+            # Compressed since, or absent.
+            status = transcript_file(Path(held.path)).stat()
+        return (
+            status.st_dev == held.dev
+            and status.st_ino == held.inode
+            and status.st_ctime_ns == held.ctime_ns
+            and status.st_mtime_ns == held.mtime_ns
+            and status.st_size == held.size
+            # A path alone decides which sidecars a parser declares for it.
+            and (
+                held.sidecar_signature == _NO_SIDECARS
+                or capture_sidecars(parser, Path(held.path))[1] == held.sidecar_signature
+            )
+        )
     except OSError:
-        return None
-    return FileFacts(
-        str(physical),
-        (
-            signature.dev,
-            signature.inode,
-            signature.ctime_ns,
-            signature.mtime_ns,
-            signature.size,
-        ),
-        sidecar_paths,
-        sidecars,
-    )
+        # The capture that follows owns the diagnosis.
+        return False
 
 
 @dataclass(frozen=True)
 class SourceView:
-    """One source's walked membership and the file facts the catalog holds for it."""
+    """One source's directories, as a complete walk or a later look listed them."""
 
     parser: InventoryParser
     scope: DiscoveryScope
-    # Every transcript the catalog holds as present. One without facts counts as
-    # changed until it is observed again.
-    files: Mapping[str, FileFacts | None]
     # The durable scan of each root that this view rests on. Another scan of the
     # same root, finished or not, leaves the view without support.
     scans: Mapping[str, RootScan]
     database_epoch: int
     walked_at: float
 
+    @classmethod
+    def after_walk(
+        cls,
+        parser: InventoryParser,
+        scope: DiscoveryScope,
+        catalog: SourceCatalog,
+        *,
+        database_epoch: int,
+        walked_at: float,
+        process_started_at: float,
+    ) -> SourceView | None:
+        """The view that a finished walk of a plain tree supports, if any.
+
+        None when a root's durable scan is not a complete one begun by this
+        process: the same condition readiness reports (REQ-DAEMON-079).
+        None also when the walk left a departed transcript present, because
+        every look would then ask for another walk.
+        """
+        assert scope.complete and scope.source_wide and scope.irregular is None
+        recorded = catalog.root_scans()
+        scans: dict[str, RootScan] = {}
+        for root in map(str, scope.roots):
+            scan = recorded.get((scope.source, root))
+            if scan is None or not scan.complete or scan.started_at < process_started_at:
+                return None
+            scans[root] = scan
+        listed = scope.listed()
+        for held in catalog.present_transcripts().get(scope.source, {}).values():
+            if held.root in scans and held.path not in listed and not _exists(held.path):
+                return None
+        return cls(parser, scope, scans, database_epoch, walked_at)
+
     @property
     def source(self) -> str:
         return self.scope.source
 
-    def changed_since(self, since: float) -> list[str]:
-        """Transcripts written at or after `since` (epoch seconds) that may have changed again."""
-        since_ns = int(since * 1e9)
-        return [
-            path
-            for path, facts in self.files.items()
-            if facts is None or (facts.mtime_ns >= since_ns and not facts.unchanged())
-        ]
+
+def _exists(path: str) -> bool:
+    try:
+        transcript_file(Path(path)).lstat()
+    except OSError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -134,14 +114,16 @@ class Explained:
 
     view: SourceView
     scope: DiscoveryScope
+    # The source's present transcripts, read from the catalog when the look began.
+    held: Mapping[str, HeldTranscript]
     due: tuple[str, ...]
 
     def recent(self, since: float) -> Iterator[Path]:
         """Transcripts that may have been written at or after `since` (epoch seconds)."""
         since_ns = int(since * 1e9)
         due = frozenset(self.due)
-        for path, facts in self.view.files.items():
-            if path not in due and facts is not None and facts.mtime_ns >= since_ns:
+        for path, held in self.held.items():
+            if held.mtime_ns >= since_ns and held.root in self.view.scans and path not in due:
                 yield Path(path)
         yield from map(Path, self.due)
 
@@ -173,93 +155,36 @@ class InventoryLook:
         return found if isinstance(found, Explained) and found.scope.covers(parser) else None
 
 
-def look_at(view: SourceView | None, *, files: bool = True) -> SourceLook:
-    """Compare one source with the filesystem.
+def look_at(
+    view: SourceView | None, held: Mapping[str, HeldTranscript], *, files: bool = True
+) -> SourceLook:
+    """Compare one source's directories and present transcripts with the filesystem.
 
-    Without `files`, only what a directory reveals: paths that came or went.
+    `held` is read before this begins, so whatever it names had a directory entry
+    by the time the directories are examined. Without `files`, only what a
+    directory reveals: paths that came or went.
     """
     if view is None:
         return Unexplained("no view", None)
     try:
-        scope, appeared = view.scope.refreshed()
+        scope = view.scope.refreshed()
     except (WalkRequired, OSError, RuntimeError) as error:
         return Unexplained(str(error), view)
-    if scope is not view.scope and (gone := scope.unlisted(view.files)) is not None:
-        return Unexplained(f"transcript gone: {gone}", view)
+    listed = scope.listed()
+    for path, item in held.items():
+        if item.root in view.scans and path not in listed:
+            return Unexplained(f"transcript gone: {path}", view)
     due: list[str] = []
-    for path in map(str, appeared):
-        facts = view.files.get(path)
-        # A plain transcript takes over from the compressed one its facts describe.
-        if facts is None or facts.physical != path or not facts.unchanged():
+    for path, root in listed.items():
+        item = held.get(path)
+        if item is None:
             due.append(path)
-    if files:
-        due.extend(
-            path for path, facts in view.files.items() if facts is None or not facts.unchanged()
-        )
-    return Explained(view, scope, tuple(dict.fromkeys(due)))
-
-
-@dataclass(frozen=True)
-class CompleteWalk:
-    """A finished walk of a plain tree, not yet compared with the catalog."""
-
-    parser: InventoryParser
-    scope: DiscoveryScope
-    signatures: Mapping[str, SourceSignature]
-    files: Mapping[str, FileFacts | None]
-    database_epoch: int
-    walked_at: float
-
-    @classmethod
-    def of(
-        cls,
-        parser: InventoryParser,
-        scope: DiscoveryScope,
-        captured: Iterable[CapturedSource],
-        *,
-        database_epoch: int,
-        walked_at: float,
-    ) -> CompleteWalk:
-        assert scope.complete and scope.source_wide and scope.irregular is None
-        items = {item.source_path: item for item in captured}
-        return cls(
-            parser,
-            scope,
-            {path: item.signature for path, item in items.items()},
-            {path: file_facts(parser, item) for path, item in items.items()},
-            database_epoch,
-            walked_at,
-        )
-
-    def view(self, catalog: SourceCatalog, *, process_started_at: float) -> SourceView | None:
-        """The view this walk supports, read in the writer turn that installs it.
-
-        None when the catalog holds other transcripts than the walk saw, except
-        those an event cataloged while the walk ran, which the view then holds
-        without facts.
-        None also when a root's durable scan is not a complete one begun by this
-        process: the same condition readiness reports (REQ-DAEMON-079).
-        """
-        held = catalog.present_signatures(self.scope.source)
-        if self.signatures.keys() - held.keys():
-            return None
-        unseen = held.keys() - self.signatures.keys()
-        if not all(self.scope.arrived_later(Path(path)) for path in unseen):
-            return None
-        recorded = catalog.root_scans()
-        scans: dict[str, RootScan] = {}
-        for root in map(str, self.scope.roots):
-            scan = recorded.get((self.scope.source, root))
-            if scan is None or not scan.complete or scan.started_at < process_started_at:
-                return None
-            scans[root] = scan
-        files = {
-            path: self.files[path] if self.signatures.get(path) == signature else None
-            for path, signature in held.items()
-        }
-        return SourceView(
-            self.parser, self.scope, files, scans, self.database_epoch, self.walked_at
-        )
+        elif item.root != root:
+            # Only a walk may give a transcript to another root.
+            return Unexplained(f"transcript cataloged under another root: {path}", view)
+        elif files and not is_unchanged(view.parser, item):
+            due.append(path)
+    return Explained(view, scope, held, tuple(due))
 
 
 class SourceViews:
@@ -268,7 +193,6 @@ class SourceViews:
     def __init__(self) -> None:
         self._views: dict[str, SourceView] = {}
         self._lock = threading.Lock()
-        observe_presence(self)
 
     def get(self, parser: DiscoveryParser, *, database_epoch: int) -> SourceView | None:
         """The view of the parser's present configuration in this database, if any."""
@@ -289,38 +213,6 @@ class SourceViews:
     def clear(self) -> None:
         with self._lock:
             self._views.clear()
-
-    def admitted(self, source: str, paths: Sequence[str]) -> None:
-        """Hold what the catalog is about to hold, to be looked at until it is recorded."""
-        with self._lock:
-            view = self._views.get(source)
-            if view is not None:
-                self._views[source] = replace(
-                    view, files={**view.files, **dict.fromkeys(paths, None)}
-                )
-
-    def record(self, captured: Iterable[CapturedSource]) -> None:
-        """Remember observations in the writer turn that committed them.
-
-        A capture the view does not hold is one the catalog refused.
-        """
-        by_source: dict[str, list[CapturedSource]] = {}
-        for item in captured:
-            by_source.setdefault(item.source, []).append(item)
-        for source, items in by_source.items():
-            with self._lock:
-                view = self._views.get(source)
-            if view is None:
-                continue
-            facts = {
-                item.source_path: file_facts(view.parser, item)
-                for item in items
-                if item.source_path in view.files
-            }
-            with self._lock:
-                current = self._views.get(source)
-                if current is not None:
-                    self._views[source] = replace(current, files={**current.files, **facts})
 
     def advance(self, look: Explained) -> None:
         """Adopt the directories of a look whose due transcripts are all observed.

@@ -39,10 +39,12 @@ from recall.db import claude_usage
 from recall.db.fts_sidecar_stage import OwnedKeywordTurn, Publication
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.source_files import (
+    HELD_COLUMNS,
     SOURCE_CURRENT,
     SOURCE_PARKED_UNSUPPORTED,
     SOURCE_PARKED_UNSUPPORTED_LIMIT,
     CatalogCursor,
+    HeldTranscript,
     SourceCatalog,
     SourceFile,
     SourceSignature,
@@ -682,7 +684,7 @@ def observe_path(
 
 @dataclass(frozen=True)
 class ActiveObservationPage:
-    targets: tuple[SourcePath, ...]
+    targets: tuple[HeldTranscript, ...]
     next_cursor: str | None
 
 
@@ -702,7 +704,7 @@ def active_observation_page(
     )
     scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots) or "FALSE"
     rows = conn.execute(
-        f"""SELECT source, source_path
+        f"""SELECT {HELD_COLUMNS}
             FROM source_files
             WHERE source_key > COALESCE(?, '') AND mtime_ns >= ? AND NOT missing
               AND ({scope}) ORDER BY source_key LIMIT ?""",
@@ -713,7 +715,7 @@ def active_observation_page(
             OBSERVATION_BATCH_LIMIT + 1,
         ],
     ).fetchall()
-    targets = tuple(SourcePath(str(row[0]), str(row[1])) for row in rows[:OBSERVATION_BATCH_LIMIT])
+    targets = tuple(HeldTranscript._make(row) for row in rows[:OBSERVATION_BATCH_LIMIT])
     next_cursor = (
         source_key(targets[-1].source, targets[-1].path)
         if len(rows) > OBSERVATION_BATCH_LIMIT

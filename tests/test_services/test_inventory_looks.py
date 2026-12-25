@@ -6,7 +6,7 @@ import asyncio
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +15,7 @@ import pytest
 from lane_harness import build_lane
 from recall.core.config import AppConfig, SourceConfig
 from recall.core.source_path import SourcePath
-from recall.db.source_files import SourceCatalog, SourceFile, source_key
+from recall.db.source_files import HeldTranscript, SourceCatalog, SourceFile, source_key
 from recall.parsers import SessionParser, all_parsers
 from recall.services import coordinator, rpc_server, source_view
 from recall.services.live_session_set import LiveSessionSet
@@ -330,8 +330,10 @@ def test_a_directory_reported_during_a_look_is_kept_when_that_look_ends(
     began, release = threading.Event(), threading.Event()
     look_at = source_view.look_at
 
-    def held_open(view: SourceView | None, *, files: bool = True) -> SourceLook:
-        found = look_at(view, files=files)
+    def held_open(
+        view: SourceView | None, held: Mapping[str, HeldTranscript], *, files: bool = True
+    ) -> SourceLook:
+        found = look_at(view, held, files=files)
         if files and view is not None and view.source == "claude_code":
             began.set()
             assert release.wait(10)
