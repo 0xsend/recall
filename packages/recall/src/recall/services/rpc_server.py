@@ -5923,11 +5923,11 @@ class RpcServer:
         self._record_keyword_sync(keyword_sync, self._load_runtime_config())
 
         try:
-            await self._reopen_unsupported_parks()
+            await self._reopen_outdated_parks()
         except Exception as err:
-            if self._stop_on_fatal_db(err, "startup_reopen_unsupported_parks"):
+            if self._stop_on_fatal_db(err, "startup_reopen_outdated_parks"):
                 raise
-            logger.warning("startup reopen of unsupported parks failed", exc_info=True)
+            logger.warning("startup reopen of outdated parks failed", exc_info=True)
 
         # Missing search coverage queues a background keyword repair.
         # Fatal storage failures retain the recovery hold and stop serving.
@@ -6287,24 +6287,24 @@ class RpcServer:
             self._fts_repair_error = f"{type(err).__name__}: {err}"
             raise
 
-    async def _reopen_unsupported_parks(self) -> int:
-        """Give unsupported parks an older build left behind one reparse.
+    async def _reopen_outdated_parks(self) -> int:
+        """Give parks an older build left behind one reparse.
 
-        Each unsupported commit stores its parser identity; only a different
-        or absent identity reopens. Supported sources stay untouched, and raw
+        Each park stores its parser identity; only a different or absent
+        identity reopens. Supported sources stay untouched, and raw
         scheduling stays free of reopen writes (REQ-RECON-026, -033).
         """
-        from recall.services.unsupported_diagnostics import reopen_unsupported_parks
+        from recall.services.unsupported_diagnostics import reopen_outdated_parks
 
         reopened = await self._writer_call(
             lambda: self._database.call(
-                "database_work", lambda conn: reopen_unsupported_parks(conn, time.time())
+                "database_work", lambda conn: reopen_outdated_parks(conn, time.time())
             ),
-            "reopen unsupported parks",
+            "reopen outdated parks",
             checkpoint_wakeup=False,
         )
         if reopened:
-            logger.info("reopened %d unsupported parks for one reparse", reopened)
+            logger.info("reopened %d outdated parks for one reparse", reopened)
             self._raw_wakeup.set()
         return reopened
 
@@ -6316,7 +6316,7 @@ class RpcServer:
             is_eligible,
             migration_status,
         )
-        from recall.services.unsupported_diagnostics import reopen_unsupported_parks
+        from recall.services.unsupported_diagnostics import reopen_outdated_parks
 
         cfg = config or self._load_runtime_config()
         if self._shutdown_event.is_set():
@@ -6344,7 +6344,7 @@ class RpcServer:
                     nonlocal reopened
                     if not is_paused(cfg) and is_eligible(conn):
                         begin_migration(conn, cfg, observer=self._jobs)
-                        reopened = reopen_unsupported_parks(conn, time.time())
+                        reopened = reopen_outdated_parks(conn, time.time())
                         return True
                     return False
 
@@ -6361,7 +6361,7 @@ class RpcServer:
 
         reopened = await self._writer_call(_begin, "index migration begin")
         if reopened:
-            logger.info("reopened %d unsupported parks for one reparse", reopened)
+            logger.info("reopened %d outdated parks for one reparse", reopened)
             self._raw_wakeup.set()
 
     async def _run_storage_maintenance(self, *, expected_plan_id: str | None = None) -> None:

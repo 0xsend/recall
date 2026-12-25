@@ -16,16 +16,24 @@ import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from recall.core.models import NormalizationCheckpoint, ParseDiagnostic, SessionMetadata
-from recall.parsers.capture import JsonlCapture
+from recall.core.models import (
+    DIAGNOSTIC_DETAIL_LIMIT,
+    DIAGNOSTIC_RECORD_LIMIT,
+    NormalizationCheckpoint,
+    ParseDiagnostic,
+    SessionMetadata,
+)
+from recall.parsers.capture import START_OF_SOURCE, CaptureStart, JsonlCapture
 
 logger = logging.getLogger(__name__)
+
+_METADATA = "metadata"
+_UNSUPPORTED_RECORDS = "unsupported_records"
 
 
 class UnsupportedResumeState(ValueError):
@@ -53,7 +61,9 @@ def read_resume_state(
         raise UnsupportedResumeState(f"resume state must be a JSON object, got {type(state)!r}")
     if state and offset == 0:
         raise UnsupportedResumeState("resume state carries no meaning at offset zero")
-    unsupported = sorted(key for key in state if key not in supported | {"metadata"})
+    unsupported = sorted(
+        key for key in state if key not in supported | {_METADATA, _UNSUPPORTED_RECORDS}
+    )
     if unsupported:
         raise UnsupportedResumeState(f"unsupported resume state keys: {unsupported}")
     return dict(state)
@@ -67,7 +77,7 @@ def read_resume_metadata(state: Mapping[str, Any], *, offset: int) -> SessionMet
     """
     if offset == 0:
         return SessionMetadata()
-    raw = state.get("metadata")
+    raw = state.get(_METADATA)
     if not isinstance(raw, dict) or set(raw) != set(SessionMetadata.model_fields):
         raise UnsupportedResumeState("resume state lacks complete native metadata")
     try:
@@ -76,6 +86,38 @@ def read_resume_metadata(state: Mapping[str, Any], *, offset: int) -> SessionMet
         return SessionMetadata.model_validate_json(json.dumps(raw), strict=True)
     except (ValidationError, TypeError) as err:
         raise UnsupportedResumeState("unsupported native metadata accumulator") from err
+
+
+def read_resume_start(state: Mapping[str, Any], *, offset: int) -> CaptureStart:
+    """Restore the boundary with the unsupported records its prefix already holds."""
+    if offset == 0:
+        return START_OF_SOURCE
+    raw = state.get(_UNSUPPORTED_RECORDS)
+    if not isinstance(raw, list) or len(raw) > DIAGNOSTIC_RECORD_LIMIT:
+        raise UnsupportedResumeState("resume state lacks its bounded unsupported records")
+    return CaptureStart(
+        offset, tuple(_read_unsupported_record(record, before=offset) for record in raw)
+    )
+
+
+def _read_unsupported_record(raw: Any, *, before: int) -> ParseDiagnostic:
+    match raw:
+        case [int(byte_offset), str(detail)] if (
+            not isinstance(byte_offset, bool)
+            and 0 <= byte_offset < before
+            and 0 < len(detail) <= DIAGNOSTIC_DETAIL_LIMIT
+        ):
+            return ParseDiagnostic("unsupported_record", byte_offset, detail)
+        case _:
+            raise UnsupportedResumeState("malformed unsupported record in resume state")
+
+
+def _unsupported_state(diagnostics: Sequence[ParseDiagnostic]) -> list[list[int | str]]:
+    """The first records only: status stores no more, and one is enough to stay incomplete."""
+    unsupported = [item for item in diagnostics if item.is_unsupported_record]
+    return [
+        [item.byte_offset, item.bounded_detail] for item in unsupported[:DIAGNOSTIC_RECORD_LIMIT]
+    ]
 
 
 def read_resume_flag(state: Mapping[str, Any], key: str, *, required: bool = False) -> bool:
@@ -101,17 +143,20 @@ def resume_checkpoint(
 ) -> NormalizationCheckpoint | None:
     """Stamp the boundary the adapter just captured, or decline to.
 
-    A diagnostic other than an unterminated tail declines. A malformed or
-    oversized record stopped the capture before the boundary. An unsupported
-    record was acknowledged, but a suffix resumed past it would not carry its
-    diagnostic, so only a full parse can keep the gap visible and report the
-    session incomplete; every append to such a source takes the reference
-    path. An unterminated tail was never yielded, so the boundary is the same
-    one a clean parse ending at the last complete record would declare.
+    A malformed or oversized record stopped the capture before the boundary, so
+    it declines. An unsupported record was acknowledged and skipped, as every
+    parse of these bytes skips it; the checkpoint carries its diagnostic, so
+    each later suffix still reports the gap and the session as incomplete. An
+    unterminated tail was never yielded, so the boundary is the same one a
+    clean parse ending at the last complete record would declare.
+
+    Whether the envelope can hold the state is `storable_checkpoint`'s answer.
     """
     assert message_idx_base >= 0 and orphan_tool_call_idx_base >= 0
     assert capture.source_dev is not None and capture.source_inode is not None
-    checkpoint = NormalizationCheckpoint(
+    if not resumable or any(diagnostic.stops_capture for diagnostic in diagnostics):
+        return None
+    return NormalizationCheckpoint(
         parser_revision=parser_revision,
         offset=capture.next_byte_offset,
         prefix_sha256=capture.committed_prefix_sha256,
@@ -119,35 +164,22 @@ def resume_checkpoint(
         orphan_tool_call_idx_base=orphan_tool_call_idx_base,
         source_dev=capture.source_dev,
         source_inode=capture.source_inode,
-        adapter_state={**(adapter_state or {}), "metadata": metadata.model_dump(mode="json")},
+        adapter_state={
+            **(adapter_state or {}),
+            _METADATA: metadata.model_dump(mode="json"),
+            _UNSUPPORTED_RECORDS: _unsupported_state(diagnostics),
+        },
     )
-    verdict = boundary_verdict(
-        checkpoint, resumable=resumable, diagnostics=diagnostics, path=capture.path
-    )
-    assert not capture.stopped or verdict is BoundaryVerdict.RESUMABLE
-    return checkpoint if verdict is BoundaryVerdict.RESUMABLE else None
 
 
-class BoundaryVerdict(Enum):
-    RESUMABLE = "resumable"
-    NOT_RESUMABLE = "not_resumable"
-    DIAGNOSED = "diagnosed"
+def storable_checkpoint(checkpoint: NormalizationCheckpoint, *, path: Path) -> str | None:
+    """Encode the state for the catalog, or decline a state the envelope cannot hold.
 
-
-def boundary_verdict(
-    checkpoint: NormalizationCheckpoint,
-    *,
-    resumable: bool,
-    diagnostics: Sequence[ParseDiagnostic],
-    path: Path,
-) -> BoundaryVerdict:
-    """One eligibility decision for both EOF and artificial record boundaries."""
-    if not all(diagnostic.is_unterminated_tail for diagnostic in diagnostics):
-        return BoundaryVerdict.DIAGNOSED
-    if not resumable:
-        return BoundaryVerdict.NOT_RESUMABLE
+    The answer holds for exactly this state, so ask it of the state that is
+    stored: after the commit has bound it, or where a chunk is cut.
+    """
     try:
-        checkpoint.encode()
+        return checkpoint.encode()
     except ValueError as err:
         logger.warning(
             "normalization checkpoint declined path=%s offset=%s error=%s",
@@ -155,8 +187,7 @@ def boundary_verdict(
             checkpoint.offset,
             err,
         )
-        return BoundaryVerdict.NOT_RESUMABLE
-    return BoundaryVerdict.RESUMABLE
+        return None
 
 
 @dataclass(frozen=True)
@@ -173,8 +204,11 @@ class ChunkTarget:
 
 @dataclass
 class ChunkBudget:
+    """Where one resumed capture may be cut, and the boundary it was cut at."""
+
     target: ChunkTarget | None
     deferred_identities: int = 0
+    _cut: NormalizationCheckpoint | None = None
 
     def accept_deferred(self, identities: int) -> None:
         assert identities >= 0
@@ -195,4 +229,22 @@ class ChunkBudget:
         identities: int,
         checkpoint: Callable[[], NormalizationCheckpoint | None],
     ) -> bool:
-        return self.reached(capture, identities) and checkpoint() is not None
+        """Cut here if the target is met and the state at this record can be stored."""
+        assert self._cut is None
+        if not self.reached(capture, identities):
+            return False
+        boundary = checkpoint()
+        if boundary is None or storable_checkpoint(boundary, path=capture.path) is None:
+            return False
+        self._cut = boundary
+        return True
+
+    def boundary(
+        self, checkpoint: Callable[[], NormalizationCheckpoint | None]
+    ) -> NormalizationCheckpoint | None:
+        """The checkpoint the capture was cut at, else the one where its records ran out.
+
+        A cut returns the very state `stop` accepted. Building it again would
+        let the parse store a state nobody had judged.
+        """
+        return self._cut if self._cut is not None else checkpoint()

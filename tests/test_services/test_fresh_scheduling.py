@@ -184,7 +184,7 @@ def test_an_acknowledged_unsupported_record_stays_visible_without_an_automatic_r
         )
         assert item is not None
         assert item.last_error == "unsupported"
-        assert item.first_pending_at is not None
+        assert item.first_pending_at is None
         assert item.current
         assert item.committed_generation == item.desired_generation
         assert item.committed_offset == path.stat().st_size
@@ -240,7 +240,7 @@ def test_kind_only_unsupported_park_is_rewritten_with_detail_once_per_start(
 
         # Scheduling alone never reopens the park.
         assert not await server._serve_raw_turn()
-        assert await server._reopen_unsupported_parks() == 1
+        assert await server._reopen_outdated_parks() == 1
         assert await server._serve_raw_turn()
 
         item = server._database.call(
@@ -267,7 +267,7 @@ def test_kind_only_unsupported_park_is_rewritten_with_detail_once_per_start(
 
         # The rewritten park stays parked, including across a later start.
         assert not await server._serve_raw_turn()
-        assert await server._reopen_unsupported_parks() == 0
+        assert await server._reopen_outdated_parks() == 0
         assert not await server._serve_raw_turn()
 
     asyncio.run(scenario())

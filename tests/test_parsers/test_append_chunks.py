@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from recall.parsers.checkpoint import ChunkTarget
+from recall.parsers.checkpoint import ChunkTarget, storable_checkpoint
 
 from tests.test_parsers.test_normalization_checkpoint_adapters import (
     CASES,
@@ -77,6 +77,7 @@ def test_req_index_028_codex_charges_deferred_completions_at_acceptance(tmp_path
                 json.dumps(
                     {
                         "type": "event_msg",
+                        "timestamp": f"2026-02-01T00:00:00.{idx:06}Z",
                         "payload": {
                             "type": "item_completed",
                             "item": {
@@ -184,7 +185,8 @@ def test_req_index_028_codex_envelope_decline_extends_to_eof(
         )
     reference = parser.parse(path)
     assert part.reached_end
-    assert part.normalization_checkpoint is None
+    assert part.normalization_checkpoint is not None
+    assert storable_checkpoint(part.normalization_checkpoint, path=path) is None
     assert any("normalization checkpoint declined" in record.message for record in caplog.records)
     assert _message_facts(prefix) + _message_facts(part) == _message_facts(reference)
 

@@ -245,6 +245,11 @@ class TailFacts:
     session_ended: bool = False
 
 
+# How many diagnostics of one source are stored, and how much of each detail.
+DIAGNOSTIC_RECORD_LIMIT = 32
+DIAGNOSTIC_DETAIL_LIMIT = 160
+
+
 @dataclass(frozen=True)
 class ParseDiagnostic:
     """A source record the parser could not safely commit."""
@@ -271,6 +276,25 @@ class ParseDiagnostic:
         so its diagnostic describes content inside the committed prefix.
         """
         return self.kind == "unterminated_tail"
+
+    @property
+    def is_unsupported_record(self) -> bool:
+        return self.kind == "unsupported_record"
+
+    @property
+    def stops_capture(self) -> bool:
+        """Whether complete records from this one on were left unread."""
+        return not (self.is_unterminated_tail or self.is_unsupported_record)
+
+    @property
+    def bounded_detail(self) -> str:
+        """The detail as stored. Bounding a bounded detail changes nothing."""
+        detail = self.detail.strip()
+        # An empty detail would read as an older kind-only payload in status.
+        assert detail, f"{self.kind} diagnostic has no detail"
+        if len(detail) > DIAGNOSTIC_DETAIL_LIMIT:
+            return detail[: DIAGNOSTIC_DETAIL_LIMIT - 3] + "..."
+        return detail
 
 
 NORMALIZATION_CHECKPOINT_VERSION = 3

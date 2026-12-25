@@ -135,8 +135,8 @@ response item are matched one-to-one by source id or observed turn correlation;
 equal ordinary messages remain separate. Compaction replacement history retains
 new readable summary content without replaying already represented occurrences.
 Encrypted reasoning/compaction envelopes supply no invented readable content.
-Unknown semantic records produce diagnostics and prevent a clean checkpoint in
-every adapter. A plain Codex rollout can resume an append from a compatible
+Unknown semantic records produce diagnostics in every adapter, and a checkpoint
+past one carries them (REQ-INDEX-025). A plain Codex rollout can resume an append from a compatible
 normalization checkpoint once the indexer verifies the committed prefix. The
 checkpoint carries turn and cross-record correlation state. Compressed rollouts
 are parsed in full (REQ-PARSE-035). A suffix that requires earlier records

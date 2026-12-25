@@ -380,7 +380,7 @@ def test_antigravity_cli_reads_wal_mode_sidecar_and_refuses_unreadable_sidecar(
             wal_path.chmod(0o644)
 
 
-def test_antigravity_cli_diagnoses_unknown_record_and_declines_checkpoint(tmp_path: Path) -> None:
+def test_antigravity_cli_carries_an_unknown_record_in_its_checkpoint(tmp_path: Path) -> None:
     transcript = tmp_path / "transcript_full.jsonl"
     transcript.write_text(
         '{"step_index":0,"source":"SYSTEM","type":"FUTURE_STEP","status":"DONE","created_at":"2026-11-21T20:00:00Z"}\n',
@@ -389,8 +389,11 @@ def test_antigravity_cli_diagnoses_unknown_record_and_declines_checkpoint(tmp_pa
     result = AntigravityCliParser().parse(transcript)
     assert result.session.is_complete is False
     assert result.next_byte_offset == transcript.stat().st_size
-    assert result.normalization_checkpoint is None
     assert [d.kind for d in result.diagnostics] == ["unsupported_record"]
+    assert result.normalization_checkpoint is not None
+    assert result.normalization_checkpoint.adapter_state["unsupported_records"] == [
+        [0, "record: 'FUTURE_STEP'"]
+    ]
 
 
 def test_antigravity_cli_strips_generic_timestamp_preamble_without_shifting_idx(

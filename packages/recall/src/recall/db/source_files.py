@@ -77,11 +77,15 @@ SOURCE_PARKED_UNSUPPORTED_LIMIT = (
     "= 'unsupported_limit'"
 )
 
+# Nothing observed is left to commit. `first_pending_at` is NULL then, unless the
+# source failed: it dates the wait that status reports, not the last service.
+_CAUGHT_UP = "desired_generation = committed_generation AND committed_offset = size"
+
 # Coverage and inventory share the committed-boundary definition. Unsupported
 # records limit what the parser understood, not whether it published these bytes.
 SOURCE_CURRENT = (
     "NOT missing AND committed_generation > 0"
-    " AND desired_generation = committed_generation AND committed_offset = size"
+    f" AND {_CAUGHT_UP}"
     " AND (last_error IS NULL OR last_error = 'unsupported')"
 )
 
@@ -557,6 +561,7 @@ class SourceCatalog:
         self._conn.execute(
             """UPDATE source_files SET retry_count = ?, next_retry_at = ?,
                    last_error = ?, diagnostics = ?,
+                   first_pending_at = COALESCE(first_pending_at, ?),
                    missing = missing AND NOT ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files)
@@ -566,6 +571,7 @@ class SourceCatalog:
                 self._clock() + delay,
                 error,
                 json.dumps(diagnostics or {}),
+                self._clock(),
                 present,
                 source_key(source, source_path),
             ],
@@ -578,7 +584,7 @@ class SourceCatalog:
         diagnostics: dict[str, object],
         *,
         parser_revision: str,
-        expected_generation: int | None = None,
+        expected_generation: int,
     ) -> bool:
         """Keep unsupported content visible until its source/parser changes or an explicit retry."""
         assert parser_revision
@@ -597,32 +603,37 @@ class SourceCatalog:
         error: str,
         diagnostics: dict[str, object],
         *,
-        expected_generation: int | None = None,
+        expected_generation: int,
     ) -> bool:
-        """A stable incomplete/unsupported input needs changed bytes/parser or an explicit retry."""
-        where = "WHERE source_key = ?"
-        params: list[object] = [
-            error,
-            json.dumps(diagnostics),
-            self._clock(),
-            PARKED_RETRY_AT,
-            source_key(source, source_path),
-        ]
-        if expected_generation is not None:
-            where += " AND desired_generation = ?"
-            params.append(expected_generation)
+        """A stable incomplete/unsupported input needs changed bytes/parser or an explicit retry.
+
+        `expected_generation` is the newest generation whose bytes the caller read.
+        Nothing offers a parked source again until its bytes change, so a source
+        that has already moved past that generation stays pending instead, and
+        this returns False.
+        """
+        key = source_key(source, source_path)
         count = execute_count(
             self._conn,
             f"""UPDATE source_files SET last_error = ?, diagnostics = ?,
                    retry_count = 0,
-                   first_pending_at = COALESCE(first_pending_at, ?), next_retry_at = ?,
+                   first_pending_at = CASE WHEN {_CAUGHT_UP} THEN NULL
+                                           ELSE COALESCE(first_pending_at, ?) END,
+                   next_retry_at = ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files)
-               {where}""",
-            params,
+               WHERE source_key = ? AND desired_generation = ?""",
+            [
+                error,
+                json.dumps(diagnostics),
+                self._clock(),
+                PARKED_RETRY_AT,
+                key,
+                expected_generation,
+            ],
         )
-        if expected_generation is None and count == 0:
-            raise KeyError(source_key(source, source_path))
+        if count == 0 and self.get(source, source_path) is None:
+            raise KeyError(key)
         return count > 0
 
     def force_reconcile(self, source: str, source_path: str) -> None:
@@ -869,6 +880,9 @@ class SourceCatalog:
             recent_args.append(active_since_ns)
             activity_evidence += f" OR ({recent})"
             activity_args.append(active_since_ns)
+        # A reread that owes no bytes is not live work, however recent its file:
+        # an upgrade reopens every park at once, and appends must not queue behind them.
+        activity_evidence = f"NOT ({_CAUGHT_UP}) AND ({activity_evidence})"
         if requested_paths:
             placeholders_requested = ", ".join("?" for _ in requested_paths)
             activity_evidence += f" OR source_key IN ({placeholders_requested})"

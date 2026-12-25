@@ -129,7 +129,10 @@ def test_unknown_harness_metadata_stays_diagnostic(
     path.write_text(json.dumps(record) + "\n")
     result = parser.parse(path)
     assert [d.kind for d in result.diagnostics] == ["unsupported_record"]
-    assert result.normalization_checkpoint is None
+    assert result.normalization_checkpoint is not None
+    assert result.normalization_checkpoint.adapter_state["unsupported_records"] == [
+        [0, result.diagnostics[0].detail]
+    ]
     assert result.next_byte_offset == path.stat().st_size
     assert not result.session.messages
 
@@ -152,5 +155,8 @@ def test_compaction_unknown_items_remain_diagnostic(tmp_path: Path, item: object
     path.write_text(json.dumps(record) + "\n")
     result = CodexParser().parse(path)
     assert [d.kind for d in result.diagnostics] == ["unsupported_record"]
-    assert result.normalization_checkpoint is None
+    assert result.normalization_checkpoint is not None
+    assert result.normalization_checkpoint.adapter_state["unsupported_records"] == [
+        [0, result.diagnostics[0].detail]
+    ]
     assert [m.content for m in result.session.messages] == ["Readable summary"]

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from recall.parsers.antigravity_cli import AntigravityCliParser
-from recall.parsers.capture import JsonlCapture
+from recall.parsers.capture import CaptureStart, JsonlCapture
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
 from recall.parsers.grok import GrokParser
@@ -48,7 +48,7 @@ def test_capture_ignores_blank_lines_and_hashes_full_prefix_at_offset(tmp_path: 
     suffix = b'{"n": 2}\n'
     path = tmp_path / "session.jsonl"
     path.write_bytes(prefix + suffix)
-    with JsonlCapture(path, offset=len(prefix)) as capture:
+    with JsonlCapture(path, start=CaptureStart(len(prefix), ())) as capture:
         assert list(capture.records()) == [{"n": 2}]
         assert capture.committed_prefix_sha256 == hashlib.sha256(prefix + suffix).hexdigest()
 
@@ -112,4 +112,7 @@ def test_unknown_semantic_records_are_acknowledged_but_prevent_clean_coverage(
     assert result.session.is_complete is False
     assert result.next_byte_offset == path.stat().st_size
     assert result.diagnostics[0].kind == "unsupported_record"
-    assert result.normalization_checkpoint is None
+    assert result.normalization_checkpoint is not None
+    assert result.normalization_checkpoint.adapter_state["unsupported_records"] == [
+        [0, "record: 'future_conversation'"]
+    ]

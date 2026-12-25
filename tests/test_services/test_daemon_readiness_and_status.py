@@ -34,7 +34,7 @@ from recall.services.coordinator import (
     prepare_raw_sources,
     reconciliation_status,
 )
-from recall.services.unsupported_diagnostics import reopen_unsupported_parks, unsupported_summary
+from recall.services.unsupported_diagnostics import reopen_outdated_parks, unsupported_summary
 
 
 def _config(tmp_path: Path, *, codex_root: Path | None = None) -> AppConfig:
@@ -141,7 +141,7 @@ def test_compressed_limit_parks_as_unsupported_and_excludes_from_pending(
 
         # Materializing to plain .jsonl re-queues it: drops out of unsupported, enters pending.
         plain.write_bytes(big_body)
-        observe_path(parser, capture_path(parser, plain), conn=conn)
+        requeued = observe_path(parser, capture_path(parser, plain), conn=conn)
         status_after = reconciliation_status(config, conn=conn)
         assert status_after["pending"] == 1
         assert status_after["raw_indexing_ready"] is False
@@ -164,9 +164,10 @@ def test_compressed_limit_parks_as_unsupported_and_excludes_from_pending(
                 ]
             },
             parser_revision="older-rev",
+            expected_generation=requeued.desired_generation,
         )
         assert unsupported_summary(conn)["files"] == 1
-        assert reopen_unsupported_parks(conn, 2000.0) == 1
+        assert reopen_outdated_parks(conn, 2000.0) == 1
         assert unsupported_summary(conn)["files"] == 0
         assert reconciliation_status(config, conn=conn)["pending"] == 1
     finally:
@@ -244,7 +245,7 @@ def test_legacy_unsupported_park_with_unacknowledged_bytes_stays_pending_null_sa
         )
         path = str(root / "rollout-legacy.jsonl")
         catalog.observe("codex", str(root), path, SourceSignature(1, 2, 3, 4, 100))
-        catalog.defer_until_changed("codex", path, "unsupported", {})
+        catalog.defer_until_changed("codex", path, "unsupported", {}, expected_generation=1)
 
         status = reconciliation_status(config, conn=conn)
         assert status["pending"] == 1
@@ -426,8 +427,9 @@ def test_reopened_park_growing_past_limit_records_new_signature_and_exits_source
             str(plain),
             {"records": [{"kind": "unsupported_record", "detail": "old", "byte_offset": 0}]},
             parser_revision="older-rev",
+            expected_generation=item.desired_generation,
         )
-        assert reopen_unsupported_parks(conn, 2000.0) == 1
+        assert reopen_outdated_parks(conn, 2000.0) == 1
 
         # File grows on disk past limit BEFORE any catalog observation!
         big_body = body * 50
@@ -463,8 +465,9 @@ def test_reopened_park_growing_past_limit_records_new_signature_and_exits_source
                 ]
             },
             parser_revision="older-rev-2",
+            expected_generation=parked.desired_generation,
         )
-        assert reopen_unsupported_parks(conn, 3000.0) == 1
+        assert reopen_outdated_parks(conn, 3000.0) == 1
         assert reconciliation_status(config, conn=conn)["pending"] == 1
         assert reconciliation_status(config, conn=conn)["raw_indexing_ready"] is False
     finally:
