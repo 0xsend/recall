@@ -54,6 +54,7 @@ from tests.test_scripts.test_bench_daemon import (
     assert_lock_released,
     assert_no_service_reach,
     bench,
+    compiled_recall,
     recorded_history,
     synthetic_backup,
 )
@@ -369,11 +370,7 @@ def slow_writer_build(directory: Path, injection: str = SLOW_WRITER) -> Path:
     # Startup exposes dependencies only. Fault injection must not import recall
     # until the launcher's audit hook and seam interception are installed.
     (site / "dependencies.pth").write_text(str(real_site) + "\n")
-    shutil.copytree(
-        ROOT / "packages/recall/src/recall",
-        site / "recall",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
+    shutil.copytree(compiled_recall(), site / "recall")
     with (site / "recall/cli/__init__.py").open("a") as entrypoint:
         entrypoint.write("\n" + injection)
     recall = directory / ".venv/bin/recall"

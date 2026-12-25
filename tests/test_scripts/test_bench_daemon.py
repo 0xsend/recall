@@ -10,6 +10,7 @@ descendant behind.
 
 from __future__ import annotations
 
+import compileall
 import ctypes
 import json
 import os
@@ -17,11 +18,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import duckdb as duckdb
@@ -749,6 +752,23 @@ SIGNALLING_MAIN = """
             pass
         sys.exit(1)
 """
+
+
+@cache
+def compiled_recall() -> Path:
+    """This checkout's package with its bytecode, made once; builds under test copy it.
+
+    The supervisor forbids its children to write bytecode, so a copy without any would
+    compile the whole product again in every process a run starts.
+    """
+    package = Path(tempfile.mkdtemp(prefix="compiled-")) / "recall"
+    shutil.copytree(
+        ROOT / "packages/recall/src/recall",
+        package,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    assert compileall.compile_dir(package, quiet=1)
+    return package
 
 
 def fake_build(
