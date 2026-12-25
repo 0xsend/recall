@@ -54,7 +54,9 @@ DUCK_SHA256 = "2d2370db2447ff8cf4f3accd68c85aa119a9c893effd200a9b69176e9fc5eb98"
 FTS_SHA256 = "dd8f6640e1c144ff8cb56e681948ad4690c9333e62121f8fb8395feb04769ad0"
 SESSION_SHA256 = "e9d6e33fc2fea3757c6a1e121276a412ca43028a7a1efc9b6a68b1182bd55c8e"
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-POOL_REASON = "files must be under one of claude_code, codex, pi_agent, grok, kimi_code"
+POOL_REASON = (
+    "files must be under one of claude_code, codex, pi_agent, grok, kimi_code, antigravity_cli"
+)
 ALIAS_REASON = "multiply linked file; it may alias another file"
 SOCKET_LIMIT = {"darwin": 104, "linux": 108}[sys.platform]
 NEVER = Cancellation()
@@ -1374,6 +1376,7 @@ def test_a_recall_child_sees_only_the_run_dir_and_its_own_tools_first(
         "RECALL_FLEET_PATH": f"{run_root}/fleet.toml",
     }
     assert env["PATH"] == f"{run_root}/bin:{run_root}/canary:{ROOT}/.venv/bin:/usr/bin:/bin"
+    assert env["HOME"] == f"{run_root}/home"
     assert env["TMPDIR"] == f"{run_root}/tmp"
     assert env["HF_HOME"] == f"{run_root}/hf"
     assert env["HF_HUB_OFFLINE"] == "1"

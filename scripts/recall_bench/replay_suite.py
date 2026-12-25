@@ -30,6 +30,7 @@ from .evidence import (
 )
 from .fs import Cancellation, NewTree
 from .isolation import Build, Policy
+from .replay import add_wait_arguments
 from .replay_prepare import SEED, add_trace_arguments
 
 Progress = Callable[[dict[str, object]], None]
@@ -52,6 +53,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--quiet-runs", type=int, default=1, help="windows without appends")
     parser.add_argument("--window", type=float, help="seconds (default: the whole trace)")
     parser.add_argument("--quiet-window", type=float, help="seconds for windows without appends")
+    add_wait_arguments(parser)
 
 
 def child(
@@ -180,6 +182,7 @@ def run(
                         *("--profile", "replay", *inputs, "--template", str(template)),
                         *("--build", args.build, "--run-dir", str(run_dir)),
                         *("--output", str(tree.path / label)),
+                        *("--warmup", str(args.warmup), "--tail", str(args.tail)),
                         *(("--quiet",) if kind == "quiet" else ()),
                         *(("--window", str(window)) if window else ()),
                     ],

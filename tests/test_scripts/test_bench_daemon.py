@@ -40,7 +40,7 @@ FUNCTIONAL_BENCH = ROOT / "tests/bench_functional.py"
 FLOOR_BENCH = ROOT / "tests/bench_floors.py"
 LOCK = ROOT / "scripts/with_bench_lock.py"
 FIXTURES = ROOT / "tests/fixtures"
-SOURCES = ("claude_code", "codex", "pi_agent", "grok", "kimi_code")
+SOURCES = ("claude_code", "codex", "pi_agent", "grok", "kimi_code", "antigravity_cli")
 NATIVE = "launchd" if sys.platform == "darwin" else "systemd"
 FOREIGN = "systemd" if sys.platform == "darwin" else "launchd"
 INJECTED_SESSION = "grok-injected-session"

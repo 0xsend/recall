@@ -45,7 +45,6 @@ if TYPE_CHECKING:
 LOOP_SECONDS = 0.01
 SAMPLE_SECONDS = 1.0
 STATUS_SECONDS = 60.0
-TAIL_SECONDS = 30.0
 CALL_SECONDS_MAX = 60.0
 PROBES = 40
 PROBE_WORKERS = 4
@@ -59,8 +58,15 @@ PRICE_IDLE_SECONDS = 20.0
 
 def add_arguments(parser: argparse._ActionsContainer) -> None:
     parser.add_argument("--quiet", action="store_true", help="make no appends: the idle cost")
+    add_wait_arguments(parser)
+
+
+def add_wait_arguments(parser: argparse._ActionsContainer) -> None:
     parser.add_argument(
         "--warmup", type=float, default=60.0, help="settled seconds before the window opens"
+    )
+    parser.add_argument(
+        "--tail", type=float, default=30.0, help="least seconds measured after the window"
     )
 
 
@@ -82,6 +88,7 @@ class Plan:
     window_seconds: float
     quiet: bool
     warmup_seconds: float
+    tail_seconds: float
 
 
 def plan_from(args: argparse.Namespace, template: Template, run_dir: str) -> Plan:
@@ -105,9 +112,9 @@ def plan_from(args: argparse.Namespace, template: Template, run_dir: str) -> Pla
             mismatched=mismatched,
             prepared=provenance.model_dump(),
         )
-    if window > content.trace.window_seconds or args.warmup < 0:
-        raise JobFailed("usage", "--window exceeds the trace, or --warmup is negative")
-    return Plan(content, provenance, window, args.quiet, args.warmup)
+    if window > content.trace.window_seconds or min(args.warmup, args.tail) < 0:
+        raise JobFailed("usage", "--window exceeds the trace, or a wait is negative")
+    return Plan(content, provenance, window, args.quiet, args.warmup, args.tail)
 
 
 def schedule(content: Library, root: Path, window_seconds: float) -> list[Due]:
@@ -405,7 +412,7 @@ def run(profile: Profile, plan: Plan) -> None:
         in_window = list(window.samples)
         window_calls = {kind: clients.calls(kind) for kind in ("status", "search", "live", "list")}
         profile.phase("drain")
-        while time.monotonic() < started + plan.window_seconds + TAIL_SECONDS:
+        while time.monotonic() < started + plan.window_seconds + plan.tail_seconds:
             window.tick()
         profile.settle(profile.cli_json(Command.daemon_status()), daemon.exited)
         window.samples.append(sample(daemon.process))

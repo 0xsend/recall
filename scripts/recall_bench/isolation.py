@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
+from recall.core.types import Source
+
 from .evidence import TOOL_ROOT
 from .fs import (
     ALIAS_REASON,
@@ -59,7 +61,7 @@ ACCOUNT_TREES = (
 XDG_HOMES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 # Every source the product discovers: one left out would fall back to its parser's
 # default roots, which are the account's own transcripts.
-SOURCES = ("claude_code", "codex", "pi_agent", "grok", "kimi_code", "antigravity_cli")
+SOURCES = tuple(source.value for source in Source)
 WRITE_ROOTS_VARIABLE = "BENCH_WRITE_ROOTS"
 WRITE_ROOTS_MAX = 4
 

@@ -45,7 +45,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from . import idle, launch, pressure
-from .catalog import CatalogNotReady, CatalogWatch, Complete
+from .catalog import RECOVERY_SECONDS, CatalogNotReady, CatalogWatch, Complete
 from .cli import Command, run_cli
 from .documents import RetainedRunFiles, UnavailableRunFiles
 from .evidence import (
@@ -529,7 +529,7 @@ def _supervised(
     build: Build,
     run_dir: RunDir,
     tree: NewTree,
-    replay_plan: replay.Plan | None,
+    replay_plan: replay.Plan | None = None,
 ) -> None:
     ended: BaseException | None = None
     with Supervisor(tree, run_dir, build, cancellation, progress) as supervisor:
@@ -626,6 +626,8 @@ class Profile:
         self.supervisor = supervisor
         self.status_seconds: list[float] = []
         self.witnesses: dict[int, Witness] = {}
+        # A first index of a whole history reports its catalog incomplete for longer.
+        self.catalog_seconds_max = RECOVERY_SECONDS
 
     def phase(self, name: str) -> None:
         self.progress({"event": "phase", "phase": name})
@@ -1223,7 +1225,7 @@ class Profile:
     ) -> tuple[dict[str, object], Complete]:
         """Wait for the catalog-completion predicate, nothing pending and no new failure."""
         started = time.monotonic()
-        catalog = CatalogWatch(clock=time.monotonic)
+        catalog = CatalogWatch(time.monotonic, self.catalog_seconds_max)
         failure_at = _failure_timestamp(_runtime(status))
         while True:
             self.waiting(exited, started, "settle")

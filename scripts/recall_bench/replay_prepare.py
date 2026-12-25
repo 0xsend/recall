@@ -128,6 +128,7 @@ def index_and_stop(
             profile = Profile(
                 settings, result, progress, deadline, build, run_dir, tree, supervisor
             )
+            profile.catalog_seconds_max = deadline.remaining()
             started = time.monotonic()
             daemon, stats = profile.boot()
             result.step(
