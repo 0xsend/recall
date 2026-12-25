@@ -4,10 +4,12 @@ bidirectional self-healing, and concurrent status-snapshot coherence."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import duckdb
@@ -764,7 +766,7 @@ def test_public_cli_rebuild_indexes_retries_cleanly_after_post_release_checkpoin
 
 
 def test_large_session_over_16384_paged_repair_and_underflow_recovery(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sessions exceeding 16,384 items are verified across bounded pages (never skipped),
     and positive undercounts recover cleanly inside write transactions without rolling back."""
@@ -799,6 +801,13 @@ def test_large_session_over_16384_paged_repair_and_underflow_recovery(
         # Part A: missing summary row (undercount = 0 vs actual = 2).
         assert _stored_pending(conn) == {}
 
+        # Each reading of the CPU clock costs 1 ms, so a 5 ms tick holds the same
+        # few steps however fast the host is.
+        cpu_milliseconds = itertools.count()
+        monkeypatch.setattr(
+            "recall.db.pending_embeds.time",
+            SimpleNamespace(process_time=lambda: next(cpu_milliseconds) / 1000),
+        )
         cursor = PendingReconcileState()
         repaired_total = 0
         ticks = 0

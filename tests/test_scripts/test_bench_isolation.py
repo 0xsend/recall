@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
@@ -63,6 +65,8 @@ def lane(tmp_path: Path) -> Path:
     """This test's write root, as a lane launcher would export it."""
     directory = tmp_path / "lane"
     directory.mkdir()
+    if _why_inode_numbers_are_not_reused(directory) is None:
+        _spread_new_directories(directory)
     return directory
 
 
@@ -875,6 +879,10 @@ REQUIRE_INODE_REUSE = "BENCH_REQUIRE_INODE_REUSE"
 # linux/magic.h: ext2, ext3 and ext4 share EXT4_SUPER_MAGIC.
 EXT4_SUPER_MAGIC = 0xEF53
 TMPFS_MAGIC = 0x01021994
+# linux/fs.h
+FS_IOC_GETFLAGS = 0x80086601
+FS_IOC_SETFLAGS = 0x40086602
+FS_TOPDIR_FL = 0x00020000
 
 
 def _linux_filesystem_magic(directory: Path) -> int:
@@ -899,6 +907,24 @@ def _why_inode_numbers_are_not_reused(directory: Path) -> str | None:
     return f"{directory} is on filesystem {magic:#x}, which is not known to reuse inode numbers"
 
 
+def _spread_new_directories(directory: Path) -> None:
+    """Have ext4 place each directory made in `directory` away from the others (`chattr +T`).
+
+    ext4 numbers a new entry from its parent's block groups, which every
+    temporary directory beside it otherwise shares: another process there can
+    take an inode number this test just freed. This flag picks the block
+    groups with the fewest directories instead.
+    """
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flags = bytearray(4)
+        fcntl.ioctl(descriptor, FS_IOC_GETFLAGS, flags)
+        spread = int.from_bytes(flags, sys.byteorder) | FS_TOPDIR_FL
+        fcntl.ioctl(descriptor, FS_IOC_SETFLAGS, spread.to_bytes(4, sys.byteorder))
+    finally:
+        os.close(descriptor)
+
+
 def _require_inode_reuse(directory: Path) -> None:
     """Skip unless `directory` is on ext4; fail instead under `BENCH_REQUIRE_INODE_REUSE=1`."""
     reason = _why_inode_numbers_are_not_reused(directory)
@@ -912,14 +938,20 @@ def _require_inode_reuse(directory: Path) -> None:
 def _make_again_on_its_inode(
     path: Path, remove: Callable[[], object], make: Callable[[], object]
 ) -> None:
-    """Remove `path` and make another entry there until it has the freed `(st_dev, st_ino)`."""
+    """Remove `path` and make another entry there that has the freed `(st_dev, st_ino)`.
+
+    ext4 hands out the lowest free number first. An entry that got a lower one
+    is set aside, still holding it, so that each new entry comes closer.
+    """
     _require_inode_reuse(path.parent)
     freed = identity(path.stat())
-    for _ in range(REUSE_ATTEMPTS):
+    with tempfile.TemporaryDirectory() as aside:
         remove()
-        make()
-        if identity(path.stat()) == freed:
-            return
+        for attempt in range(REUSE_ATTEMPTS):
+            make()
+            if identity(path.stat()) == freed:
+                return
+            path.rename(Path(aside) / str(attempt))
     pytest.fail(f"no new entry at {path} got inode {freed} in {REUSE_ATTEMPTS} tries")
 
 

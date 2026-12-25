@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from lane_harness import FIXTURES, LANE_NOW, build_lane, lane_config
+from lane_harness import FIXTURES, build_lane, lane_config
 from recall.core.models import Message, Session, TailFacts
 from recall.core.rpc_types import RpcError
 from recall.core.types import Role, Source
@@ -141,7 +141,7 @@ def test_index_request_waits_at_most_one_in_flight_embed_cycle(
             extra.read_text(encoding="utf-8").replace("live-end-turn", f"extra-{index}"),
             encoding="utf-8",
         )
-        os.utime(extra, (LANE_NOW.timestamp(), LANE_NOW.timestamp()))
+        os.utime(extra, (lane.now.timestamp(), lane.now.timestamp()))
         changed.append(extra)
     for index, path in enumerate(changed):
         lane.append(path, f"changed {index}", uuid=f"fairness-{index}")
@@ -253,7 +253,7 @@ def test_scoped_index_talks_while_scanning_even_when_nothing_matches(
     first on a daemon that was working.
     """
     lane = build_lane(tmp_path, monkeypatch)
-    aged = LANE_NOW.timestamp() - 30 * 86400
+    aged = lane.now.timestamp() - 30 * 86400
     for path in (lane.watched, lane.unwatched):
         os.utime(path, (aged, aged))
 

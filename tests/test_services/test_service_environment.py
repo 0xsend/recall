@@ -381,18 +381,25 @@ def _own_scope() -> str:
 
 
 def _child(environment: dict[str, str], cwd: Path) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+    """A process that is past its exec: `Popen` can return before the kernel
+    exposes the new program's environment, and until then it reads as empty."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; print('started', flush=True); sys.stdin.read()"],
         env=environment,
         cwd=cwd,
         stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
     )
+    assert child.stdout is not None
+    assert child.stdout.readline() == b"started\n"
+    return child
 
 
 def _stop(child: subprocess.Popen[bytes]) -> None:
-    assert child.stdin is not None
+    assert child.stdin is not None and child.stdout is not None
     child.stdin.close()
     child.wait(timeout=10)
+    child.stdout.close()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs is Linux-only")

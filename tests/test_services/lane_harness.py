@@ -31,11 +31,6 @@ from recall.services.watcher import LiveWatchRuntime, build_live_watch_runtime
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
-# The newest timestamp inside the fixtures is 2026-09-07T18:00Z; every installed
-# transcript is stamped after that and inside live.idle_window (24h). A calendar
-# date here aged out of the idle roster on hosted CI the next day.
-LANE_NOW = datetime.now(UTC).replace(microsecond=0)
-
 # Session ids the two fixture transcripts declare.
 WATCHED_SESSION = "live-mid-tool"
 UNWATCHED_SESSION = "live-end-turn"
@@ -99,6 +94,10 @@ class Lane:
     server: RpcServer
     watched: Path
     unwatched: Path
+    # When both transcripts were last modified: the moment the lane was built, so
+    # a test starts inside `daemon.live_idle_threshold` (5 min) and
+    # `live.idle_window` (24 h) however long the suite has been running.
+    now: datetime
 
     def append(self, path: Path, text: str, *, uuid: str) -> int:
         """Append one user message the way a live harness would, returning bytes added."""
@@ -186,6 +185,7 @@ def build_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lane:
     monkeypatch.setenv("HOME", str(tmp_path))
     projects = tmp_path / ".claude" / "projects" / "proj"
     projects.mkdir(parents=True)
+    now = datetime.now(UTC).replace(microsecond=0)
     installed: list[Path] = []
     for fixture, name in (
         ("live_mid_tool.jsonl", "live.jsonl"),
@@ -193,7 +193,7 @@ def build_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lane:
     ):
         path = projects / name
         shutil.copy(FIXTURES / "claude_code" / fixture, path)
-        os.utime(path, (LANE_NOW.timestamp(), LANE_NOW.timestamp()))
+        os.utime(path, (now.timestamp(), now.timestamp()))
         installed.append(path)
     config = lane_config(tmp_path)
     server = RpcServer(config)
@@ -209,4 +209,4 @@ def build_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lane:
             await server.index_session_now(path)
 
     asyncio.run(reconcile())
-    return Lane(server=server, watched=installed[0], unwatched=installed[1])
+    return Lane(server=server, watched=installed[0], unwatched=installed[1], now=now)
