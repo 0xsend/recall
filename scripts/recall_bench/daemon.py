@@ -66,6 +66,7 @@ from .isolation import (
     SYSTEM_PATH,
     Build,
     Policy,
+    ReplayEmbedding,
     RunDir,
     Template,
     UsageLog,
@@ -451,6 +452,9 @@ def run(
             enrichment=args.idle_transition,
             idle_model_cache=args.idle_model_cache,
             context_mode=args.context_mode,
+            replay_embedding=ReplayEmbedding.PRODUCT
+            if is_replay and cache
+            else ReplayEmbedding.OFF,
         )
         result.step("clone", run_dir=str(run_dir.path), files=len(template.manifest.files))
         covered = {

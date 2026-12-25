@@ -54,6 +54,10 @@ def recorded(lane: Lane, name: str) -> tuple[Path, Path]:
     grown = [claude(at, f"{said} part {at}") for at in (-500, -400, 1.0, 1.02, 2.5)]
     # Written with the record before it: it has no time of its own.
     grown.insert(3, json.dumps({"type": "last-prompt", "lastPrompt": SECRET}))
+    # Types a parser may not know: one is a plain name, the other could say something.
+    grown.insert(1, json.dumps({"type": "novel-log", "data": SECRET}))
+    grown.append(json.dumps({"type": "novel-log", "data": SECRET}))
+    grown.append(json.dumps({"type": f"About {SECRET}"}))
     (projects / "grown.jsonl").write_text("\n".join(grown) + "\n")
     (projects / "made.jsonl").write_text(claude(3.0, f"{said} freshly", "assistant") + "\n")
     (projects / "quiet.jsonl").write_text(claude(-9000, f"{said} long ago") + "\n")
@@ -81,10 +85,14 @@ def test_a_trace_holds_sizes_and_times_but_nothing_that_was_said_or_named(lane: 
         for file in trace.files
     }
     assert appends == {
-        "grown": [(1000, ["user", "note", "user"]), (2500, ["user"])],
+        "grown": [
+            (1000, ["user", "note", "user"]),
+            (2500, ["user", "type/novel-log", "note"]),
+        ],
         "made": [(3000, ["text"])],
         "quiet": [],
     }
+    assert [file.start_types for file in trace.files if file.start_types] == [{"type/novel-log": 1}]
     with pytest.raises(ValidationError):
         Trace.model_validate({**trace.model_dump(), "note": SECRET})
 
@@ -187,6 +195,37 @@ def test_synthetic_files_have_the_traced_sizes_and_parse_to_their_witnesses(tmp_
         for witness in witnesses:
             found = [value for value in stored[witness.field] if value and witness.text in value]
             assert len(found) == 1, witness
+
+
+@pytest.mark.parametrize("source", ["claude_code", "codex", "pi_agent"])
+def test_a_synthetic_file_holds_a_type_only_where_the_traced_file_did(
+    tmp_path: Path, source: str
+) -> None:
+    named = ("type/novel-log", 700)
+    raw = synthetic_trace().model_dump()
+    raw["line_mix"][source] = [*raw["line_mix"][source], named]
+    held, free = [item for item in raw["files"] if item["source"] == source and item["start_bytes"]]
+    held |= {"start_types": {named[0]: 3}, "appends": [{"at_ms": 5, "lines": [named]}]}
+    free |= {"start_types": {}, "appends": []}
+    trace = Trace.model_validate(raw)
+    library = Library(trace, SEED)
+    unknown = {}
+    for file in trace.files:
+        if file.id not in (held["id"], free["id"]):
+            continue
+        content = library.content(file)
+        path = tmp_path / location(file, SEED)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        start = b"".join(content.start())
+        assert len(start) == file.start_bytes
+        appended = [content.append(item) for item in file.appends]
+        assert [(len(item.data), item.witnesses) for item in appended] == [
+            (item.bytes, ()) for item in file.appends
+        ]
+        path.write_bytes(start + b"".join(item.data for item in appended))
+        diagnostics = get_parser(Source(file.source)).parse(path).diagnostics
+        unknown[file.id] = {item.detail for item in diagnostics}
+    assert unknown == {held["id"]: {"record: 'novel-log'"}, free["id"]: set()}
 
 
 @dataclass(frozen=True)
@@ -341,4 +380,6 @@ def test_the_suite_prepares_once_then_measures_and_verifies_each_run(
     assert measured["observer_cpu_seconds_estimate"] == 0
     assert measured["search"]["searched"] > 0
     assert [step["step"] for step in line["steps"]] == ["prepare", "run", "summary"]
-    assert sorted(path.name for path in work.iterdir()) == ["template"]
+    [arm] = work.iterdir()
+    assert [path.name for path in arm.iterdir()] == ["template"]
+    assert measured["resume"]["files"] == measured["resume"]["with_checkpoint"] > 0

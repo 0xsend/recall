@@ -109,6 +109,7 @@ def plan_from(args: argparse.Namespace, template: Template, run_dir: str) -> Pla
             ("--trace", content.trace.sha256(), provenance.trace_sha256),
             ("--private-map", content.mode, provenance.mode),
             ("--run-dir", run_dir, provenance.run_dir),
+            ("--model-cache", bool(args.model_cache), provenance.embedded),
         )
         if given != needed
     ]
@@ -428,10 +429,12 @@ def run(profile: Profile, plan: Plan) -> None:
         clients = Clients(profile, daemon)
         held.callback(clients.close)
         profile.phase("warmup")
+        booted = sample(daemon.process)
         profile.supervisor.wait_quietly(plan.warmup_seconds, profile.deadline)
         profile.phase("window")
         load_before = host_load()
         window = Window(profile, daemon, clients, due, plan, [sample(daemon.process)])
+        warmup = summarize([booted, *window.samples])
         started = window.run()
         window.samples.append(sample(daemon.process))
         in_window = list(window.samples)
@@ -452,6 +455,9 @@ def run(profile: Profile, plan: Plan) -> None:
             observed=plan.observed,
             mode=plan.provenance.mode,
             history_files=plan.provenance.history_files,
+            embedding=plan.provenance.embedded,
+            # The daemon had caught up before this; a high rate here says it had not.
+            warmup=warmup,
             window=summarize(in_window),
             whole=whole,
             observer={

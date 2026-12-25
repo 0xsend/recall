@@ -138,6 +138,20 @@ def parsed_ids(run_pool: Path, files: list[TracedFile], seed: int) -> dict[str, 
     return expected
 
 
+def resumable(databases: Databases) -> dict[str, int]:
+    """How many touched files the build can continue from their last committed record.
+
+    Every append to any other file makes the build read the whole file again.
+    """
+    [(files, resumed, unknown)] = databases.rows(
+        """
+        SELECT count(*), count(s.normalization_checkpoint),
+            count(*) FILTER (WHERE s.last_error = 'unsupported')
+        FROM run_db.source_files s JOIN run_touched f ON f.id = s.session_id"""
+    )
+    return {"files": files, "with_checkpoint": resumed, "with_unknown_records": unknown}
+
+
 def differs(comparison: dict[str, Any]) -> bool:
     return any(item["only_run"] or item["only_expected"] for item in comparison.values())
 
@@ -207,6 +221,7 @@ def run(
                     "only_run": len(stored) - len(ids & set(stored)),
                     "only_expected": len(ids - set(stored)),
                 }
+            result.step("resume", **resumable(databases))
             databases.connection.close()
             result.step("scratch", touched_files=len(touched), tables=scratch_rows)
             result.step("parser", tables=parsed)

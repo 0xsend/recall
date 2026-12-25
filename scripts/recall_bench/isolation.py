@@ -782,6 +782,16 @@ class ContextMode(StrEnum):
     LLM_CODEX = "llm-codex"
 
 
+class ReplayEmbedding(StrEnum):
+    """How a replay's daemon embeds."""
+
+    OFF = "off"
+    # The product's own pacing, so its cost is the cost people pay.
+    PRODUCT = "product"
+    # Without pauses, to embed a whole starting index before any measurement.
+    DRAIN = "drain"
+
+
 @dataclass(frozen=True)
 class RunDir:
     """A fresh isolated environment, optionally holding a verified template clone.
@@ -809,6 +819,7 @@ class RunDir:
     model_timeout: int = 10
     enrichment: bool = False
     context_mode: ContextMode = ContextMode.OFF
+    replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF
 
     @classmethod
     def create(
@@ -829,6 +840,7 @@ class RunDir:
         enrichment: bool = False,
         idle_model_cache: str | None = None,
         context_mode: ContextMode = ContextMode.OFF,
+        replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
     ) -> RunDir:
         return cls._create(
             roots,
@@ -846,6 +858,7 @@ class RunDir:
             enrichment,
             idle_model_cache,
             context_mode,
+            replay_embedding,
         )
 
     @classmethod
@@ -856,9 +869,22 @@ class RunDir:
         raw: str | Path,
         build: Build,
         cancellation: Cancellation,
+        *,
+        model_cache: Path | None = None,
+        replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
     ) -> RunDir:
-        """An isolated environment for build inspection, with no template bytes."""
-        return cls._create(roots, argument, raw, None, build, UsageLog.EMPTY, cancellation)
+        """An isolated environment with no template bytes."""
+        return cls._create(
+            roots,
+            argument,
+            raw,
+            None,
+            build,
+            UsageLog.EMPTY,
+            cancellation,
+            model_cache=model_cache,
+            replay_embedding=replay_embedding,
+        )
 
     @classmethod
     def _create(
@@ -878,6 +904,7 @@ class RunDir:
         enrichment: bool = False,
         idle_model_cache: str | None = None,
         context_mode: ContextMode = ContextMode.OFF,
+        replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
     ) -> RunDir:
         if usage == UsageLog.TEMPLATE and (
             template is None
@@ -965,6 +992,7 @@ class RunDir:
                         model_timeout,
                         enrichment,
                         context_mode,
+                        replay_embedding,
                     ).encode(),
                 )
                 tree.commit(cancellation)
@@ -983,6 +1011,7 @@ class RunDir:
                     model_timeout,
                     enrichment,
                     context_mode,
+                    replay_embedding,
                 )
 
     @property
@@ -1014,11 +1043,16 @@ class RunDir:
             self.model_timeout,
             self.enrichment,
             self.context_mode,
+            self.replay_embedding,
         )
 
     def launcher_argv(self, build: Build, mode: str) -> list[str]:
         """The build's interpreter running the guarded launcher in `mode`, gated on stdin."""
-        return _launcher_argv(self.path, self.usage, build, mode, gated=True)
+        argv = _launcher_argv(self.path, self.usage, build, mode, gated=True)
+        if self.replay_embedding != ReplayEmbedding.OFF:
+            # The model observer samples ten times a second: CPU a replay must not count.
+            argv.insert(-1, "--without-model-observer")
+        return argv
 
     @contextmanager
     def held(self) -> Generator[Directory, None, None]:
@@ -1120,6 +1154,7 @@ def _config_text(
     model_timeout: int = 10,
     enrichment: bool = False,
     context_mode: ContextMode = ContextMode.OFF,
+    replay_embedding: ReplayEmbedding = ReplayEmbedding.OFF,
 ) -> str:
     """Pin every source root and the spill directory inside the run.
 
@@ -1133,7 +1168,11 @@ def _config_text(
     """
     assert embedding or context_mode == ContextMode.OFF, "context needs embedding"
     spill = _toml_string(path / "spill")
-    lines = ["[daemon]", 'mode = "watch"', f"embed = {str(embedding or enrichment).lower()}", ""]
+    replayed = replay_embedding != ReplayEmbedding.OFF
+    embeds = embedding or enrichment or replayed
+    lines = ["[daemon]", 'mode = "watch"', f"embed = {str(embeds).lower()}", ""]
+    if replay_embedding == ReplayEmbedding.DRAIN:
+        lines += ["embed_interval = 1", "embed_backoff = 1", "embed_idle_session = 1", ""]
     if embedding or enrichment:
         lines += [
             "embed_interval = 1",
@@ -1161,6 +1200,17 @@ def _config_text(
             ),
             "[embedding.context]",
             f"mode = {json.dumps(context_mode.value if embedding else ContextMode.TEMPLATE.value)}",
+            "",
+        ]
+    if replayed:
+        # The product's default batch grows with the host's memory; a fixed one compares.
+        lines += [
+            "[embedding]",
+            f"backend = {json.dumps('mlx' if sys.platform == 'darwin' else 'onnx')}",
+            'model = "BAAI/bge-small-en-v1.5"',
+            "batch_size = 64",
+            "[embedding.context]",
+            f"mode = {json.dumps(ContextMode.TEMPLATE.value)}",
             "",
         ]
     for source in SOURCES:

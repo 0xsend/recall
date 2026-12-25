@@ -21,7 +21,15 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .daemon import Profile
 from .evidence import BUILD_PATHS, JobFailed, Result, checkout_identity, tool_identity
 from .fs import Cancellation, NewTree
-from .isolation import POOL_DIR, Build, Policy, RunDir, Template, WriteRoots
+from .isolation import (
+    POOL_DIR,
+    Build,
+    Policy,
+    ReplayEmbedding,
+    RunDir,
+    Template,
+    WriteRoots,
+)
 from .prepare import build_template
 from .safety import safety
 from .samplers import sample
@@ -51,6 +59,7 @@ class Provenance(BaseModel):
     files: int
     start_bytes: int
     run_dir: str
+    embedded: bool
 
     @classmethod
     def of(cls, template: Template) -> Provenance:
@@ -74,6 +83,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--history-files", type=int, required=True, help="quiet files to index")
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--build", required=True, help="checkout whose recall builds the index")
+    parser.add_argument(
+        "--model-cache", help="scratch HF_HOME holding the model: also embed the starting index"
+    )
     parser.add_argument("--run-dir", required=True, help="new directory; every replay reuses it")
     parser.add_argument("--template", required=True, help="new template directory")
     parser.add_argument("--output", required=True, help="new evidence directory")
@@ -167,7 +179,20 @@ def run(
         build = Build.resolve(policy, "--build", args.build)
         output = held.enter_context(roots.new_directory("--output", args.output))
         target = held.enter_context(roots.new_directory("--template", args.template))
-        run_dir = RunDir.empty(roots, "--run-dir", args.run_dir, build, cancellation)
+        cache = (
+            held.enter_context(policy.open_tree("--model-cache", args.model_cache)).path
+            if args.model_cache
+            else None
+        )
+        run_dir = RunDir.empty(
+            roots,
+            "--run-dir",
+            args.run_dir,
+            build,
+            cancellation,
+            model_cache=cache,
+            replay_embedding=ReplayEmbedding.DRAIN if cache else ReplayEmbedding.OFF,
+        )
         tree = held.enter_context(output.create())
         tree.commit(cancellation)
         try:
@@ -183,6 +208,7 @@ def run(
                 files=len(files),
                 start_bytes=written,
                 run_dir=str(run_dir.path),
+                embedded=cache is not None,
             )
             result.scope = {
                 "measurements": [],

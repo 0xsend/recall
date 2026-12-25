@@ -1,8 +1,9 @@
 """A recorded workload as counts only: sizes, times and closed vocabularies.
 
-Every field is a number or a member of a fixed vocabulary and unknown fields are
-refused, so a trace cannot carry transcript text, a name or a path. Files are
-opaque numbers. Times are relative to the start of the recorded window.
+Every field is a number, a member of a fixed vocabulary, or the `type` of a record
+the vocabulary does not cover, held to a short lower-case identifier. Unknown
+fields are refused, so a trace cannot carry transcript text, a session name or a
+path. Files are opaque numbers. Times are relative to the start of the recorded window.
 """
 
 from __future__ import annotations
@@ -15,14 +16,18 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-FORMAT = "recall-bench-trace/1"
+FORMAT = "recall-bench-trace/2"
 TRACE_BYTES_MAX = 64 * 1024**2
 FILES_MAX = 100_000
 APPENDS_MAX = 200_000
 LINE_BYTES_MAX = 256 * 1024**2
 
 # `note` is a record the harness writes without a timestamp; `meta` has one.
-Kind = Literal["user", "text", "thinking", "tool_use", "tool_result", "meta", "note"]
+Modelled = Literal["user", "text", "thinking", "tool_use", "tool_result", "meta", "note"]
+# Any other record keeps its own type, because a parser may not know it, and one such
+# record can change how a build indexes the whole file.
+TYPE_PREFIX = "type/"
+Kind = Modelled | Annotated[str, Field(pattern=r"^type/[a-z][a-z0-9_-]{0,47}$")]
 ReplaySource = Literal["claude_code", "codex", "pi_agent"]
 AnySource = Literal["claude_code", "codex", "pi_agent", "grok", "kimi_code", "antigravity_cli"]
 Read = Literal["status", "live", "search", "list", "show"]
@@ -50,6 +55,8 @@ class TracedFile(Record):
     subagent: bool = False
     parent: int | None = None
     start_bytes: int = Field(ge=0)
+    # Records before the window whose kind is a type of its own; None when not read.
+    start_types: dict[Kind, Annotated[int, Field(gt=0)]] | None = None
     # How long before the window the file was last written.
     age_seconds: int = Field(ge=0)
     appends: tuple[Append, ...] = ()
@@ -64,7 +71,7 @@ class Excluded(Record):
 
 
 class Trace(Record):
-    format: Literal["recall-bench-trace/1"] = FORMAT
+    format: Literal["recall-bench-trace/2"] = FORMAT
     window_seconds: int = Field(gt=0, le=24 * 3600)
     files: tuple[TracedFile, ...] = Field(max_length=FILES_MAX)
     # Sampled record kinds and sizes, from which synthetic history is drawn.

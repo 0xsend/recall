@@ -63,7 +63,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--duckdb-memory-limit", choices=("2GB", "4GB"), default="2GB")
     group = parser.add_argument_group("real embedding profile")
     group.add_argument(
-        "--model-cache", help="existing scratch HF_HOME, pre-populated; children stay offline"
+        "--model-cache",
+        help="existing scratch HF_HOME, pre-populated; children stay offline. "
+        "With --profile replay it turns embedding on",
     )
     group.add_argument(
         "--embed-rows",
@@ -98,7 +100,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 def validate_options(args: argparse.Namespace) -> None:
     if args.profile != "embed":
         if (
-            args.model_cache
+            (args.model_cache and args.profile != "replay")
             or args.embed_reference
             or args.embed_record_reference
             or args.embed_rows != 256

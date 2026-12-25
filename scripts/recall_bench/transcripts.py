@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
 
 from .isolation import POOL_DIR
-from .trace import Append, Kind, PrivateMap, Trace, TracedFile
+from .trace import TYPE_PREFIX, Append, Kind, PrivateMap, Trace, TracedFile
 
 EPOCH = "2026-01-01T00:00:00.000Z"
 CORPUS_CHARACTERS = 4 * 1024**2
@@ -136,8 +136,18 @@ class Synthetic:
             header = self._header()
             remaining -= len(header)
             yield header
+        held = self.file.start_types
+        # One record of a type is enough to change how a parser treats the file, so each
+        # file holds the types it held, whatever the draw below brings.
+        for kind in held or {}:
+            data, _witness = self._line(kind, 0)
+            if remaining - len(data) >= FILLER_BYTES_MIN:
+                remaining -= len(data)
+                yield data
         while remaining > 0:
             kind, size = self.rng.choice(self.mix)
+            if held is not None and kind.startswith(TYPE_PREFIX) and kind not in held:
+                kind = "meta"
             if remaining - size < FILLER_BYTES_MIN:
                 kind, size = "note", remaining
             data, _witness = self._line(kind, size)
@@ -180,11 +190,13 @@ class Synthetic:
             self.calls.append(call)
         elif kind == "tool_result":
             call = self.calls.popleft()
-        build: Callable[[str], dict[str, object]] = {
-            "claude_code": self._claude,
-            "codex": self._codex,
-            "pi_agent": self._pi,
-        }[self.file.source](kind, call)
+        build: Callable[[str], dict[str, object]] = (
+            self._own_type(kind.removeprefix(TYPE_PREFIX))
+            if kind.startswith(TYPE_PREFIX)
+            else {"claude_code": self._claude, "codex": self._codex, "pi_agent": self._pi}[
+                self.file.source
+            ](kind, call)
+        )
         searchable: dict[Kind, Field] = {
             "user": "content",
             "text": "content",
@@ -203,6 +215,17 @@ class Synthetic:
             )
         data = _dump(build(text))
         return data, None if field is None else Witness(field, token, lead, unique=True)
+
+    def _own_type(self, name: str) -> Callable[[str], dict[str, object]]:
+        """A record of a type the generator does not model: its name, and bytes to its size."""
+        if self.file.source == "codex":
+            return lambda text: {"type": name, "timestamp": EPOCH, "payload": {"data": text}}
+        return lambda text: {
+            "type": name,
+            "timestamp": EPOCH,
+            "sessionId": self.session,
+            "data": text,
+        }
 
     def _claude(self, kind: Kind, call: str) -> Callable[[str], dict[str, object]]:
         own = str(uuid.UUID(int=self.rng.getrandbits(128), version=4))

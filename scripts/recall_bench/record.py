@@ -27,6 +27,7 @@ from .evidence import JobFailed, Result, tool_identity
 from .fs import Cancellation
 from .isolation import SOURCES, Policy
 from .trace import (
+    TYPE_PREFIX,
     Append,
     Excluded,
     Kind,
@@ -47,6 +48,76 @@ MIX_LINES_PER_FILE = 200
 WORKERS = 8
 DIAGNOSTICS_TAIL_BYTES = 8 * 1024**2
 TRACED: tuple[ReplaySource, ...] = get_args(ReplaySource)
+# Record types the synthetic `meta` and `note` records stand in for. Fixed here, not read
+# from the parser: what a build knows is what a comparison measures. Any other type is
+# traced by name and replayed under it, so each build meets the type it would meet live.
+STOOD_IN: dict[ReplaySource, frozenset[str]] = {
+    "claude_code": frozenset(
+        (
+            "user",
+            "assistant",
+            "message",
+            "system",
+            "progress",
+            "summary",
+            "queue-operation",
+            "file-history-snapshot",
+            "last-prompt",
+            "custom-title",
+            "attachment",
+            "atis-latch",
+            "ai-title",
+            "mode",
+            "permission-mode",
+            "file-history-delta",
+            "cost-state",
+            "pr-link",
+            "agent-name",
+            "relocated",
+            "worktree-state",
+            "agent-color",
+            "bridge-session",
+            "fork-context-ref",
+            "continued-in",
+            "agent-setting",
+            "dev-mods",
+            "tools-used",
+            "data-flow-records",
+            "data-flow-incomplete",
+            "derived-from",
+            "repl-mode",
+        )
+    ),
+    "codex": frozenset(
+        (
+            "session_meta",
+            "token_usage_record",
+            "turn_context",
+            "event_msg",
+            "response_item",
+            "message",
+            "retained_context",
+            "compacted",
+            "rollout_item",
+            "world_state",
+            "inter_agent_communication_metadata",
+        )
+    ),
+    "pi_agent": frozenset(
+        (
+            "session",
+            "model_change",
+            "message",
+            "custom_message",
+            "compaction",
+            "thinking_level_change",
+            "label",
+            "session_info",
+            "context_edit",
+        )
+    ),
+}
+TYPE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 PATTERNS = {"claude_code": "*.jsonl", "codex": "rollout*.jsonl", "pi_agent": "*.jsonl"}
 READ_COMMAND = re.compile(
     r"(?:^|[\s;&|(\"])recall\s+(?:--\S+\s+)*(live|search|show|list|daemon\s+status)\b"
@@ -83,6 +154,7 @@ class Scanned:
     last_before: float | None
     appends: list[tuple[int, list[Line]]] = field(default_factory=list)
     mix: list[Line] = field(default_factory=list)
+    start_types: Counter[Kind] = field(default_factory=Counter)
     reads: Counter[str] = field(default_factory=Counter)
 
 
@@ -103,8 +175,11 @@ def _blocks(content: object) -> set[object]:
     return {block.get("type") for block in content if isinstance(block, dict)}
 
 
-def classify(source: str, record: dict[str, object]) -> Kind:
-    """The closed vocabulary's name for one record."""
+def classify(source: ReplaySource, record: dict[str, object]) -> Kind:
+    """The vocabulary's name for one record, or the record's own type."""
+    own = record.get("type")
+    if isinstance(own, str) and own not in STOOD_IN[source] and TYPE_NAME.fullmatch(own):
+        return f"{TYPE_PREFIX}{own}"
     timed: Kind = "meta" if _time(record) is not None else "note"
     if source == "codex":
         payload = record.get("payload")
@@ -172,6 +247,8 @@ def scan_file(found: Found, start: float, end: float) -> Scanned:
             result.mix.append((kind, size))
         if clock < start:
             result.start_bytes += size
+            if kind.startswith(TYPE_PREFIX):
+                result.start_types[kind] += 1
             result.last_before = clock
         elif clock < end:
             offset = int((clock - start) * 1000)
@@ -256,6 +333,7 @@ def build(
                 subagent=subagent,
                 parent=parent,
                 start_bytes=found.size if scan is None else scan.start_bytes,
+                start_types=None if scan is None else dict(scan.start_types),
                 age_seconds=0 if last is None else max(0, int(start - last)),
                 appends=()
                 if scan is None
@@ -280,6 +358,28 @@ def build(
     return trace, paths
 
 
+def own_types(files: Iterable[TracedFile]) -> dict[str, dict[str, int]]:
+    """Each type outside the vocabulary: how many files hold it, and records by when written."""
+    holders: Counter[str] = Counter()
+    before: Counter[str] = Counter()
+    appended: Counter[str] = Counter()
+    for file in files:
+        kinds = [kind for item in file.appends for kind, _size in item.lines]
+        added = Counter(kind for kind in kinds if kind.startswith(TYPE_PREFIX))
+        started = Counter(file.start_types or {})
+        holders.update((added | started).keys())
+        before.update(started)
+        appended.update(added)
+    return {
+        kind.removeprefix(TYPE_PREFIX): {
+            "files": holders[kind],
+            "records_before": before[kind],
+            "records_appended": appended[kind],
+        }
+        for kind in sorted(holders)
+    }
+
+
 def describe(trace: Trace) -> dict[str, object]:
     active = trace.active
     return {
@@ -291,6 +391,7 @@ def describe(trace: Trace) -> dict[str, object]:
         "appends": sum(len(file.appends) for file in active),
         "append_lines": sum(len(a.lines) for file in active for a in file.appends),
         "append_bytes": sum(a.bytes for file in active for a in file.appends),
+        "active_own_types": own_types(active),
         "reads_per_hour": trace.reads_per_hour,
         "excluded": {name: value.model_dump() for name, value in trace.excluded.items()},
     }
