@@ -60,9 +60,14 @@ def test_summary_names_detail_and_marks_kind_only_payloads(
         diagnostic_payload(
             [ParseDiagnostic("unsupported_record", 8, "record: 'swarm_mode.enter'")]
         ),
+        expected_generation=1,
     )
     catalog.defer_until_changed(
-        "kimi_code", opaque, "unsupported", {"records": ["unsupported_record"]}
+        "kimi_code",
+        opaque,
+        "unsupported",
+        {"records": ["unsupported_record"]},
+        expected_generation=1,
     )
 
     summary = unsupported_summary(conn)
@@ -117,6 +122,7 @@ def test_deleted_parked_source_counts_as_missing_not_unsupported(
                 }
             ]
         },
+        expected_generation=1,
     )
     catalog.mark_missing([source_key("codex", deleted)])
 
@@ -145,12 +151,22 @@ def test_reopen_retries_legacy_parks_but_not_current_parser_or_missing_sources(
     # An older build parked at the record; this one acknowledges the whole file.
     assert catalog.acknowledge("kimi_code", advanced, 1, 5, "0" * 64)
     catalog.defer_until_changed(
-        "kimi_code", opaque, "unsupported", {"records": ["unsupported_record"]}
+        "kimi_code",
+        opaque,
+        "unsupported",
+        {"records": ["unsupported_record"]},
+        expected_generation=1,
     )
-    catalog.defer_until_changed("kimi_code", stalled, "unsupported", detailed)
+    catalog.defer_until_changed(
+        "kimi_code", stalled, "unsupported", detailed, expected_generation=1
+    )
     revision = parser_revision(KimiCodeParser)
-    catalog.defer_unsupported("kimi_code", advanced, detailed, parser_revision=revision)
-    catalog.defer_until_changed("kimi_code", missing, "unsupported", detailed)
+    catalog.defer_unsupported(
+        "kimi_code", advanced, detailed, parser_revision=revision, expected_generation=1
+    )
+    catalog.defer_until_changed(
+        "kimi_code", missing, "unsupported", detailed, expected_generation=1
+    )
     catalog.mark_missing([source_key("kimi_code", missing)])
 
     assert reopen_unsupported_parks(conn, 10.0) == 2
@@ -168,7 +184,11 @@ def test_raw_scheduling_leaves_opaque_parks_parked(
     opaque = str(root / "opaque.jsonl")
     catalog.observe("kimi_code", str(root), opaque, _signature(1))
     catalog.defer_until_changed(
-        "kimi_code", opaque, "unsupported", {"records": ["unsupported_record"]}
+        "kimi_code",
+        opaque,
+        "unsupported",
+        {"records": ["unsupported_record"]},
+        expected_generation=1,
     )
 
     from recall.parsers import all_parsers
@@ -249,7 +269,9 @@ def test_parser_upgrade_retries_detailed_parks_without_reparsing_supported_sourc
     if park_revision is not None:
         payload["parser_revision"] = park_revision
     # A complete, detailed park from the database produced by the older build.
-    catalog.defer_until_changed(parser.source.value, parked, "unsupported", payload)
+    catalog.defer_until_changed(
+        parser.source.value, parked, "unsupported", payload, expected_generation=1
+    )
     assert unsupported_summary(conn)["files"] == 1
     assert reopen_unsupported_parks(conn, 10.0) == 1
     assert reopen_unsupported_parks(conn, 10.0) == 0
@@ -309,7 +331,9 @@ def test_still_unsupported_reparks_once_per_parser_build(
     # Simulate a park left by a previous build, keeping its detailed records.
     payload = json.loads(current.diagnostics)
     payload["parser_revision"] = "older-parser-build"
-    catalog.defer_until_changed("codex", str(path), "unsupported", payload)
+    catalog.defer_until_changed(
+        "codex", str(path), "unsupported", payload, expected_generation=current.desired_generation
+    )
     assert reopen_unsupported_parks(conn, 10.0) == 1
     selected = select_raw_sources(
         {"codex": parser},

@@ -45,6 +45,7 @@ from recall.db.source_files import (
     SourceCatalog,
     SourceFile,
     SourceSignature,
+    content_identity,
     source_key,
 )
 from recall.db.source_keywords import PendingKeywords
@@ -367,6 +368,9 @@ class PreparedRawSource:
     result: ParseResult | None
     error: str | None = None
     observed: tuple[str, str, SourceSignature] | None = None
+    # Whether `result` read everything `observed` describes. The commit records
+    # the observation either way, but claims its generation only when it did.
+    read_observed: bool = False
     unsupported_limit: str | None = None
 
 
@@ -989,6 +993,18 @@ def _parse_verified_source(
     return suffix
 
 
+def _read_all_of(result: ParseResult, before: SourceSignature, observed: SourceSignature) -> bool:
+    """Whether the parse between two observations read every byte the later one describes.
+
+    A live writer can append after the parse took its end of file. A parse that
+    stopped early does not say which end it took, so only an unchanged file
+    proves that it saw this one.
+    """
+    if result.reached_end:
+        return result.captured_size == observed.size
+    return content_identity(before) == content_identity(observed)
+
+
 @measured(Stage.RAW_PREPARE)
 def prepare_raw_sources(
     selected: tuple[SourceFile, ...],
@@ -1029,7 +1045,15 @@ def prepare_raw_sources_on(
             observed = capture_path(parser, expected)
             if before[2].sidecar_signature != observed[2].sidecar_signature:
                 raise RuntimeError("source sidecars changed during preparation")
-            ready.append(PreparedRawSource(item, parser, result, observed=observed))
+            ready.append(
+                PreparedRawSource(
+                    item,
+                    parser,
+                    result,
+                    observed=observed,
+                    read_observed=_read_all_of(result, before[2], observed[2]),
+                )
+            )
         except CompressedCaptureLimitError as err:
             ready.append(
                 PreparedRawSource(
@@ -1373,7 +1397,8 @@ def _commit_raw_content(
                 # while later appends remain pending; observations never move back.
                 # Prefix validation below still rejects growth plus a prefix edit.
                 current = observe_path(capture.parser, capture.observed, conn=conn)
-                item = current
+                if capture.read_observed:
+                    item = current
             if capture.error is not None or capture.result is None:
                 raise RuntimeError(capture.error or "raw preparation produced no capture")
             # A current parked source may have been explicitly reopened to
@@ -1422,7 +1447,8 @@ def _commit_raw_content(
                 # and their parser limitation become visible together. A
                 # bounded chunk is not parked, because the rest of its suffix
                 # is still owed; its checkpoint carries the diagnostics to the
-                # chunk that reaches the end.
+                # chunk that reaches the end. The catalog likewise refuses to
+                # park a source it has seen change since this capture.
                 owes_suffix = not result.is_full_parse and not result.reached_end
                 if result.diagnostics and not owes_suffix:
                     details = diagnostic_payload(result.diagnostics)
@@ -1432,10 +1458,15 @@ def _commit_raw_content(
                             source.source_path,
                             details,
                             parser_revision=revision,
+                            expected_generation=source.desired_generation,
                         )
                     else:
                         catalog.defer_until_changed(
-                            source.source, source.source_path, "incomplete capture", details
+                            source.source,
+                            source.source_path,
+                            "incomplete capture",
+                            details,
+                            expected_generation=source.desired_generation,
                         )
                 if result.reached_end and migration_status(conn).phase == "running":
                     mark_captured_complete_in_tx(

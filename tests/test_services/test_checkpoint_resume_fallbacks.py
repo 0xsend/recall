@@ -1400,15 +1400,21 @@ def test_appends_past_an_unsupported_record_commit_what_a_full_parse_commits(
             "byte_offset": len(prefix),
         }
 
-        for content in (
+        # A closed boundary right after the record leaves every adapter a proof
+        # that carries it, so the next append resumes past it.
+        closed = prefix + UNSUPPORTED_RECORD
+        contents = (
+            closed,
             boundary,
             boundary + _cut(lines[middle - case.closed_split], point),
             prefix + UNSUPPORTED_RECORD + b"".join(lines),
-        ):
+        )
+        for content in dict.fromkeys(contents):  # one adapter's middle is its closed split
             expected = _reference_reconciled(harness, content)
             proven = harness.stored_checkpoint() is not None
             harness.path.write_bytes(content)
             assert harness.reconcile() is proven
+            assert content != closed or harness.stored_checkpoint() is not None
 
             assert _reconciled(harness) == expected
             assert harness.rows()["messages"][: len(indexed)] == indexed
@@ -1715,6 +1721,95 @@ def test_req_index_028_chunks_past_an_unsupported_record_stay_owed_until_the_las
     assert turns > 0
     assert _reconciled(harness) == expected
     assert harness.item.last_error == "unsupported"
+
+
+def _append(path: Path, content: bytes) -> None:
+    with path.open("ab") as handle:
+        handle.write(content)
+
+
+@pytest.mark.parametrize("resumed", [True, False], ids=["suffix", "full"])
+@pytest.mark.parametrize("observed_by", ["watcher", "preparation"])
+@pytest.mark.parametrize(
+    ("captured", "appended"),
+    [
+        (UNSUPPORTED_RECORD, APPEND),
+        (APPEND[:-20], APPEND[-20:]),
+        (UNSUPPORTED_RECORD + APPEND[:-20], APPEND[-20:] + APPEND),
+    ],
+    ids=["unsupported", "torn", "unsupported-torn"],
+)
+def test_an_append_during_preparation_is_offered_again(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    captured: bytes,
+    appended: bytes,
+    observed_by: str,
+    resumed: bool,
+) -> None:
+    """Bytes the parse did not read stay owed, whoever records that they exist.
+
+    The writer goes quiet after the append, so no later notification can
+    repair a source that was parked or acknowledged past what was read.
+    """
+    from recall.services import coordinator
+
+    if resumed:
+        _seed_resumable_checkpoint(harness)
+    content = PREFIX + captured + appended
+    harness.path.write_bytes(PREFIX + captured)
+    expected = _reference_reconciled(harness, content)
+
+    if observed_by == "preparation":
+        parse = coordinator._parse_verified_source
+
+        def parse_then_append(*args: Any, **options: Any) -> ParseResult:
+            result = parse(*args, **options)
+            _append(harness.path, appended)
+            return result
+
+        with monkeypatch.context() as patched:
+            patched.setattr(coordinator, "_parse_verified_source", parse_then_append)
+            prepared = _prepare(harness)
+    else:
+        prepared = _prepare(harness)
+        _append(harness.path, appended)
+        observe_path(harness.parser, capture_path(harness.parser, harness.path), conn=harness.conn)
+    commit_prepared_raw_sources(prepared, harness.config, conn=harness.conn)
+
+    item = harness.item
+    assert item.signature is not None and item.signature.size == len(content)
+    assert item.committed_offset < len(content)
+    assert item.committed_generation < item.desired_generation
+    assert [owed.source_path for owed in harness.catalog.pending()] == [harness.key_path]
+
+    harness.drain()
+    assert harness.item.current
+    assert _reconciled(harness) == expected
+
+
+def test_an_append_the_parse_already_read_needs_no_second_turn(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes that land before the capture opens are read, so their generation is settled."""
+    from recall.services import coordinator
+
+    _seed_resumable_checkpoint(harness)
+    harness.path.write_bytes(PREFIX + UNSUPPORTED_RECORD)
+    parse = coordinator._parse_verified_source
+
+    def append_then_parse(*args: Any, **options: Any) -> ParseResult:
+        _append(harness.path, APPEND)
+        return parse(*args, **options)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(coordinator, "_parse_verified_source", append_then_parse)
+        prepared = _prepare(harness)
+    commit_prepared_raw_sources(prepared, harness.config, conn=harness.conn)
+
+    assert harness.item.current
+    assert harness.item.last_error == "unsupported"
+    assert harness.catalog.pending() == []
 
 
 def test_more_unsupported_records_than_a_checkpoint_carries_report_like_a_full_parse(

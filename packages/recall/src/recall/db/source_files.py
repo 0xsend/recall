@@ -583,7 +583,7 @@ class SourceCatalog:
         diagnostics: dict[str, object],
         *,
         parser_revision: str,
-        expected_generation: int | None = None,
+        expected_generation: int,
     ) -> bool:
         """Keep unsupported content visible until its source/parser changes or an explicit retry."""
         assert parser_revision
@@ -602,20 +602,16 @@ class SourceCatalog:
         error: str,
         diagnostics: dict[str, object],
         *,
-        expected_generation: int | None = None,
+        expected_generation: int,
     ) -> bool:
-        """A stable incomplete/unsupported input needs changed bytes/parser or an explicit retry."""
-        where = "WHERE source_key = ?"
-        params: list[object] = [
-            error,
-            json.dumps(diagnostics),
-            self._clock(),
-            PARKED_RETRY_AT,
-            source_key(source, source_path),
-        ]
-        if expected_generation is not None:
-            where += " AND desired_generation = ?"
-            params.append(expected_generation)
+        """A stable incomplete/unsupported input needs changed bytes/parser or an explicit retry.
+
+        `expected_generation` is the newest generation whose bytes the caller read.
+        Nothing offers a parked source again until its bytes change, so a source
+        that has already moved past that generation stays pending instead, and
+        this returns False.
+        """
+        key = source_key(source, source_path)
         count = execute_count(
             self._conn,
             f"""UPDATE source_files SET last_error = ?, diagnostics = ?,
@@ -625,11 +621,18 @@ class SourceCatalog:
                    next_retry_at = ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files)
-               {where}""",
-            params,
+               WHERE source_key = ? AND desired_generation = ?""",
+            [
+                error,
+                json.dumps(diagnostics),
+                self._clock(),
+                PARKED_RETRY_AT,
+                key,
+                expected_generation,
+            ],
         )
-        if expected_generation is None and count == 0:
-            raise KeyError(source_key(source, source_path))
+        if count == 0 and self.get(source, source_path) is None:
+            raise KeyError(key)
         return count > 0
 
     def force_reconcile(self, source: str, source_path: str) -> None:
