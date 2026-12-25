@@ -46,6 +46,10 @@ logger = logging.getLogger(__name__)
 type KeywordKind = Literal["message", "tool_call"]
 type KeywordKey = tuple[KeywordKind, str]
 
+# Largest turn whose intents are retired by listed key. The join larger turns use
+# costs 4-6 ms of CPU however few rows it retires; a 20,000-key list costs ten times the join.
+_LISTED_RETIRE_MAX = 256
+
 
 @dataclass(frozen=True)
 class _MessageRow:
@@ -160,6 +164,9 @@ class Publication:
     def _retire(self, unit: DbLease | TransactionCapability) -> bool:
         if not self.applied:
             return False
+        if len(self.applied) <= _LISTED_RETIRE_MAX:
+            unit.call("keyword:retire_intents", self._retire_listed)
+            return True
         kinds, ids, counts = zip(
             *((kind, key, count) for (kind, key), count in self.applied.items()), strict=True
         )
@@ -181,6 +188,26 @@ class Publication:
                 ).fetchall(),
             )
         return True
+
+    def _retire_listed(self, conn: duckdb.DuckDBPyConnection) -> None:
+        from recall.db.queries import id_set_predicate
+
+        predicate, parameters = id_set_predicate("id", [key for _kind, key in self.applied])
+        pending: dict[KeywordKey, list[int]] = {}
+        for rowid, kind, key in conn.execute(
+            f"SELECT rowid, kind, id FROM fts_sidecar_pending WHERE {predicate}", parameters
+        ).fetchall():
+            pending.setdefault((kind, key), []).append(rowid)
+        retired = [
+            rowid
+            for key, written in self.applied.items()
+            if len(rowids := pending.get(key, [])) == written
+            for rowid in rowids
+        ]
+        if retired:
+            conn.execute(
+                f"DELETE FROM fts_sidecar_pending WHERE rowid IN ({', '.join(map(str, retired))})"
+            ).fetchall()
 
 
 class KeywordTurn:
