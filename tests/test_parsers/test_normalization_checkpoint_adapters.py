@@ -1816,7 +1816,35 @@ CLAUDE_REQUEST = _line(
         },
     }
 )
-CLAUDE_REQUEST_LOG = (CLAUDE_REQUEST_SHAPE, *CLAUDE_REQUEST_BLOBS, CLAUDE_REQUEST)
+CLAUDE_REQUEST_ROUTE = _line(
+    {
+        "type": "api-request-route",
+        "sessionId": "cc-1",
+        "provider": "test-provider",
+        "credential": "test-credential",
+    }
+)
+# Its timestamp is outside the conversation's range and its call id is in no
+# message, so reading either would change the session.
+CLAUDE_CALL_STARTED = _line(
+    {
+        "type": "call-started",
+        "sessionId": "cc-other",
+        "timestamp": "2026-01-15T11:00:00Z",
+        "toolUseId": "toolu_logged",
+        "name": "Bash",
+        "input": {"command": "uv run pytest -q"},
+        "promptUuid": "prompt-1",
+        "lastRowUuid": "row-1",
+    }
+)
+CLAUDE_REQUEST_LOG = (
+    CLAUDE_REQUEST_SHAPE,
+    *CLAUDE_REQUEST_BLOBS,
+    CLAUDE_REQUEST,
+    CLAUDE_REQUEST_ROUTE,
+    CLAUDE_CALL_STARTED,
+)
 
 
 def _with_request_log(conversation: tuple[str, ...]) -> tuple[str, ...]:
