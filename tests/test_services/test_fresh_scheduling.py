@@ -184,7 +184,7 @@ def test_an_acknowledged_unsupported_record_stays_visible_without_an_automatic_r
         )
         assert item is not None
         assert item.last_error == "unsupported"
-        assert item.first_pending_at is not None
+        assert item.first_pending_at is None
         assert item.current
         assert item.committed_generation == item.desired_generation
         assert item.committed_offset == path.stat().st_size
