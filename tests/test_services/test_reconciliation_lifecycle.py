@@ -1499,11 +1499,11 @@ def test_watch_harvest_recovers_after_observation_and_database_failures(
     original_tick = watcher.run_live_discovery_tick
     attempts = 0
 
-    def fail_first_tick(runtime):
+    def fail_first_tick(runtime, look):
         if not tick_failed.is_set():
             tick_failed.set()
             raise OSError("injected observer failure")
-        original_tick(runtime)
+        original_tick(runtime, look)
 
     def harvest(lease, batch, *, host) -> None:
         def apply(conn) -> None:

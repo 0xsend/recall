@@ -171,6 +171,24 @@ class RootCensus:
 
 
 @dataclass(frozen=True)
+class RootScan:
+    """The durable record of a root's latest scan."""
+
+    generation: int
+    complete: bool
+    started_at: float
+
+
+@dataclass(frozen=True)
+class DueWork:
+    """What the raw scheduler could be offered, now and later."""
+
+    ready: bool
+    # When the next source outside `ready` comes due (epoch seconds).
+    next_at: float | None
+
+
+@dataclass(frozen=True)
 class PendingSource:
     """A pending source's place in a scheduling lane: its identity and active eligibility.
 
@@ -315,6 +333,27 @@ def _content_assignments(observed: Callable[[str], str], *, first_pending_seq: s
         first_pending_seq = CASE WHEN source_files.first_pending_at IS NULL
             THEN {first_pending_seq} ELSE source_files.first_pending_seq END,
         next_retry_at = 0"""
+
+
+def _lane_scope(
+    eligible_roots: tuple[tuple[str, str], ...] | None,
+    requested_paths: tuple[SourcePath, ...],
+    excluded_keys: tuple[str, ...],
+) -> tuple[str, list[str]]:
+    """The condition, and its arguments, on every row a scheduling lane may offer."""
+    scope = ""
+    scope_args: list[str] = []
+    if eligible_roots is not None:
+        clauses = ["(source = ? AND root_path = ?)" for _ in eligible_roots]
+        scope_args = [value for pair in eligible_roots for value in pair]
+        if requested_paths:
+            clauses.append("source_key IN (" + ", ".join("?" for _ in requested_paths) + ")")
+            scope_args.extend(source_key(key.source, key.path) for key in requested_paths)
+        scope = " AND (" + (" OR ".join(clauses) or "FALSE") + ")"
+    if excluded_keys:
+        scope += " AND source_key NOT IN (" + ", ".join("?" for _ in excluded_keys) + ")"
+        scope_args.extend(excluded_keys)
+    return scope, scope_args
 
 
 class SourceCatalog:
@@ -838,6 +877,27 @@ class SourceCatalog:
             list(keys),
         )
 
+    def present_signatures(self, source: str) -> dict[str, SourceSignature]:
+        """Every present transcript of a source, as last observed."""
+        rows = self._conn.execute(
+            """SELECT source_path, dev, inode, ctime_ns, mtime_ns, size,
+                      sidecar_mtime_ns, sidecar_signature
+               FROM source_files WHERE source = ? AND missing = FALSE""",
+            [source],
+        ).fetchall()
+        return {str(row[0]): SourceSignature(*row[1:]) for row in rows}
+
+    def root_scans(self) -> dict[tuple[str, str], RootScan]:
+        """The latest durable scan of each `(source, root)` that ever began one."""
+        rows = self._conn.execute(
+            """SELECT source, root_path, scan_generation, scan_complete, scan_started_at
+               FROM reconciliation_roots WHERE scan_started_at IS NOT NULL"""
+        ).fetchall()
+        return {
+            (str(row[0]), str(row[1])): RootScan(int(row[2]), bool(row[3]), float(row[4]))
+            for row in rows
+        }
+
     def start_scan(self, source: str, root_path: str, started_at: float) -> int:
         """Own one transaction so the returned generation belongs to this scan."""
         self._conn.execute("BEGIN")
@@ -876,18 +936,28 @@ class SourceCatalog:
         )
         return [item for item in claimed if item is not None]
 
-    def next_due_at(self) -> float | None:
-        """When the earliest pending source may be served; None when none ever will be.
+    def due_work(
+        self,
+        *,
+        eligible_roots: tuple[tuple[str, str], ...],
+        requested_paths: tuple[SourcePath, ...] = (),
+        excluded_keys: tuple[str, ...] = (),
+    ) -> DueWork:
+        """Whether the lanes of `priority_pending` hold anything, and when they next will.
 
         One pass over the catalog, so a turn with nothing to serve does not
         build the scheduler's three lanes to learn it.
         """
+        scope, scope_args = _lane_scope(eligible_roots, requested_paths, excluded_keys)
+        now = self._clock()
         row = self._conn.execute(
-            f"SELECT MIN(next_retry_at) FROM source_files WHERE {_PENDING} AND next_retry_at < ?",
-            [_PARKED_RETRY_FLOOR],
+            f"""SELECT COUNT(*) FILTER (next_retry_at <= ?),
+                       MIN(next_retry_at) FILTER (next_retry_at > ?)
+                FROM source_files WHERE {_PENDING} AND next_retry_at < ?{scope}""",
+            [now, now, _PARKED_RETRY_FLOOR, *scope_args],
         ).fetchone()
         assert row is not None
-        return None if row[0] is None else float(row[0])
+        return DueWork(row[0] > 0, None if row[1] is None else float(row[1]))
 
     def claimable(self, pending: PendingSource) -> SourceFile | None:
         """The whole catalog row for a lane's source, or None once it is no longer pending."""
@@ -912,18 +982,7 @@ class SourceCatalog:
         if not 1 <= limit <= 256:
             raise ValueError("limit must be between 1 and 256")
         limit = min(limit, 256 // 3)
-        scope = ""
-        scope_args: list[str] = []
-        if eligible_roots is not None:
-            clauses = ["(source = ? AND root_path = ?)" for _ in eligible_roots]
-            scope_args = [value for pair in eligible_roots for value in pair]
-            if requested_paths:
-                clauses.append("source_key IN (" + ", ".join("?" for _ in requested_paths) + ")")
-                scope_args.extend(source_key(key.source, key.path) for key in requested_paths)
-            scope = " AND (" + (" OR ".join(clauses) or "FALSE") + ")"
-        if excluded_keys:
-            scope += " AND source_key NOT IN (" + ", ".join("?" for _ in excluded_keys) + ")"
-            scope_args.extend(excluded_keys)
+        scope, scope_args = _lane_scope(eligible_roots, requested_paths, excluded_keys)
         recent = "TRUE"
         recent_args: list[str | int] = []
         activity_evidence = "source_path IN (SELECT path FROM _recall_active_paths)"

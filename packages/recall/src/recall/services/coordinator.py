@@ -809,6 +809,16 @@ def _capture_observations(
     return InventoryBatch(tuple(files), refused=tuple(refused)), tuple(failures)
 
 
+def raw_eligible_roots(parser_by_source: dict[str, SessionParser]) -> tuple[tuple[str, str], ...]:
+    """The `(source, root)` pairs whose catalogued sources may be served."""
+    return tuple(
+        (scope.source, str(scope.root_path))
+        for parser in parser_by_source.values()
+        for scope in inventory_root_scopes(parser)
+        if scope.root_path is not None
+    )
+
+
 @measured(Stage.RAW_SELECT)
 def select_raw_sources(
     parser_by_source: dict[str, SessionParser],
@@ -822,12 +832,7 @@ def select_raw_sources(
     can_admit: Callable[[ScheduledSource, RefusedSource | None], Admission] | None = None,
 ) -> tuple[ScheduledSource, ...]:
     catalog = SourceCatalog(conn, clock=time.time)
-    eligible_roots = tuple(
-        (scope.source, str(scope.root_path))
-        for parser in parser_by_source.values()
-        for scope in inventory_root_scopes(parser)
-        if scope.root_path is not None
-    )
+    eligible_roots = raw_eligible_roots(parser_by_source)
     selected = scheduler.select(
         catalog,
         active_paths,

@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -37,8 +37,11 @@ DIAGNOSTIC_LIMIT = 32
 DETAIL_LIMIT = 256
 DELEGATED_WATCH_LIMIT = 1_024
 # Longer than the pause between two looks at the directories, each of which
-# renews an unchanged scope, so a quiet tree is not rebuilt for a capture.
+# renews the scope, so a quiet tree is not rebuilt for a capture.
 _SCOPE_MAX_AGE_SECONDS = 45.0
+# A directory changed within this long of being listed can change again without
+# moving its timestamps on filesystems with coarse clocks, so it is listed again.
+_TIMESTAMP_SETTLE_NS = 2_000_000_000
 _CANCELLED: ContextVar[Callable[[], bool]] = ContextVar(
     "discovery_cancelled", default=lambda: False
 )
@@ -99,6 +102,11 @@ class Directory:
     identity: tuple[int, int, int, int]
     parent: Path | None
     entrance: Path
+    # What the listing held: names like a transcript's, and directories.
+    transcripts: frozenset[str]
+    subdirectories: frozenset[str]
+    # Whether any later change must move the timestamps in `identity`.
+    settled: bool
 
 
 @dataclass(frozen=True)
@@ -109,8 +117,16 @@ class Link:
     identity: tuple[int, int, int, int]
 
 
-def directory_identity(status: os.stat_result) -> tuple[int, int, int, int]:
+def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
     return status.st_dev, status.st_ino, status.st_ctime_ns, status.st_mtime_ns
+
+
+def _settled(identity: tuple[int, int, int, int], listed_at_ns: int) -> bool:
+    return listed_at_ns - max(identity[2:]) > _TIMESTAMP_SETTLE_NS
+
+
+class WalkRequired(Exception):
+    """Only a complete walk can say what a change means."""
 
 
 class DiscoveryScope:
@@ -118,7 +134,8 @@ class DiscoveryScope:
 
     Directory ownership and bounded file-link exceptions establish canonical
     membership before captures are streamed. A failed scope can admit observed
-    content but cannot prove absence.
+    content but cannot prove absence. Once its walk ends a scope never changes:
+    `refreshed` returns another one.
     """
 
     def __init__(
@@ -154,9 +171,10 @@ class DiscoveryScope:
         self._cancelled = cancelled or _CANCELLED.get()
         self._exhausted = False
         self.source_wide = False
-        # Directories are read after this instant; a later change can share a
-        # coarse timestamp with one that came just before it.
-        self.started_ns = time.time_ns()
+        # The first entry that a tree of plain directories and transcripts would
+        # not hold. What such an entry leads to can change without a trace in
+        # any directory here, so a scope that met one cannot be refreshed.
+        self.irregular: str | None = None
         self._configured: tuple[Path, ...] = ()
 
     @property
@@ -280,11 +298,20 @@ class DiscoveryScope:
         if not S_ISDIR(status.st_mode):
             self.fail(root, f"not a directory: {path}")
             return
+        listed_at_ns = time.time_ns()
         entries = self._entries(path, root)
         if entries is None:
             return
+        transcripts, subdirectories = self._names(path, entries)
         self.directories[path] = Directory(
-            path, root, directory_identity(status), parent, entrance or path
+            path,
+            root,
+            _identity(status),
+            parent,
+            entrance or path,
+            transcripts,
+            subdirectories,
+            settled=_settled(_identity(status), listed_at_ns),
         )
         self._unread[path] = [
             entry for entry in entries if transcript_name_matches(entry.name, self.pattern)
@@ -308,7 +335,7 @@ class DiscoveryScope:
                     target_status = target.stat()
                     if S_ISDIR(target_status.st_mode):
                         if target not in self.directories:
-                            self.links.append(Link(child, target, root, directory_identity(status)))
+                            self.links.append(Link(child, target, root, _identity(status)))
                         self._visit(target, root, depth + 1, parent=path, entrance=child)
                     elif transcript_name_matches(entry.name, self.pattern):
                         target = physical_leaf_spelling(target)
@@ -318,7 +345,7 @@ class DiscoveryScope:
                         if len(self.file_links) == FILE_LINK_LIMIT:
                             self._limit(root, "file_link_targets")
                             return
-                        self.links.append(Link(child, target, root, directory_identity(status)))
+                        self.links.append(Link(child, target, root, _identity(status)))
                         self.file_links.setdefault(canonical, root)
                 elif entry.is_dir(follow_symlinks=False):
                     child = path / entry.name
@@ -326,55 +353,120 @@ class DiscoveryScope:
             except (OSError, RuntimeError) as error:
                 self.fail(root, error)
 
+    def _names(
+        self, path: Path, entries: list[os.DirEntry[str]]
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        """The transcripts and directories in one listing; note the first irregular entry."""
+        transcripts: set[str] = set()
+        subdirectories: set[str] = set()
+        for entry in entries:
+            named_like_transcript = transcript_name_matches(entry.name, self.pattern)
+            irregular: str | None = None
+            try:
+                if entry.is_symlink():
+                    irregular = "symbolic link"
+                elif entry.is_dir(follow_symlinks=False):
+                    subdirectories.add(entry.name)
+                    if named_like_transcript:
+                        irregular = "directory named like a transcript"
+                elif named_like_transcript:
+                    transcripts.add(entry.name)
+            except OSError as error:
+                irregular = f"unreadable entry ({type(error).__name__})"
+            if irregular is not None and self.irregular is None:
+                self.irregular = f"{irregular}: {path / entry.name}"
+        return frozenset(transcripts), frozenset(subdirectories)
+
     def covers(self, parser: DiscoveryParser) -> bool:
         """Whether this scope was built for the parser's present configuration."""
         roots = parser.default_roots() if parser.roots is None else parser.roots
         return self.pattern == parser.file_pattern and self._configured == tuple(roots)
 
-    def begin_refresh(self) -> None:
-        """Each look at the tree has its own entry budget."""
-        self.examined_entries = 0
+    def refreshed(self) -> tuple[DiscoveryScope, tuple[Path, ...]]:
+        """The scope as the filesystem now stands, and the transcripts that appeared.
 
-    def routes_current(self) -> bool:
-        """Whether every configured root and link still leads where the build found it."""
-        try:
-            return all(
-                spelling.resolve() == canonical for spelling, canonical in self.root_spellings
-            ) and all(
-                directory_identity(link.path.lstat()) == link.identity
-                and self._link_target(link) == link.target
-                for link in self.links
-            )
-        except (OSError, RuntimeError):
-            return False
+        Costs one stat for each directory, and a listing for each that changed.
+        Raises `WalkRequired`, or the `OSError` met, for anything but plain
+        directories and plain transcripts appearing: only a walk may conclude
+        that something is gone or belongs elsewhere (REQ-RECON-001).
+        """
+        assert self.complete and self.source_wide and self.irregular is None
+        for spelling, canonical in self.root_spellings:
+            if spelling.expanduser().resolve() != canonical:
+                raise WalkRequired(f"configured root leads elsewhere: {spelling}")
+        for root in self.roots:
+            if root not in self.directories:
+                try:
+                    root.stat()
+                except FileNotFoundError:
+                    continue
+                raise WalkRequired(f"configured root appeared: {root}")
+        changed: list[tuple[Directory, tuple[int, int, int, int]]] = []
+        for directory in self.directories.values():
+            status = os.stat(directory.path)
+            identity = _identity(status)
+            if identity == directory.identity and directory.settled:
+                continue
+            if not S_ISDIR(status.st_mode) or identity[:2] != directory.identity[:2]:
+                raise WalkRequired(f"directory replaced: {directory.path}")
+            changed.append((directory, identity))
+        if not changed:
+            return self, ()
+        scope = DiscoveryScope(self.source, self.pattern, self.roots, cancelled=self._cancelled)
+        scope.directories = dict(self.directories)
+        scope.discovered_counts = self.discovered_counts
+        scope.root_spellings = self.root_spellings
+        scope.source_wide = True
+        scope._configured = self._configured
+        appeared = [path for item in changed for path in scope._read_again(*item)]
+        if not scope.complete:
+            raise WalkRequired(scope.failures[0])
+        if scope.irregular is not None:
+            raise WalkRequired(scope.irregular)
+        return scope, tuple(appeared)
 
-    def _link_target(self, link: Link) -> Path:
-        selected = transcript_file(link.path)
-        if link.target in self.directories:
-            return Path(os.path.realpath(selected, strict=True))
-        return physical_transcript_path(selected)
-
-    def list_directory(self, directory: Directory) -> list[os.DirEntry[str]] | None:
-        """Read one directory again, or None when it cannot be read."""
-        failures = self.failure_count
+    def _read_again(
+        self, directory: Directory, identity: tuple[int, int, int, int]
+    ) -> Iterator[Path]:
+        """Replace one directory's listing, admit what is new, and yield new transcripts."""
+        listed_at_ns = time.time_ns()
         entries = self._entries(directory.path, directory.root)
-        return entries if self.failure_count == failures else None
+        if entries is None:
+            raise WalkRequired(self.failures[0])
+        transcripts, subdirectories = self._names(directory.path, entries)
+        gone = (directory.transcripts - transcripts) | (directory.subdirectories - subdirectories)
+        if gone:
+            raise WalkRequired(f"entry removed: {directory.path / min(gone)}")
+        self.directories[directory.path] = replace(
+            directory,
+            identity=identity,
+            transcripts=transcripts,
+            subdirectories=subdirectories,
+            settled=_settled(identity, listed_at_ns),
+        )
+        held = len(self.directories)
+        depth = self._depth(directory) + 1
+        for name in sorted(subdirectories - directory.subdirectories):
+            self._visit(directory.path / name, directory.root, depth, parent=directory.path)
+        self._unread.clear()
+        added = [(directory.path, transcripts - directory.transcripts)]
+        # Insertion order puts what was just visited after what was held.
+        added += [
+            (item.path, item.transcripts) for item in islice(self.directories.values(), held, None)
+        ]
+        for path, names in added:
+            for name in sorted(names):
+                if plain_transcript_name(name) != name:
+                    # Its plain sibling decides which of the two is current.
+                    raise WalkRequired(f"compressed transcript appeared: {path / name}")
+                yield path / name
 
-    def add_directory(self, parent: Directory, name: str) -> list[Directory]:
-        """Admit a directory that appeared under `parent`; return it and its descendants."""
-        depth = 1
-        ancestor: Directory | None = parent
-        while ancestor is not None and ancestor.parent is not None:
-            ancestor = self.directories.get(ancestor.parent)
+    def _depth(self, directory: Directory) -> int:
+        depth = 0
+        while directory.parent is not None:
+            directory = self.directories[directory.parent]
             depth += 1
-        before = len(self.directories)
-        self._visit(parent.path / name, parent.root, depth, parent=parent.path)
-        # Insertion order puts each directory after its parent.
-        return list(islice(self.directories.values(), before, None))
-
-    def take_listed_transcripts(self, path: Path) -> list[os.DirEntry[str]]:
-        """Entries named like transcripts from a newly admitted directory's listing."""
-        return self._unread.pop(path, [])
+        return depth
 
     def owner(self, path: Path) -> Path | None:
         """Owner of a canonical file, without treating a file link as a subtree."""
@@ -524,7 +616,7 @@ class DiscoveryScope:
             if self._stopped(directory.root):
                 return False
             try:
-                changed = directory_identity(directory.path.stat()) != directory.identity
+                changed = _identity(directory.path.stat()) != directory.identity
             except OSError as error:
                 self.fail(directory.root, error)
                 continue
@@ -547,10 +639,16 @@ class DiscoveryScope:
             if self._stopped(link.root):
                 return False
             try:
-                if directory_identity(link.path.lstat()) != link.identity:
+                if _identity(link.path.lstat()) != link.identity:
                     self.fail(link.root, f"link changed during scan: {link.path}")
                     continue
-                if self._link_target(link) != link.target:
+                selected = transcript_file(link.path)
+                target = (
+                    Path(os.path.realpath(selected, strict=True))
+                    if link.target in self.directories
+                    else physical_transcript_path(selected)
+                )
+                if target != link.target:
                     self.fail(link.root, f"link changed during scan: {link.path}")
             except (OSError, RuntimeError) as error:
                 self.fail(link.root, error)
@@ -570,9 +668,9 @@ def minimal_roots(paths: set[Path]) -> tuple[Path, ...]:
     )
 
 
-def renew_scope(parser: DiscoveryParser, scope: DiscoveryScope) -> None:
-    """Keep serving a scope whose directories were all just found unchanged or updated."""
-    assert scope.source_wide and scope.covers(parser)
+def renew_scope(scope: DiscoveryScope) -> None:
+    """Serve a source-wide scope whose every directory was just checked."""
+    assert scope.source_wide and scope.complete
     with _SCOPE_LOCK:
         _SCOPE_CACHE[scope.source] = (
             (scope.pattern, scope._configured),

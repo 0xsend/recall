@@ -135,7 +135,7 @@ from recall.services.run_completion import (
 from recall.services.search_request import SearchRequest, search_request
 from recall.services.session_ids import UnknownSessionError
 from recall.services.snapshot_cohorts import SnapshotCapacityError, SnapshotCohorts
-from recall.services.source_view import SourceViews
+from recall.services.source_view import InventoryLook, SourceViews
 
 logger = logging.getLogger("recall.rpc_server")
 
@@ -169,8 +169,11 @@ _INVENTORY_WALK_SECONDS = 3600.0
 _ACTIVE_OBSERVATION_SECONDS = 5.0
 # With nothing due, only an edge or a retry deadline needs a scheduling turn.
 _RAW_IDLE_RESCAN_SECONDS = 300.0
-# How soon a turn that was refused or failed before it could look is tried again.
+# How soon a turn that left due work unserved, or could not look, is tried again.
 _RAW_RETRY_SECONDS = 5.0
+# How often a retry deadline is compared with the wall clock. Timers stop while
+# the host sleeps and do not follow a clock step; the deadline does both.
+_RAW_CLOCK_CHECK_SECONDS = 5.0
 # How soon a pause file removed by hand, without `daemon resume`, is noticed.
 _PAUSED_RECHECK_SECONDS = 5.0
 # Every writer turn that can grow the WAL asks for a size check; this one covers
@@ -258,7 +261,7 @@ if TYPE_CHECKING:
     from recall.services.indexer import IndexSummary, SessionContextStats
     from recall.services.live import LiveCoverage, LivePage
     from recall.services.reconciler import ScheduledSource
-    from recall.services.source_view import SourceRefresh, SourceView
+    from recall.services.source_view import Explained, SourceView
     from recall.services.usage_harvest import HarvestResult
     from recall.services.watcher import LiveWatchRuntime
 
@@ -1012,8 +1015,10 @@ class RpcServer:
         self._pause_generation = object()
         self._inventory_wakeup = asyncio.Event()
         self._watch_wakeup = asyncio.Event()
-        # When the raw scheduler next has work without being woken (monotonic).
-        self._raw_due_at = 0.0
+        # When the raw scheduler rescans without being woken (monotonic), and when
+        # the earliest source it could serve comes due (wall clock).
+        self._raw_rescan_at = 0.0
+        self._raw_retry_at: float | None = None
         self._enrichment_lock = asyncio.Lock()
         self._status_count_lock = asyncio.Lock()
         self._shutdown_event = asyncio.Event()
@@ -1053,8 +1058,10 @@ class RpcServer:
         self._inventory_error: str | None = None
         self._inventory_complete = False
         self._source_views = SourceViews()
-        self._source_views_epoch = 0
-        self._source_walked_at: dict[str, float] = {}
+        self._latest_look: InventoryLook | None = None
+        self._look_lock = asyncio.Lock()
+        # Set, and replaced, whenever `_latest_look` is.
+        self._look_arrival = asyncio.Event()
         # Wall clock, like the scan records it is compared with (REQ-DAEMON-079).
         self._process_started_at = time.time()
         self._database_epoch = 0
@@ -4636,10 +4643,12 @@ class RpcServer:
             RawCommitResult,
             is_paused,
             prepare_raw_sources_on,
+            raw_eligible_roots,
             select_raw_sources,
         )
 
-        self._raw_due_at = time.monotonic() + _RAW_RETRY_SECONDS
+        self._raw_rescan_at = time.monotonic() + _RAW_RETRY_SECONDS
+        self._raw_retry_at = None
         async with self._raw_slots:
             async with self._raw_turn_lock:
                 config = self._load_runtime_config()
@@ -4650,22 +4659,27 @@ class RpcServer:
                 epoch = self._database_epoch
 
                 def select(conn: duckdb.DuckDBPyConnection) -> tuple[ScheduledSource, ...]:
-                    now = time.time()
-                    due_at = SourceCatalog(conn, clock=time.time).next_due_at()
-                    wait = _RAW_IDLE_RESCAN_SECONDS
-                    if due_at is not None and due_at > now:
-                        wait = min(wait, due_at - now)
-                    self._raw_due_at = time.monotonic() + wait
-                    if due_at is None or due_at > now:
+                    requested = tuple(self._raw_requests) + tuple(self._fresh_jobs)
+                    claimed = tuple(self._raw_claims)
+                    due = SourceCatalog(conn, clock=time.time).due_work(
+                        eligible_roots=raw_eligible_roots(parsers),
+                        requested_paths=requested,
+                        excluded_keys=claimed,
+                    )
+                    self._raw_retry_at = due.next_at
+                    if not due.ready:
+                        self._raw_rescan_at = time.monotonic() + _RAW_IDLE_RESCAN_SECONDS
                         return ()
                     return select_raw_sources(
                         parsers,
                         conn=conn,
                         scheduler=self._raw_scheduler,
                         active_paths=active,
-                        active_since_ns=int((now - config.daemon.live_idle_threshold) * 1e9),
-                        requested_paths=tuple(self._raw_requests) + tuple(self._fresh_jobs),
-                        excluded_keys=tuple(self._raw_claims),
+                        active_since_ns=int(
+                            (time.time() - config.daemon.live_idle_threshold) * 1e9
+                        ),
+                        requested_paths=requested,
+                        excluded_keys=claimed,
                         can_admit=lambda item, priority: self._raw_candidate_admitted(
                             item.source,
                             is_active=item.is_active,
@@ -6032,12 +6046,9 @@ class RpcServer:
             if watch_runtime is not None:
                 await self._stop_watch_mode(watch_runtime)
 
-    async def _wait_for_edge(self, edge: asyncio.Event, *, timeout: float | None) -> None:
-        """Return when `edge` is set, the daemon is stopping, or `timeout` passes."""
-        waits = {
-            asyncio.create_task(self._shutdown_event.wait()),
-            asyncio.create_task(edge.wait()),
-        }
+    async def _wait_for_edge(self, *edges: asyncio.Event, timeout: float | None) -> None:
+        """Return when an edge is set, the daemon is stopping, or `timeout` passes."""
+        waits = {asyncio.create_task(edge.wait()) for edge in (self._shutdown_event, *edges)}
         try:
             await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -6045,19 +6056,68 @@ class RpcServer:
                 wait.cancel()
             await asyncio.gather(*waits, return_exceptions=True)
 
+    async def _look(self, cfg: AppConfig, *, files: bool) -> InventoryLook:
+        """Compare every source that has a view with the filesystem."""
+        from recall.parsers import all_parsers
+        from recall.services.source_view import look_at
+
+        epoch = self._database_epoch
+        runtime = self._watch_runtime
+        topology_generation = runtime.topology.generation() if runtime else 0
+        views = {
+            parser.source.value: self._source_views.get(parser, database_epoch=epoch)
+            for parser in all_parsers(cfg.sources)
+        }
+        sources = await self._await_shared_conn_work(
+            self._jobs.start(
+                JobLane.WRITER,
+                "inventory look",
+                lambda: {source: look_at(view, files=files) for source, view in views.items()},
+            ),
+            "inventory look",
+        )
+        return InventoryLook(sources, epoch, topology_generation, time.monotonic())
+
+    async def _look_after(self, seen: InventoryLook | None) -> InventoryLook:
+        """A look at every file later than `seen`; one serves every loop that waits for it.
+
+        The inventory and the discovery sweep need the same comparison on the
+        same period, so whichever is due first makes it for both.
+        """
+        async with self._look_lock:
+            if self._latest_look is None or self._latest_look is seen:
+                self._latest_look = await self._look(self._load_runtime_config(), files=True)
+                self._look_arrival.set()
+                self._look_arrival = asyncio.Event()
+            return self._latest_look
+
     async def _run_inventory_loop(self) -> None:
         """Find every change under the configured roots, announced or not (REQ-RECON-001)."""
-        files_due_at = 0.0
+        # A look made before this loop began cannot vouch for what came after it.
+        seen = self._latest_look
+        look_due_at = 0.0
+        # When each source without a view is next walked.
+        walk_due_at: dict[str, float] = {}
         while not self._shutdown_event.is_set():
+            reported = self._inventory_wakeup.is_set()
             self._inventory_wakeup.clear()
             cfg = self._load_runtime_config()
             interval = min(cfg.daemon.interval, _INVENTORY_RESCAN_SECONDS_MAX)
-            files = time.monotonic() >= files_due_at
             try:
                 with Span(Stage.INVENTORY_CYCLE, thread_cpu=False, process_cpu=True):
-                    if not await self._reconcile_inventory(cfg, files=files):
+                    if self._latest_look is not seen or time.monotonic() >= look_due_at:
+                        # Set first, so a look that fails is not tried back to back.
+                        look_due_at = time.monotonic() + interval
+                        look = seen = await self._look_after(seen)
+                        look_due_at = look.finished_at + interval
+                    else:
+                        look = await self._look(cfg, files=False)
+                    if not await self._reconcile_look(
+                        cfg, look, walk_due_at, interval=interval, reported=reported
+                    ):
                         # The database was replaced meanwhile: nothing read counts.
-                        files_due_at = 0.0
+                        look_due_at = 0.0
+                        walk_due_at.clear()
                         continue
                     self._inventory_complete = True
                     self._inventory_error = None
@@ -6068,89 +6128,131 @@ class RpcServer:
                 self._inventory_complete = False
                 self._inventory_error = f"{type(err).__name__}: {err}"
                 logger.warning("reconciliation inventory failed: %s", err)
-            # Measured from the end of the look, so a slow one never runs back to back.
-            if files:
-                files_due_at = time.monotonic() + interval
             with suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._shutdown_event.wait(),
                     timeout=min(interval, _INVENTORY_WAKE_SPACING_SECONDS),
                 )
-            await self._wait_for_edge(
-                self._inventory_wakeup, timeout=max(0.0, files_due_at - time.monotonic())
-            )
+            if self._latest_look is seen:
+                due_at = min([look_due_at, *walk_due_at.values()])
+                await self._wait_for_edge(
+                    self._inventory_wakeup,
+                    self._look_arrival,
+                    timeout=max(0.0, due_at - time.monotonic()),
+                )
 
-    async def _reconcile_inventory(self, cfg: AppConfig, *, files: bool) -> bool:
-        """Catalog what changed in each source; False when the database was replaced.
+    async def _reconcile_look(
+        self,
+        cfg: AppConfig,
+        look: InventoryLook,
+        walk_due_at: dict[str, float],
+        *,
+        interval: float,
+        reported: bool,
+    ) -> bool:
+        """Catalog what a look found in each source; False when the database was replaced.
 
-        A source with a view costs one stat per directory, and one per transcript
-        when `files` is set. What the view cannot explain is walked in full.
+        A source is walked in full when its look leaves anything unexplained, when
+        its view no longer rests on the root's latest scan, and once an hour. One
+        that supports no view is walked `interval` after its last walk ended, or
+        when the watcher reported a directory change.
         """
+        from recall.db.source_files import SourceCatalog
         from recall.parsers import all_parsers
-        from recall.services.coordinator import OBSERVATION_BATCH_LIMIT
-        from recall.services.source_view import refresh_source
+        from recall.parsers.discovery import renew_scope
+        from recall.services.source_view import Explained
 
-        epoch = self._database_epoch
-        if self._source_views_epoch != epoch:
-            self._source_views.clear()
-            self._source_views_epoch = epoch
-        runtime = self._watch_runtime
-        topology_generation = runtime.topology.generation() if runtime else 0
-        parsers = all_parsers(cfg.sources)
-        walk_before = time.monotonic() - _INVENTORY_WALK_SECONDS
-
-        def refresh() -> list[SourceRefresh]:
-            return [
-                refresh_source(self._source_views.get(parser), parser, files=files)
-                for parser in parsers
-            ]
-
-        refreshed = await self._await_shared_conn_work(
-            self._jobs.start(JobLane.WRITER, "inventory refresh", refresh), "inventory refresh"
+        epoch = look.database_epoch
+        scans = await self._run_readonly(
+            lambda conn: SourceCatalog(conn, clock=time.time).root_scans()
         )
-        changed: list[SourcePath] = []
-        walks: dict[str, str] = {}
-        for parser, found in zip(parsers, refreshed, strict=True):
-            source = parser.source.value
-            changed.extend(SourcePath(source, path) for path in found.changed)
-            if found.walk_reason is not None:
-                walks[source] = found.walk_reason
-            elif self._source_walked_at.get(source, walk_before) <= walk_before:
-                walks[source] = "due"
-        for start in range(0, len(changed), OBSERVATION_BATCH_LIMIT):
-            targets = tuple(changed[start : start + OBSERVATION_BATCH_LIMIT])
-            _paths, failures = await self._observe_known_sources(cfg, targets, epoch=epoch)
-            if failures:
-                logger.warning("inventory observation failed: %s", "; ".join(failures))
-                # A path that is gone or unreadable is for a walk to settle.
-                for target in targets:
-                    walks.setdefault(target.source, "observation failed")
+        parsers = all_parsers(cfg.sources)
+        for source in walk_due_at.keys() - {parser.source.value for parser in parsers}:
+            del walk_due_at[source]
+        deferred = False
         for parser in parsers:
+            if self._shutdown_event.is_set():
+                return True
             source = parser.source.value
-            if source in walks:
-                logger.info("walking source=%s reason=%s", source, walks[source])
-                self._source_views.discard(source)
-                if not await self._walk_source(cfg, parser, epoch=epoch):
-                    return False
-        if epoch != self._database_epoch:
-            return False
+            found = look.sources.get(source)
+            if found is None or epoch != self._database_epoch:
+                return False
+            reason: str | None = None
+            if not isinstance(found, Explained):
+                reason = found.reason
+                if (
+                    found.view is None
+                    and not reported
+                    and time.monotonic() < walk_due_at.get(source, 0.0)
+                ):
+                    deferred = True
+                    continue
+            elif any(scans.get((source, root)) != scan for root, scan in found.view.scans.items()):
+                reason = "another scan of its roots ran"
+            elif time.monotonic() - found.view.walked_at >= _INVENTORY_WALK_SECONDS:
+                reason = "hourly"
+            else:
+                # Captures of what just appeared need the directories it is in.
+                renew_scope(found.scope)
+                reason = await self._observe_look(cfg, source, found, epoch=epoch)
+            if reason is None:
+                walk_due_at.pop(source, None)
+                continue
+            logger.info("walking source=%s reason=%s", source, reason)
+            self._source_views.discard(source)
+            # Set first, so a walk that fails is not tried back to back.
+            walk_due_at[source] = time.monotonic() + interval
+            unsupported = await self._walk_source(cfg, parser, epoch=epoch)
+            if epoch != self._database_epoch:
+                return False
+            if unsupported is None:
+                walk_due_at.pop(source, None)
+            else:
+                logger.info("no view of source=%s reason=%s", source, unsupported)
+                walk_due_at[source] = time.monotonic() + interval
+        runtime = self._watch_runtime
         if runtime is not None:
-            runtime.topology.settle(topology_generation)
-        return True
+            if not deferred:
+                runtime.topology.settle(look.topology_generation)
+            if runtime.topology.generation() != look.topology_generation:
+                # Reported after this look began, perhaps before this turn did.
+                self._inventory_wakeup.set()
+        return epoch == self._database_epoch
 
-    async def _walk_source(self, cfg: AppConfig, parser: SessionParser, *, epoch: int) -> bool:
-        """Walk one source completely; False when the database was replaced meanwhile."""
+    async def _observe_look(
+        self, cfg: AppConfig, source: str, found: Explained, *, epoch: int
+    ) -> str | None:
+        """Catalog a look's due transcripts and adopt it; else why the source needs a walk."""
+        from recall.services.coordinator import OBSERVATION_BATCH_LIMIT
+
+        for start in range(0, len(found.due), OBSERVATION_BATCH_LIMIT):
+            targets = tuple(
+                SourcePath(source, path)
+                for path in found.due[start : start + OBSERVATION_BATCH_LIMIT]
+            )
+            _paths, failures, refusals = await self._observe_known_sources(
+                cfg, targets, epoch=epoch
+            )
+            if failures or refusals:
+                return (failures + refusals)[0]
+        self._source_views.advance(found)
+        return None
+
+    async def _walk_source(
+        self, cfg: AppConfig, parser: SessionParser, *, epoch: int
+    ) -> str | None:
+        """Walk one source completely; return why it supports no view, None when it does."""
         from recall.db.source_files import PresentSource, SourceCatalog
         from recall.services.coordinator import prepare_raw_cycle
         from recall.services.reconciler import CapturedSource, InventoryBatch, unobserved
-        from recall.services.source_view import SourceView
+        from recall.services.source_view import CompleteWalk
 
         # Only one captured batch is retained across writer turns.
         events = prepare_raw_cycle(cfg, source=parser.source, cancelled=self._shutdown_event.is_set)
         generation = None
         confirmed_count = 0
         observed: list[CapturedSource] = []
-        explained = True
+        unsupported: str | None = None
         scope: DiscoveryScope | None = None
         # The walked root's catalog, read once per walk: filtering batches
         # against it keeps an unchanged root away from the writer, and one
@@ -6166,13 +6268,16 @@ class RpcServer:
             if isinstance(event.event, InventoryBatch):
                 captured = event.event
                 observed.extend(captured.files)
-                explained = explained and not captured.refused
+                if captured.refused:
+                    refusal = captured.refused[0]
+                    unsupported = f"{refusal.error}: {refusal.source_path}"
                 event = replace(event, event=unobserved(captured, present))
                 confirmed_count += len(captured.files) - len(event.event.files)
                 if not event.event.has_updates:
                     continue
             elif event.event is not None:
-                explained = explained and event.event.complete
+                if not event.event.complete:
+                    unsupported = "incomplete walk"
                 scope = event.event.scope
 
             @self._database.unit("persist_event")
@@ -6195,7 +6300,8 @@ class RpcServer:
             generation, migration_pending = await self._writer_call(
                 persist_event, "inventory batch", affects_enrichment=False
             )
-            explained = explained and not migration_pending
+            if migration_pending:
+                unsupported = "index migration"
             # The catalog's modification time supplies inventory activity
             # evidence. Observing old metadata changes is catch-up, not
             # a live event, even when the source was captured before.
@@ -6204,7 +6310,7 @@ class RpcServer:
                 # this point, and a newly catalogued one is pending.
                 self._raw_wakeup.set()
             if epoch != self._database_epoch:
-                return False
+                return "database replaced"
             if event.event is None:
                 source = event.parser.source.value
                 root_path = str(event.root)
@@ -6213,35 +6319,50 @@ class RpcServer:
                         SourceCatalog(conn, clock=time.time).root_census(source, root).entries
                     )
                 )
-        if epoch != self._database_epoch:
-            return False
-        if scope is None or not explained or self._shutdown_event.is_set():
-            return True
-        walked = scope
-        source = parser.source.value
-        catalogued = await self._run_readonly(
-            lambda conn: SourceCatalog(conn, clock=time.time).present_count(source, None)
-        )
-        if catalogued != len({item.source_path for item in observed}):
-            # The walk left a departed source for its successor, so the catalog
-            # holds more than the view would.
-            return True
-        view = await self._await_shared_conn_work(
+        if unsupported is not None:
+            return unsupported
+        if scope is None:
+            return "interrupted walk"
+        if scope.irregular is not None:
+            return scope.irregular
+        walked_scope, walked_at = scope, time.monotonic()
+        walk = await self._await_shared_conn_work(
             self._jobs.start(
                 JobLane.WRITER,
-                "retain source view",
-                lambda: SourceView(parser, walked, observed),
+                "retain walk",
+                lambda: CompleteWalk.of(
+                    parser, walked_scope, observed, database_epoch=epoch, walked_at=walked_at
+                ),
             ),
-            "retain source view",
+            "retain walk",
         )
-        self._source_views.install(source, view)
-        self._source_walked_at[source] = time.monotonic()
-        return True
+
+        @self._database.unit("retain_view")
+        def retain_view(conn: duckdb.DuckDBPyConnection) -> str | None:
+            # In a writer turn, so no observation falls between the catalog this
+            # reads and the view it installs.
+            if epoch != self._database_epoch:
+                return "database replaced"
+            view = walk.view(
+                SourceCatalog(conn, clock=time.time),
+                process_started_at=self._process_started_at,
+            )
+            if view is None:
+                return "the catalog holds something else, or an older scan"
+            self._source_views.install(view)
+            return None
+
+        return await self._writer_call(
+            retain_view, "retain view", affects_enrichment=False, checkpoint_wakeup=False
+        )
 
     async def _observe_known_sources(
         self, config: AppConfig, targets: tuple[SourcePath, ...], *, epoch: int
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Capture and catalog one batch; return changed existing paths and failures."""
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        """Capture and catalog one batch; return changed existing paths, failures and refusals.
+
+        The catalog owns a refused entry's diagnosis, and no view accounts for one.
+        """
         from recall.db.source_files import SourceCatalog
         from recall.services.coordinator import capture_known_sources
         from recall.services.reconciler import persist_inventory_batch
@@ -6255,8 +6376,13 @@ class RpcServer:
             ),
             "known source capture",
         )
+        refusals = tuple(
+            f"{item.source}:{item.source_path}: {item.error}" for item in batch.refused
+        )
+        for item in batch.refused:
+            self._source_views.discard(item.source)
         if not batch.has_updates:
-            return (), failures
+            return (), failures, refusals
 
         @self._database.unit("persist_observations")
         def persist_observations(conn: duckdb.DuckDBPyConnection) -> tuple[str, ...] | None:
@@ -6264,18 +6390,23 @@ class RpcServer:
                 return None
             return persist_inventory_batch(SourceCatalog(conn, clock=time.time), batch)
 
+        def persist_and_record() -> tuple[str, ...] | None:
+            changed = persist_observations()
+            if changed is not None:
+                self._source_views.record(batch.files)
+            return changed
+
         changed = await self._writer_call(
-            persist_observations, "known source batch", affects_enrichment=False
+            persist_and_record, "known source batch", affects_enrichment=False
         )
         if changed is None:
-            return (), failures
-        self._source_views.record(batch.files)
+            return (), failures, refusals
         runtime = self._watch_runtime
         if runtime is not None:
             for item in batch.files:
                 runtime.settle(item.source_path, observed_from)
         self._raw_wakeup.set()
-        return changed, failures
+        return changed, failures, refusals
 
     async def _run_active_observation_loop(self) -> None:
         """Look at recently written transcripts whether or not an event named them."""
@@ -6289,8 +6420,8 @@ class RpcServer:
             epoch = self._database_epoch
             try:
                 parsers = all_parsers(config.sources)
-                views = [self._source_views.get(parser) for parser in parsers]
-                if self._source_views_epoch == epoch and all(view is not None for view in views):
+                views = [self._source_views.get(parser, database_epoch=epoch) for parser in parsers]
+                if all(view is not None for view in views):
                     since = time.time() - config.daemon.live_idle_threshold
                     held = [view for view in views if view is not None]
 
@@ -6320,7 +6451,7 @@ class RpcServer:
                     cursor = page.next_cursor if epoch == self._database_epoch else None
                     batches = [page.targets] if page.targets else []
                 for targets in batches:
-                    changed, errors = await self._observe_known_sources(
+                    changed, errors, _refusals = await self._observe_known_sources(
                         config, targets, epoch=epoch
                     )
                     for path in changed:
@@ -6669,7 +6800,11 @@ class RpcServer:
                             logger.warning("index migration admission failed: %s", err)
                         except Exception as err:
                             logger.warning("index migration admission failed: %s", err)
-                    if raw_woken or time.monotonic() >= self._raw_due_at:
+                    if (
+                        raw_woken
+                        or time.monotonic() >= self._raw_rescan_at
+                        or (self._raw_retry_at is not None and time.time() >= self._raw_retry_at)
+                    ):
                         worked = await self._serve_raw_turn()
                     repaired = await self._repair_keyword_batch()
                     worked = worked or repaired > 0
@@ -6689,7 +6824,10 @@ class RpcServer:
                 # becomes due with time alone: an expiring retry backoff, the
                 # keyword repair's debounce, and the keyword read probe's idle
                 # interval or failure backoff.
-                due_at = min(self._raw_due_at, self._next_fts_repair_at)
+                due_at = min(self._raw_rescan_at, self._next_fts_repair_at)
+                if self._raw_retry_at is not None:
+                    until_retry = min(self._raw_retry_at - time.time(), _RAW_CLOCK_CHECK_SECONDS)
+                    due_at = min(due_at, time.monotonic() + until_retry)
                 if self._keyword_read_gate.error is not None:
                     due_at = min(due_at, self._keyword_read_gate.due_at)
                 elif self._config.fts.backend == "sqlite_sidecar":
@@ -6838,10 +6976,17 @@ class RpcServer:
                     SourceCatalog(conn, clock=time.time), batch, notification=True
                 )
 
-            changed = await self._writer_call(persist, "watch observation batch")
+            def persist_and_record(persist=persist, batch=batch) -> tuple[str, ...] | None:
+                changed = persist()
+                if changed is not None:
+                    self._source_views.record(batch.files, held_only=True)
+                return changed
+
+            changed = await self._writer_call(persist_and_record, "watch observation batch")
             if changed is None:
                 return observed_any
-            self._source_views.record(batch.files)
+            for item in batch.refused:
+                self._source_views.discard(item.source)
             for item in (*batch.files, *batch.refused):
                 runtime.settle(item.source_path, observed_from)
             # Complete inventory owns missing membership and move proofs. A
@@ -6901,7 +7046,6 @@ class RpcServer:
         runtime.cancelled = self._shutdown_event.is_set
         self._watch_runtime = runtime
         self._watch_metrics = WatchIndexMetrics()
-        runtime.source_views = self._source_views
         loop = asyncio.get_running_loop()
         runtime.announce(
             marked=lambda: loop.call_soon_threadsafe(self._watch_wakeup.set),
@@ -6917,20 +7061,26 @@ class RpcServer:
                 ),
                 "watch start",
             )
+            interval = max(0.1, cfg.daemon.live_discovery_interval)
+            seen = self._latest_look
+            due_at = time.monotonic() + interval
             while not self._shutdown_event.is_set():
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        self._shutdown_event.wait(),
-                        timeout=max(0.1, cfg.daemon.live_discovery_interval),
+                if self._latest_look is seen:
+                    await self._wait_for_edge(
+                        self._look_arrival, timeout=max(0.0, due_at - time.monotonic())
                     )
                 if self._shutdown_event.is_set():
                     break
+                # Set first, so a sweep that fails is not tried back to back.
+                due_at = time.monotonic() + interval
                 try:
+                    seen = await self._look_after(seen)
+                    due_at = seen.finished_at + interval
                     await self._await_shared_conn_work(
                         self._jobs.start(
                             JobLane.WRITER,
                             "rpc:run_live_discovery_tick",
-                            bind(run_live_discovery_tick, runtime),
+                            bind(run_live_discovery_tick, runtime, seen),
                         ),
                         "live observation",
                     )

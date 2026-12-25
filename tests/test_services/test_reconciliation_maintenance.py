@@ -9,13 +9,14 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
 from lane_harness import Lane, build_lane
 from recall.core.config import SourceConfig
 from recall.db import open_sidecar, sidecar_path
-from recall.db.source_files import SourceCatalog, SourceSignature
+from recall.db.source_files import DueWork, SourceCatalog, SourceSignature
 
 
 @pytest.fixture
@@ -322,13 +323,13 @@ def test_active_capture_reports_unreadable_paths_and_keeps_other_observations(la
 def count_scheduling_turns(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record when each raw scheduling turn queries the catalog."""
     turns: list[float] = []
-    next_due_at = SourceCatalog.next_due_at
+    due_work = SourceCatalog.due_work
 
-    def counted(catalog: SourceCatalog) -> float | None:
+    def counted(catalog: SourceCatalog, **scope: Any) -> DueWork:
         turns.append(time.monotonic())
-        return next_due_at(catalog)
+        return due_work(catalog, **scope)
 
-    monkeypatch.setattr(SourceCatalog, "next_due_at", counted)
+    monkeypatch.setattr(SourceCatalog, "due_work", counted)
     return turns
 
 
