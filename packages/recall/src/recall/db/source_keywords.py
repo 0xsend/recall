@@ -66,20 +66,11 @@ class SourceSelection:
         return unit.call("source:keyword_membership", self.inspect)
 
     def inspect(self, conn: duckdb.DuckDBPyConnection) -> tuple[KeywordMembership, ...]:
-        rows = conn.execute(
-            f"""WITH {KEYWORD_OWNERS}, selected AS (
-                SELECT unnest(?::VARCHAR[]) AS source, unnest(?::VARCHAR[]) AS source_path
-            )
-            SELECT selected.source, selected.source_path, s.id IS NOT NULL AS bound,
-                   EXISTS(SELECT 1 FROM keyword_owners k WHERE k.session_id=s.id) AS pending,
-                   unattributed.unknown
-            FROM selected
-            LEFT JOIN source_files sf USING(source,source_path)
-            LEFT JOIN sessions s ON s.id=sf.session_id
-            CROSS JOIN unattributed
-            ORDER BY selected.source,selected.source_path""",
-            [[path.source for path in self.paths], [path.path for path in self.paths]],
-        ).fetchall()
+        # Attributing intents joins the message and tool call tables, so it runs only
+        # when an intent is pending; without one, nothing is pending or unattributed.
+        any_pending = conn.execute("SELECT EXISTS(SELECT 1 FROM fts_sidecar_pending)").fetchone()
+        assert any_pending is not None
+        rows = self._attributed(conn) if any_pending[0] else self._bindings(conn)
         assert len(rows) == len(self.paths), "canonical source binding is not unique"
         memberships = []
         for source, source_path, bound, pending, unknown in rows:
@@ -94,3 +85,33 @@ class SourceSelection:
                 )
             )
         return tuple(memberships)
+
+    def _bindings(self, conn: duckdb.DuckDBPyConnection) -> list[tuple]:
+        return conn.execute(
+            """WITH selected AS (
+                SELECT unnest(?::VARCHAR[]) AS source, unnest(?::VARCHAR[]) AS source_path
+            )
+            SELECT selected.source, selected.source_path, s.id IS NOT NULL AS bound,
+                   FALSE AS pending, FALSE AS unknown
+            FROM selected
+            LEFT JOIN source_files sf USING(source,source_path)
+            LEFT JOIN sessions s ON s.id=sf.session_id
+            ORDER BY selected.source,selected.source_path""",
+            [[path.source for path in self.paths], [path.path for path in self.paths]],
+        ).fetchall()
+
+    def _attributed(self, conn: duckdb.DuckDBPyConnection) -> list[tuple]:
+        return conn.execute(
+            f"""WITH {KEYWORD_OWNERS}, selected AS (
+                SELECT unnest(?::VARCHAR[]) AS source, unnest(?::VARCHAR[]) AS source_path
+            )
+            SELECT selected.source, selected.source_path, s.id IS NOT NULL AS bound,
+                   EXISTS(SELECT 1 FROM keyword_owners k WHERE k.session_id=s.id) AS pending,
+                   unattributed.unknown
+            FROM selected
+            LEFT JOIN source_files sf USING(source,source_path)
+            LEFT JOIN sessions s ON s.id=sf.session_id
+            CROSS JOIN unattributed
+            ORDER BY selected.source,selected.source_path""",
+            [[path.source for path in self.paths], [path.path for path in self.paths]],
+        ).fetchall()

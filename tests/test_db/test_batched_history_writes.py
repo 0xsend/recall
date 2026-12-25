@@ -12,7 +12,9 @@ import pytest
 from recall import _native
 from recall.core.models import Message, StopMarker, ToolCall
 from recall.core.types import Role
+from recall.db import queries
 from recall.db.connection import wal_size_bytes
+from recall.db.fts_sidecar_stage import KeywordKey, Publication
 from recall.db.lease import StandaloneLifetime
 from recall.db.queries import (
     fetch_tool_use_ids,
@@ -79,6 +81,48 @@ def test_bounded_identity_lookups_preserve_session_scope_and_literal_ids() -> No
         }
         assert resolve_tool_call_ids(conn, "local", []) == {}
         assert fetch_tool_use_ids(conn, []) == {}
+
+
+def test_a_result_pairs_with_its_call_however_many_calls_followed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(queries, "_RECENT_TOOL_USE_ROWS", 2)
+    with _native.duckdb_connect(":memory:") as conn:
+        ensure_schema(conn, embed_dim=2)
+        insert_tool_use_ids(
+            conn,
+            [
+                ("old", "s", "u-old"),
+                ("repeated-first", "s", "u-repeated"),
+                ("elsewhere", "other", "u-foreign"),
+                ("repeated-last", "s", "u-repeated"),
+                ("new", "s", "u-new"),
+            ],
+        )
+        assert resolve_tool_call_ids(
+            conn, "s", ["u-old", "u-repeated", "u-new", "u-foreign", "u-unknown"]
+        ) == {"u-old": "old", "u-repeated": "repeated-last", "u-new": "new"}
+
+
+@pytest.mark.parametrize("written", [2, 300])
+def test_retirement_keeps_every_intent_of_an_id_another_writer_also_queued(written: int) -> None:
+    applied: dict[KeywordKey, int] = {("message", f"m{i}"): 1 for i in range(written)}
+    with _native.duckdb_connect(":memory:") as conn:
+        ensure_schema(conn, embed_dim=2)
+        conn.execute(
+            "INSERT INTO fts_sidecar_pending (kind, id, op) "
+            "SELECT 'message', 'm' || i, 'upsert' FROM range(?) t(i) "
+            "UNION ALL VALUES ('message', 'm0', 'delete'), ('tool_call', 'm1', 'upsert')",
+            [written],
+        )
+        assert Publication("published", applied).retire(conn)
+        assert conn.execute(
+            "SELECT kind, id, op FROM fts_sidecar_pending ORDER BY ALL"
+        ).fetchall() == [
+            ("message", "m0", "delete"),
+            ("message", "m0", "upsert"),
+            ("tool_call", "m1", "upsert"),
+        ]
 
 
 def test_explicit_common_context_overrides_message_context() -> None:
@@ -164,7 +208,7 @@ def test_failed_stop_fact_stream_preserves_caller_rollback_and_connection() -> N
         ensure_schema(conn, embed_dim=2)
         upsert_stop_markers(conn, "prior", [StopMarker(idx=0, reason="completed", ends_turn=True)])
         conn.execute("BEGIN")
-        with pytest.raises(duckdb.Error, match="source interrupted"):
+        with pytest.raises(ValueError, match="source interrupted"):
             upsert_stop_markers(conn, "s", interrupted())
         conn.execute("ROLLBACK")
         assert conn.execute("SELECT * FROM session_stop_markers").fetchall() == [
