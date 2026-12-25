@@ -8,6 +8,8 @@ pre-commit:
     release-metadata-sync:
       run: uv run pytest -q tests/test_release_metadata.py
 
+# The whole test suite is not here: it runs once, in the required `check` on GitHub,
+# when a pull request is ready.
 pre-push:
   parallel: true
   commands:
@@ -17,5 +19,3 @@ pre-push:
     # (not `uvx`) so the pinned ty from uv.lock runs here and in CI alike.
     typecheck:
       run: uv run ty check
-    test:
-      run: uv run pytest -q -n auto
