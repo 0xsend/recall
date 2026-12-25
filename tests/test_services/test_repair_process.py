@@ -4,10 +4,10 @@ import hashlib
 import os
 import shutil
 import signal
-import subprocess
-import sys
+import tempfile
 from datetime import datetime
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from uuid import UUID
 
@@ -18,6 +18,7 @@ from recall.db.schema import ensure_schema
 from recall.services.repair_events import EventFailure, RecoveryEvent, publish_event, read_events
 
 from tests.test_db.test_repair_oracle import populate
+from tests.warm_process import run_module
 
 _STAGES = (
     "capture_synced",
@@ -42,24 +43,31 @@ _SETTLED = frozenset(_STAGES[-3:])
 
 
 def _child(environment: dict[str, str], operation: str, stage: str, fault: str):
-    return subprocess.run(
-        [sys.executable, "-m", "tests.repair_process", operation, stage, fault],
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    return run_module("tests.repair_process", operation, stage, fault, env=environment, timeout=30)
 
 
-def _fixture(tmp_path: Path, probe: bool):
+def _environment(tmp_path: Path) -> dict[str, str]:
     data = tmp_path / "data"
+    return {
+        **os.environ,
+        "RECALL_CONFIG_PATH": str(tmp_path / "config.toml"),
+        "RECALL_DATA_DIR": str(data),
+        "RECALL_DB_PATH": str(data / "recall.duckdb"),
+        "RECALL_LOCK_PATH": str(data / "recall.lock"),
+    }
+
+
+@cache
+def _failed_database(probe: bool) -> Path:
+    """Make a populated database with a recorded failure once; tests only copy it."""
+    root = Path(tempfile.mkdtemp(prefix="failed-database-"))
+    data = root / "data"
     data.mkdir()
     database = data / "recall.duckdb"
     with duckdb.connect(str(database)) as conn:
         ensure_schema(conn)
         populate(conn)
-    config = tmp_path / "config.toml"
-    config.write_text(
+    (root / "config.toml").write_text(
         "\n".join(
             f"[sources.{name}]\nroots = []"
             for name in ("claude_code", "codex", "pi_agent", "grok", "kimi_code")
@@ -83,17 +91,13 @@ def _fixture(tmp_path: Path, probe: bool):
         probe=probe,
     )
     publish_event(data, event)
-    return (
-        database,
-        data,
-        {
-            **os.environ,
-            "RECALL_CONFIG_PATH": str(config),
-            "RECALL_DATA_DIR": str(data),
-            "RECALL_DB_PATH": str(database),
-            "RECALL_LOCK_PATH": str(data / "recall.lock"),
-        },
-    )
+    return root
+
+
+def _fixture(tmp_path: Path, probe: bool):
+    shutil.copytree(_failed_database(probe), tmp_path, dirs_exist_ok=True)
+    data = tmp_path / "data"
+    return data / "recall.duckdb", data, _environment(tmp_path)
 
 
 def _assert_content(conn):

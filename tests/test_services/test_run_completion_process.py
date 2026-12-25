@@ -4,8 +4,6 @@ import asyncio
 import json
 import os
 import signal
-import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -14,6 +12,7 @@ import pytest
 
 from tests.test_services.test_repair_process import _diagnostic_copy
 from tests.test_services.test_rpc_run_completion import _indexed_recompute_setup
+from tests.warm_process import run_module
 
 _STAGES = (
     "after_completion_seed",
@@ -44,8 +43,11 @@ def test_native_completion_is_atomic_with_real_keyword_publication(
         "\n".join(f"[sources.{name}]\nroots=[]" for name in config.sources)
         + '\n[fts]\nbackend="sqlite_sidecar"\n'
     )
-    result = subprocess.run(
-        [sys.executable, "-m", "tests.completion_process", kind, stage, fault],
+    result = run_module(
+        "tests.completion_process",
+        kind,
+        stage,
+        fault,
         env={
             **os.environ,
             "RECALL_CONFIG_PATH": str(config_file),
@@ -53,8 +55,6 @@ def test_native_completion_is_atomic_with_real_keyword_publication(
             "RECALL_DB_PATH": str(database),
             "RECALL_LOCK_PATH": str(config.lock_path),
         },
-        capture_output=True,
-        text=True,
         timeout=30,
     )
     assert f"checkpoint:{stage}" in result.stdout, result.stderr

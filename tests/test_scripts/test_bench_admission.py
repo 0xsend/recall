@@ -272,16 +272,12 @@ def controlled_build(directory: Path, *, version: str = "0.40.9", change: str = 
     """
     import shutil
 
-    from tests.test_scripts.test_bench_daemon import fake_build
+    from tests.test_scripts.test_bench_daemon import compiled_recall, fake_build
 
     build = fake_build(directory, version=version, main="def main(): return 0\n")
     site = next((build / ".venv/lib").glob("python*/site-packages"))
     shutil.rmtree(site / "recall")
-    shutil.copytree(
-        ROOT / "packages/recall/src/recall",
-        site / "recall",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
+    shutil.copytree(compiled_recall(), site / "recall")
     tool_site = (
         Path(sys.executable).parent.parent
         / "lib"

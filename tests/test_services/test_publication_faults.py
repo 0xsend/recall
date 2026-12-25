@@ -2,8 +2,7 @@
 
 import errno
 import json
-import subprocess
-import sys
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -23,26 +22,7 @@ from recall.services.repair_events import (
 )
 
 from tests.test_services.test_rpc_owned_boundary import server_at
-
-_ADMIT = """
-import json,sys
-from dataclasses import replace
-from pathlib import Path
-import duckdb
-from recall.core.config import AppConfig
-from recall.services.self_repair import run_startup_self_repair
-root=Path(sys.argv[1])
-config=replace(AppConfig.load(),data_dir=root,db_path=root/'recall.duckdb',lock_path=root/'recall.lock')
-first=run_startup_self_repair(config)
-second=run_startup_self_repair(config)
-with duckdb.connect(str(config.db_path),read_only=True) as fresh:
-    row=fresh.execute(
-        'SELECT phase,attempt_no,success_since_attempt,success_since_failure '
-        'FROM daemon_index_repair'
-    ).fetchone()
-    repeats=fresh.execute('SELECT fatal_repeat_count FROM runtime_state').fetchone()[0]
-print(json.dumps({'first':first.action,'second':second.action,'row':row,'repeats':repeats}))
-"""
+from tests.warm_process import run_module
 
 
 def _failure(kind: Literal["index-divergence", "other"]) -> EventFailure:
@@ -59,12 +39,7 @@ def _failure(kind: Literal["index-divergence", "other"]) -> EventFailure:
 
 
 def _fresh_admission(root: Path) -> dict:
-    result = subprocess.run(
-        [sys.executable, "-c", _ADMIT, str(root)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    result = run_module("tests.admission_process", str(root), env=dict(os.environ), timeout=30)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
