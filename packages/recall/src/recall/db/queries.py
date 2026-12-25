@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import batched
@@ -14,7 +14,7 @@ import duckdb
 
 from recall.core.config import FtsConfig
 from recall.core.failure_observation import FailureObserver, observe_failure
-from recall.core.fts_text import sql_derive_fts
+from recall.core.fts_text import derive_fts_text, sql_derive_fts
 from recall.core.models import Message, Session, StopMarker, ToolCall
 from recall.core.time import to_naive_utc, utcnow_naive
 from recall.db.connection import (
@@ -41,10 +41,14 @@ _sidecar_rebuild_skip_logged = False
 # Bound on one IN-list when resolving harness ids for a single parse chunk.
 _ID_LOOKUP_CHUNK = 500
 
+# Newest `tool_use_ids` rows searched before the whole table. On 3.2M rows the tail
+# costs about 1 ms of CPU and the whole table about 80 ms.
+_RECENT_TOOL_USE_ROWS = 16_384
+
 # Ids recall generates are sha256 hex, but historical and synthetic rows carry
-# hand-written ones, so the token set is the widest that still cannot close a
-# string literal, escape one, or end a statement.
-_LITERAL_SAFE_ID = re.compile(r"\A[A-Za-z0-9_.:+@-]{1,128}\Z")
+# hand-written ones and some harnesses join two ids with `|`, so the token set is
+# the widest that still cannot close a string literal, escape one, or end a statement.
+_LITERAL_SAFE_ID = re.compile(r"\A[A-Za-z0-9_.:+@|-]{1,128}\Z")
 
 
 class FtsRebuildOutOfMemoryError(RuntimeError):
@@ -567,6 +571,8 @@ def insert_messages(
                 ("has_thinking", pa.bool_()),
                 ("context_text", pa.string()),
                 ("context_mode", pa.string()),
+                ("fts_content", pa.string()),
+                ("fts_thinking", pa.string()),
             ]
         )
         for batch in batched(materialized, 256):
@@ -591,6 +597,8 @@ def insert_messages(
                         message.has_thinking,
                         text,
                         mode,
+                        derive_fts_text(text or "", message.content),
+                        derive_fts_text(text or "", message.thinking),
                     )
                 )
             table = pa.Table.from_arrays(
@@ -606,16 +614,13 @@ def insert_messages(
                     "SELECT id, session_id, idx, agent_id FROM _recall_message_inserts"
                 )
                 conn.execute(
-                    f"""
+                    """
                     INSERT INTO message_state (
                         message_id, role, content, thinking, timestamp, has_thinking,
                         context_text, context_mode, fts_content, fts_thinking
                     )
-                    SELECT id, role, content, thinking,
-                        timestamp, has_thinking,
-                        context_text, context_mode,
-                        {sql_derive_fts("context_text", "content")},
-                        {sql_derive_fts("context_text", "thinking")}
+                    SELECT id, role, content, thinking, timestamp, has_thinking,
+                        context_text, context_mode, fts_content, fts_thinking
                     FROM _recall_message_inserts
                     """
                 )
@@ -719,6 +724,41 @@ def _insert_arrow_rows(
             conn.execute(statement)
 
 
+def _insert_absent_rows(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    rows: Iterable[Sequence[object]],
+    schema: pa.Schema,
+) -> None:
+    """Insert each row whose key, the first column, `table` does not hold yet.
+
+    The first row presented for a key wins, as with `INSERT OR IGNORE`. That
+    statement merges the batch into the table: 3-4 ms of CPU for one row, and a
+    scan of every stored key for a few hundred. Reading the batch's keys through
+    the primary key and inserting the rest costs about 1 ms and does not grow with
+    the table. The primary key still refuses a duplicate this read could not see.
+    """
+    key = schema.names[0]
+    columns = ", ".join(schema.names)
+    for batch in batched(rows, 256):
+        presented: dict[str, Sequence[object]] = {}
+        for row in batch:
+            presented.setdefault(str(row[0]), row)
+        predicate, parameters = id_set_predicate(key, list(presented))
+        stored = {
+            row[0]
+            for row in conn.execute(
+                f"SELECT {key} FROM {table} WHERE {predicate}", parameters
+            ).fetchall()
+        }
+        _insert_arrow_rows(
+            conn,
+            [row for identifier, row in presented.items() if identifier not in stored],
+            schema,
+            f"INSERT INTO {table} ({columns}) SELECT {columns} FROM _recall_insert_rows",
+        )
+
+
 def insert_tool_use_ids(
     conn: duckdb.DuckDBPyConnection, rows: Iterable[tuple[str, str, str]]
 ) -> None:
@@ -732,8 +772,9 @@ def insert_tool_use_ids(
     """
     import pyarrow as pa
 
-    _insert_arrow_rows(
+    _insert_absent_rows(
         conn,
+        "tool_use_ids",
         rows,
         pa.schema(
             [
@@ -742,8 +783,6 @@ def insert_tool_use_ids(
                 ("tool_use_id", pa.string()),
             ]
         ),
-        "INSERT OR IGNORE INTO tool_use_ids (tool_call_id, session_id, tool_use_id) "
-        "SELECT tool_call_id, session_id, tool_use_id FROM _recall_insert_rows",
     )
 
 
@@ -755,7 +794,7 @@ def insert_tool_results(
 ) -> None:
     """Record tool results against their recall tool_call id (REQ-LIVE-006).
 
-    Ordinary/suffix writes stay insert-only (`INSERT OR IGNORE`) so first-wins
+    Ordinary/suffix writes stay insert-only, so first-wins
     semantics hold across append batches. Full reparses pass
     `update_completed_at=True`: the batch is first-wins deduplicated in Python
     and an existing row updates ONLY `completed_at` when distinct (so version-2
@@ -764,42 +803,32 @@ def insert_tool_results(
     """
     import pyarrow as pa
 
-    def normalized_rows() -> Iterable[Sequence[object]]:
-        seen: set[str] | None = set() if update_completed_at else None
-        for tool_id, summary, is_error, stamp in rows:
-            if seen is not None:
-                if tool_id in seen:
-                    continue
-                seen.add(tool_id)
-            yield (
-                tool_id,
-                summary,
-                is_error,
-                to_naive_utc(stamp) if stamp is not None else None,
-            )
-
-    sql = (
+    schema = pa.schema(
+        [
+            ("tool_call_id", pa.string()),
+            ("result_summary", pa.string()),
+            ("is_error", pa.bool_()),
+            ("completed_at", pa.timestamp("us")),
+        ]
+    )
+    normalized = (
+        (tool_id, summary, is_error, to_naive_utc(stamp) if stamp is not None else None)
+        for tool_id, summary, is_error, stamp in rows
+    )
+    if not update_completed_at:
+        _insert_absent_rows(conn, "tool_results", normalized, schema)
+        return
+    first: dict[str, Sequence[object]] = {}
+    for row in normalized:
+        first.setdefault(row[0], row)
+    _insert_arrow_rows(
+        conn,
+        first.values(),
+        schema,
         "INSERT INTO tool_results (tool_call_id, result_summary, is_error, completed_at) "
         "SELECT tool_call_id, result_summary, is_error, completed_at FROM _recall_insert_rows "
         "ON CONFLICT (tool_call_id) DO UPDATE SET completed_at = excluded.completed_at "
-        "WHERE tool_results.completed_at IS DISTINCT FROM excluded.completed_at"
-        if update_completed_at
-        else "INSERT OR IGNORE INTO tool_results "
-        "(tool_call_id, result_summary, is_error, completed_at) "
-        "SELECT tool_call_id, result_summary, is_error, completed_at FROM _recall_insert_rows"
-    )
-    _insert_arrow_rows(
-        conn,
-        normalized_rows(),
-        pa.schema(
-            [
-                ("tool_call_id", pa.string()),
-                ("result_summary", pa.string()),
-                ("is_error", pa.bool_()),
-                ("completed_at", pa.timestamp("us")),
-            ]
-        ),
-        sql,
+        "WHERE tool_results.completed_at IS DISTINCT FROM excluded.completed_at",
     )
 
 
@@ -835,9 +864,21 @@ def upsert_stop_markers(
     """Record the latest harness lifecycle event at each message (REQ-LIVE-005).
 
     A task can complete without another message, replacing its open marker at
-    the same position. Update only changed facts; presenting an unchanged marker
-    remains a no-op. The reader excludes markers beyond a rewritten message tail.
+    the same position, so the last marker presented for a position wins. Only new
+    and changed facts are written; presenting an unchanged marker remains a no-op.
+    The reader excludes markers beyond a rewritten message tail.
     """
+    final = {marker.idx: (marker.reason, marker.ends_turn) for marker in markers}
+    if not final:
+        return
+    stored = {
+        idx: (reason, ends_turn)
+        for idx, reason, ends_turn in conn.execute(
+            "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+            "WHERE session_id = ? AND message_idx BETWEEN ? AND ?",
+            [session_id, min(final), max(final)],
+        ).fetchall()
+    }
     import pyarrow as pa
 
     schema = pa.schema(
@@ -846,41 +887,29 @@ def upsert_stop_markers(
             ("message_idx", pa.int64()),
             ("reason", pa.string()),
             ("ends_turn", pa.bool_()),
-            ("event_order", pa.int64()),
         ]
     )
-
-    def batches() -> Iterator[pa.RecordBatch]:
-        rows = (
-            (session_id, marker.idx, marker.reason, marker.ends_turn, event_order)
-            for event_order, marker in enumerate(markers)
-        )
-        for batch in batched(rows, 256):
-            yield pa.RecordBatch.from_arrays(
-                [
-                    pa.array(column, type=field.type)
-                    for column, field in zip(zip(*batch, strict=True), schema, strict=True)
-                ],
-                schema=schema,
-            )
-
-    # One SQL stream selects final facts across all input batches before any
-    # update. Per-batch upserts transiently rewrite already-current positions.
-    with (
-        pa.RecordBatchReader.from_batches(schema, batches()) as reader,
-        registered_relation(conn, "_recall_stop_markers", reader),
-    ):
-        conn.execute(
-            "INSERT INTO session_stop_markers "
-            "(session_id, message_idx, reason, ends_turn) "
-            "SELECT session_id, message_idx, reason, ends_turn FROM _recall_stop_markers "
-            "QUALIFY row_number() OVER ("
-            "PARTITION BY session_id, message_idx ORDER BY event_order DESC) = 1 "
-            "ON CONFLICT (session_id, message_idx) DO UPDATE SET "
-            "reason = excluded.reason, ends_turn = excluded.ends_turn "
-            "WHERE session_stop_markers.reason IS DISTINCT FROM excluded.reason "
-            "OR session_stop_markers.ends_turn IS DISTINCT FROM excluded.ends_turn"
-        )
+    _insert_arrow_rows(
+        conn,
+        [(session_id, idx, *fact) for idx, fact in final.items() if idx not in stored],
+        schema,
+        "INSERT INTO session_stop_markers (session_id, message_idx, reason, ends_turn) "
+        "SELECT session_id, message_idx, reason, ends_turn FROM _recall_insert_rows",
+    )
+    _insert_arrow_rows(
+        conn,
+        [
+            (session_id, idx, *fact)
+            for idx, fact in final.items()
+            if idx in stored and stored[idx] != fact
+        ],
+        schema,
+        "UPDATE session_stop_markers AS marker "
+        "SET reason = latest.reason, ends_turn = latest.ends_turn "
+        "FROM _recall_insert_rows AS latest "
+        "WHERE marker.session_id = latest.session_id "
+        "AND marker.message_idx = latest.message_idx",
+    )
 
 
 def resolve_tool_call_ids(
@@ -888,18 +917,36 @@ def resolve_tool_call_ids(
 ) -> dict[str, str]:
     """Look up recall tool_call ids for harness tool_use ids within one session.
 
+    DuckDB does not use the two-column `idx_tool_use_ids_lookup` for this read, so
+    it scans. A result lands soon after its call, so the newest rows are searched
+    first and only ids they lack cost a scan of the whole table. A session that
+    repeats a harness id resolves to its newest row either way.
+
     The ID binding is bounded even for a very active session.
     """
-    resolved: dict[str, str] = {}
-    for start in range(0, len(tool_use_ids), _ID_LOOKUP_CHUNK):
-        chunk = tool_use_ids[start : start + _ID_LOOKUP_CHUNK]
-        with _bound_identifiers(conn, chunk):
+    if not tool_use_ids:
+        return {}
+    # Deleted rows keep their positions, so a count can only widen the tail.
+    row = conn.execute("SELECT count(*) FROM tool_use_ids").fetchone()
+    assert row is not None
+    recent_from = max(0, int(row[0]) - _RECENT_TOOL_USE_ROWS)
+
+    def find(wanted: Sequence[str], first_row: int) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for chunk in batched(wanted, _ID_LOOKUP_CHUNK):
+            predicate, parameters = id_set_predicate("tool_use_id", chunk)
             rows = conn.execute(
                 "SELECT tool_use_id, tool_call_id FROM tool_use_ids "
-                "WHERE session_id = ? AND tool_use_id IN (SELECT id FROM _recall_bound_ids)",
-                [session_id],
+                f"WHERE rowid >= ? AND session_id = ? AND {predicate}",
+                [first_row, session_id, *parameters],
             ).fetchall()
-        resolved.update({str(row[0]): str(row[1]) for row in rows})
+            found.update({str(row[0]): str(row[1]) for row in rows})
+        return found
+
+    resolved = find(tool_use_ids, recent_from)
+    older = [identifier for identifier in tool_use_ids if identifier not in resolved]
+    if older and recent_from > 0:
+        resolved |= find(older, 0)
     return resolved
 
 
@@ -911,13 +958,11 @@ def fetch_tool_use_ids(
     The inverse of `resolve_tool_call_ids`, and chunked for the same reason.
     """
     stored: dict[str, str] = {}
-    for start in range(0, len(tool_call_ids), _ID_LOOKUP_CHUNK):
-        chunk = tool_call_ids[start : start + _ID_LOOKUP_CHUNK]
-        with _bound_identifiers(conn, chunk):
-            rows = conn.execute(
-                "SELECT tool_call_id, tool_use_id FROM tool_use_ids "
-                "WHERE tool_call_id IN (SELECT id FROM _recall_bound_ids)"
-            ).fetchall()
+    for chunk in batched(tool_call_ids, _ID_LOOKUP_CHUNK):
+        predicate, parameters = id_set_predicate("tool_call_id", chunk)
+        rows = conn.execute(
+            f"SELECT tool_call_id, tool_use_id FROM tool_use_ids WHERE {predicate}", parameters
+        ).fetchall()
         stored.update({str(row[0]): str(row[1]) for row in rows})
     return stored
 
