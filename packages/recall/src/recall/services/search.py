@@ -39,6 +39,13 @@ logger = logging.getLogger("recall.search")
 
 _SIDECAR_CANDIDATE_BATCH_SIZE = 500
 _SIDECAR_FILTER_BATCH_SIZE = 100
+# DuckDB reads this many rows by key, but scans the whole table for a few thousand.
+_SIDECAR_FILTER_BATCH_SIZE_MAX = 1_000
+# Ranking costs the same for one hit as for thousands, because SQLite scores every
+# match. A page therefore holds many filter batches, and later pages grow.
+_SIDECAR_RANKED_PAGE_SIZE = 1_000
+_SIDECAR_RANKED_PAGE_GROWTH = 8
+_SIDECAR_RANKED_PAGE_SIZE_MAX = 64_000
 _SIDECAR_SELECTIVE_FRACTION = 0.1
 MIN_VECTOR_SIMILARITY = 0.50
 STRONG_VECTOR_SIMILARITY = 0.75
@@ -1507,9 +1514,10 @@ def _search_filtered_sidecar(
     """Rank selective membership with prepared candidates, or page global hits.
 
     Both strategies retain corpus scores and score/id ordering, use keyset
-    continuation so SQLite's top-N sort stays bounded to ``page_size`` (never
-    growing with ``OFFSET``), enforce per-session caps incrementally in
-    O(limit) memory, and check cancellation per page.
+    continuation so SQLite's top-N sort stays bounded to one page (never
+    growing with ``OFFSET``), hydrate one bounded batch at a time, enforce
+    per-session caps incrementally in O(limit) memory, and check cancellation
+    per batch.
     """
     if limit <= 0:
         return []
@@ -1519,29 +1527,37 @@ def _search_filtered_sidecar(
             hits = fetch_hits(limit, True, None)
             check_read_cancelled()
             return hydrate_hits(hits)
-    page_size = max(limit, _SIDECAR_FILTER_BATCH_SIZE)
+    batch_size = max(limit, _SIDECAR_FILTER_BATCH_SIZE)
+    page_size = max(batch_size, _SIDECAR_RANKED_PAGE_SIZE)
     accepted: list[SearchResult] = []
     per_session_counts: dict[str, int] = {}
     after: tuple[float, str] | None = None
-    while len(accepted) < limit:
+    while True:
         check_read_cancelled()
         hits = fetch_hits(page_size, selective, after)
-        check_read_cancelled()
-        hydrated = hydrate_hits(hits)
-        for row in hydrated:
-            if per_session is not None:
-                seen = per_session_counts.get(row.session_id, 0)
-                if seen >= per_session:
-                    continue
-                per_session_counts[row.session_id] = seen + 1
-            accepted.append(row)
-            if len(accepted) >= limit:
-                break
+        checked = 0
+        while checked < len(hits):
+            check_read_cancelled()
+            batch = hits[checked : checked + batch_size]
+            checked += len(batch)
+            batch_size = max(batch_size, min(batch_size * 2, _SIDECAR_FILTER_BATCH_SIZE_MAX))
+            for row in hydrate_hits(batch):
+                if per_session is not None:
+                    seen = per_session_counts.get(row.session_id, 0)
+                    if seen >= per_session:
+                        continue
+                    per_session_counts[row.session_id] = seen + 1
+                accepted.append(row)
+                if len(accepted) >= limit:
+                    return accepted
         if len(hits) < page_size:
-            break
+            return accepted
         last_id, last_score = hits[-1]
         after = (-last_score, last_id)
-    return accepted
+        page_size = max(
+            page_size,
+            min(page_size * _SIDECAR_RANKED_PAGE_GROWTH, _SIDECAR_RANKED_PAGE_SIZE_MAX),
+        )
 
 
 def _sidecar_filter_is_selective(
@@ -1688,8 +1704,8 @@ def _hydrate_message_sidecar_hits(
     message_ids = [message_id for message_id, _score in hits]
     scores = dict(hits)
     placeholders = ", ".join("?" for _ in message_ids)
-    where_parts = [f"m.id IN ({placeholders})"]
-    params: list[object] = [*message_ids]
+    where_parts: list[str] = []
+    params: list[object] = [*message_ids, *message_ids]
     if source is not None:
         where_parts.append("s.source = ?")
         params.append(source.value)
@@ -1706,10 +1722,19 @@ def _hydrate_message_sidecar_hits(
         message_ts_expr="ms.timestamp",
     )
     session_state_join = _session_state_join_sql(project, since, host)
-    where_clause = "WHERE " + " AND ".join(where_parts)
+    where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
+    # Fetch each table's rows by id before joining or filtering them. In one flat
+    # statement DuckDB scans the whole table instead of using its key.
     rows = conn.execute(
         f"""
+        WITH m AS MATERIALIZED (
+            SELECT id, session_id FROM messages WHERE id IN ({placeholders})
+        ), ms AS MATERIALIZED (
+            SELECT message_id, role, content, thinking, timestamp
+            FROM message_state
+            WHERE message_id IN ({placeholders})
+        )
         SELECT
             m.id AS message_id,
             m.session_id,
@@ -1719,8 +1744,8 @@ def _hydrate_message_sidecar_hits(
             ms.timestamp,
             s.source,
             s.source_path
-        FROM messages m
-        JOIN message_state ms ON ms.message_id = m.id
+        FROM m
+        JOIN ms ON ms.message_id = m.id
         JOIN sessions s ON s.id = m.session_id
         {session_state_join}
         {where_clause}
@@ -1959,7 +1984,7 @@ def _hydrate_tool_call_sidecar_hits(
     tool_call_ids = [tool_call_id for tool_call_id, _score in hits]
     scores = dict(hits)
     placeholders = ", ".join("?" for _ in tool_call_ids)
-    where_parts = [f"tc.id IN ({placeholders})"]
+    where_parts: list[str] = []
     params: list[object] = [*tool_call_ids]
     if tool:
         where_parts.append("LOWER(tc.tool_name) = LOWER(?)")
@@ -1979,10 +2004,16 @@ def _hydrate_tool_call_sidecar_hits(
         message_ts_expr=None,
     )
     session_state_join = _session_state_join_sql(project, since, host)
-    where_clause = "WHERE " + " AND ".join(where_parts)
+    where_clause = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
+    # Fetched by id first, for the reason given in `_hydrate_message_sidecar_hits`.
     rows = conn.execute(
         f"""
+        WITH tc AS MATERIALIZED (
+            SELECT id, session_id, message_id, tool_name, bash_command
+            FROM tool_calls
+            WHERE id IN ({placeholders})
+        )
         SELECT
             tc.id AS tool_call_id,
             tc.session_id,
@@ -1991,7 +2022,7 @@ def _hydrate_tool_call_sidecar_hits(
             tc.bash_command,
             s.source,
             s.source_path
-        FROM tool_calls tc
+        FROM tc
         JOIN sessions s ON s.id = tc.session_id
         {session_state_join}
         {where_clause}

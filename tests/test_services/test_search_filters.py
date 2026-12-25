@@ -464,6 +464,9 @@ def test_sidecar_selective_per_session_prepares_candidates_once(
 
     # Force small page size so selective + per_session must fetch multiple SQLite pages
     monkeypatch.setattr(search_module, "_SIDECAR_FILTER_BATCH_SIZE", 4)
+    monkeypatch.setattr(search_module, "_SIDECAR_FILTER_BATCH_SIZE_MAX", 4)
+    monkeypatch.setattr(search_module, "_SIDECAR_RANKED_PAGE_SIZE", 4)
+    monkeypatch.setattr(search_module, "_SIDECAR_RANKED_PAGE_SIZE_MAX", 4)
     prepare_calls = 0
     real_prepare = search_module.prepare_candidate_ids
 
@@ -760,6 +763,9 @@ def test_sidecar_keyset_paging_skips_long_capped_run_without_offset(
             sidecar.close()
 
     monkeypatch.setattr(search_module, "_SIDECAR_FILTER_BATCH_SIZE", 5)
+    monkeypatch.setattr(search_module, "_SIDECAR_FILTER_BATCH_SIZE_MAX", 5)
+    monkeypatch.setattr(search_module, "_SIDECAR_RANKED_PAGE_SIZE", 5)
+    monkeypatch.setattr(search_module, "_SIDECAR_RANKED_PAGE_SIZE_MAX", 5)
     seen_afters: list[tuple[float, str] | None] = []
     seen_offsets: list[int] = []
     real_search_fts = search_module.search_messages_fts

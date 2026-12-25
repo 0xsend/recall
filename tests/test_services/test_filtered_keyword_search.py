@@ -234,6 +234,9 @@ def test_filtered_paging_and_candidate_ranking_agree(
         for fraction in (0.0, 1.0):
             monkeypatch.setattr(module, "_SIDECAR_SELECTIVE_FRACTION", fraction)
             monkeypatch.setattr(module, "_SIDECAR_FILTER_BATCH_SIZE", 2)
+            monkeypatch.setattr(module, "_SIDECAR_FILTER_BATCH_SIZE_MAX", 2)
+            monkeypatch.setattr(module, "_SIDECAR_RANKED_PAGE_SIZE", 2)
+            monkeypatch.setattr(module, "_SIDECAR_RANKED_PAGE_SIZE_MAX", 2)
             results = search(
                 query="git",
                 source=Source.CLAUDE_CODE,

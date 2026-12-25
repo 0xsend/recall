@@ -588,16 +588,22 @@ def iter_tool_call_inputs_bounded(
     unique_ids = list(dict.fromkeys(str(tc_id) for tc_id in tool_call_ids))
     if not unique_ids:
         return
+    # Each statement fetches its rows by id first. Predicates on the payload beside
+    # the ids make DuckDB read that column for the whole table.
     sized_rows: list[tuple[object, object]] = []
     for lookup_chunk in _chunks(unique_ids, _TOOL_ID_LOOKUP_CHUNK):
         placeholders = ", ".join("?" for _ in lookup_chunk)
         sized_rows.extend(
             duckdb_conn.execute(
                 f"""
+                WITH hit AS MATERIALIZED (
+                    SELECT id, bash_command, tool_input
+                    FROM tool_calls
+                    WHERE id IN ({placeholders})
+                )
                 SELECT id, COALESCE(strlen(CAST(tool_input AS VARCHAR)), 0) AS payload_bytes
-                FROM tool_calls
-                WHERE id IN ({placeholders})
-                  AND bash_command IS NULL
+                FROM hit
+                WHERE bash_command IS NULL
                   AND tool_input IS NOT NULL
                   AND COALESCE(strlen(CAST(tool_input AS VARCHAR)), 0) <= ?
                 """,
@@ -608,10 +614,14 @@ def iter_tool_call_inputs_bounded(
         placeholders = ", ".join("?" for _ in sub_ids)
         rows = duckdb_conn.execute(
             f"""
+            WITH hit AS MATERIALIZED (
+                SELECT id, bash_command, tool_input
+                FROM tool_calls
+                WHERE id IN ({placeholders})
+            )
             SELECT id, tool_input
-            FROM tool_calls
-            WHERE id IN ({placeholders})
-              AND bash_command IS NULL
+            FROM hit
+            WHERE bash_command IS NULL
               AND tool_input IS NOT NULL
               AND COALESCE(strlen(CAST(tool_input AS VARCHAR)), 0) <= ?
             """,
