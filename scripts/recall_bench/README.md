@@ -436,6 +436,11 @@ those calls afterwards and reports `observer_cpu_seconds_estimate` beside the
 headline without subtracting it. Freshness is therefore accurate to about a
 second. Product floors are reported, not judged.
 
+Those calls cost about 2 CPU-seconds in a 30-minute window. When a build's total is
+of that order, take its CPU from runs with `--unobserved`, which makes only the
+trace's own reads, and its freshness and latency from separate observed runs. Compare
+builds only in the same mode.
+
 A run fails if any appended message or command is not found by keyword search,
 or a synthetic one is found twice. `replay-verify` then compares the stopped
 database with a from-scratch index of the touched files by the same build, with

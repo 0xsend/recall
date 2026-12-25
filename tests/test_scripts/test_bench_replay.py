@@ -311,8 +311,11 @@ def test_the_suite_prepares_once_then_measures_and_verifies_each_run(
         "--trace", replayed.trace, "--build", ROOT, "--work", work,
         "--output", lane.new("suite-out"), "--history-files", "1",
         "--runs", "1", "--quiet-runs", "0", "--window", "3",
-        "--warmup", "0", "--tail", "0",
+        "--warmup", "0", "--tail", "0", "--unobserved",
     )  # fmt: skip
     assert (status, line["outcome"]) == (0, "passed"), line
+    measured = next(step for step in line["steps"] if step["step"] == "run")
+    assert measured["observer_cpu_seconds_estimate"] == 0
+    assert measured["search"]["searched"] > 0
     assert [step["step"] for step in line["steps"]] == ["prepare", "run", "summary"]
     assert sorted(path.name for path in work.iterdir()) == ["template"]

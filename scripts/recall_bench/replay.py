@@ -58,10 +58,16 @@ PRICE_IDLE_SECONDS = 20.0
 
 def add_arguments(parser: argparse._ActionsContainer) -> None:
     parser.add_argument("--quiet", action="store_true", help="make no appends: the idle cost")
-    add_wait_arguments(parser)
+    add_shared_arguments(parser)
 
 
-def add_wait_arguments(parser: argparse._ActionsContainer) -> None:
+def add_shared_arguments(parser: argparse._ActionsContainer) -> None:
+    """Options the suite passes on to every run."""
+    parser.add_argument(
+        "--unobserved",
+        action="store_true",
+        help="make only the trace's own reads: no freshness or status, for small CPU totals",
+    )
     parser.add_argument(
         "--warmup", type=float, default=60.0, help="settled seconds before the window opens"
     )
@@ -87,6 +93,7 @@ class Plan:
     provenance: Provenance
     window_seconds: float
     quiet: bool
+    observed: bool
     warmup_seconds: float
     tail_seconds: float
 
@@ -114,7 +121,9 @@ def plan_from(args: argparse.Namespace, template: Template, run_dir: str) -> Pla
         )
     if window > content.trace.window_seconds or min(args.warmup, args.tail) < 0:
         raise JobFailed("usage", "--window exceeds the trace, or a wait is negative")
-    return Plan(content, provenance, window, args.quiet, args.warmup, args.tail)
+    return Plan(
+        content, provenance, window, args.quiet, not args.unobserved, args.warmup, args.tail
+    )
 
 
 def schedule(content: Library, root: Path, window_seconds: float) -> list[Due]:
@@ -207,11 +216,12 @@ class Clients:
             client.observer.close()
 
 
-def reads(per_hour: dict[Read, float], window_seconds: float) -> list[tuple[float, Read]]:
-    """The trace's reads, evenly spaced, and the bench's own status calls."""
-    planned: list[tuple[float, Read]] = [
-        (at * STATUS_SECONDS, "status") for at in range(int(window_seconds / STATUS_SECONDS))
-    ]
+def reads(
+    per_hour: dict[Read, float], window_seconds: float, observed: bool
+) -> list[tuple[float, Read]]:
+    """The trace's reads, evenly spaced, and when observed the bench's own status calls."""
+    statuses = int(window_seconds / STATUS_SECONDS) if observed else 0
+    planned: list[tuple[float, Read]] = [(at * STATUS_SECONDS, "status") for at in range(statuses)]
     for kind, rate in per_hour.items():
         if rate > 0:
             step = 3600 / rate
@@ -254,7 +264,8 @@ class Window:
 
     def run(self) -> float:
         """Return the monotonic time the window opened."""
-        candidates = [index for index, item in enumerate(self.due) if item.witnesses]
+        observed = enumerate(self.due if self.plan.observed else [])
+        candidates = [index for index, item in observed if item.witnesses]
         stride = max(1, len(candidates) // PROBES)
         chosen = set(candidates[::stride][:PROBES])
         pending: queue.Queue[tuple[int, float] | None] = queue.Queue()
@@ -307,7 +318,9 @@ class Window:
 
     def _reads(self, started: float) -> None:
         client = self.clients.new()
-        for at, kind in reads(self.plan.content.trace.reads_per_hour, self.plan.window_seconds):
+        for at, kind in reads(
+            self.plan.content.trace.reads_per_hour, self.plan.window_seconds, self.plan.observed
+        ):
             if self.done.wait(max(0.0, started + at - time.monotonic())):
                 return
             _read(client, kind)
@@ -424,6 +437,7 @@ def run(profile: Profile, plan: Plan) -> None:
         result.step(
             "replay",
             quiet=plan.quiet,
+            observed=plan.observed,
             mode=plan.provenance.mode,
             history_files=plan.provenance.history_files,
             window=summarize(in_window),
