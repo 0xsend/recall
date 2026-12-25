@@ -84,7 +84,6 @@ class JsonlCapture:
         self._handle: BinaryIO | None = None
         self._end = 0
         self._iterated = False
-        self.stopped = False
         self._resources = ExitStack()
 
     @property
@@ -152,7 +151,6 @@ class JsonlCapture:
         self._iterated = True
         while self.captured_size < self._end:
             if stop is not None and stop():
-                self.stopped = True
                 return
             self.record_start = self.captured_size
             remaining = self._end - self.captured_size

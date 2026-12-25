@@ -13,8 +13,12 @@ reconciliation of the same file would have landed.
 
 from __future__ import annotations
 
+import base64
+import bisect
 import json
+import random
 import shutil
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,6 +31,8 @@ from recall.core.config import AppConfig
 from recall.core.models import ParseResult, Session
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, SourceFile, source_key
+from recall.parsers.checkpoint import ChunkTarget, storable_checkpoint
+from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
 from recall.parsers.protocol import SessionParser
 from recall.services.coordinator import (
@@ -35,6 +41,7 @@ from recall.services.coordinator import (
     commit_prepared_raw_sources,
     observe_path,
     prepare_raw_sources,
+    reconciliation_status,
 )
 
 from tests.keyword_turns import without_keyword_index
@@ -1805,3 +1812,122 @@ def test_req_index_028_pending_chunks_do_not_starve_other_sources(
             first_service.setdefault(item.source_path, slot)
         assert set(first_service) == {peer.key_path for peer in peers}
         assert max(first_service.values()) < 7 * len(peers)
+
+
+def _largest_resumable_head(
+    harness: Harness, head: Callable[[str], bytes], *, limit: int = 60_000
+) -> bytes:
+    """The longest head whose checkpoint still fits, so any growth of its state does not.
+
+    The working directory is transcript input that no compression shortens much.
+    """
+    noise = base64.b64encode(random.Random(0).randbytes(limit)).decode()
+
+    def fits(size: int) -> bool:
+        harness.path.write_bytes(head(noise[:size]))
+        checkpoint = harness.parser.parse(harness.path).normalization_checkpoint
+        assert checkpoint is not None
+        return storable_checkpoint(checkpoint, path=harness.path) is not None
+
+    assert fits(1) and not fits(len(noise))
+    size = bisect.bisect_left(range(1, len(noise)), True, key=lambda size: not fits(size))
+    return head(noise[:size])
+
+
+def test_a_claude_session_whose_bound_checkpoint_outgrows_the_envelope_is_published(
+    config: AppConfig, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The commit adds the usage scope to the state, after the parser judged it."""
+    root = tmp_path / "claude"
+    root.mkdir()
+
+    def head(cwd: str) -> bytes:
+        message = {"role": "user", "content": "kept"}
+        return (json.dumps({"type": "user", "cwd": cwd, "message": message}) + "\n").encode()
+
+    with _native.duckdb_connect(":memory:") as conn:
+        ensure_schema(conn, embed_dim=config.embedding.dimensions)
+        harness = Harness(
+            config, conn, ClaudeCodeParser(roots=(root,)), root / "project" / "session.jsonl"
+        )
+        harness.path.parent.mkdir()
+        content = _largest_resumable_head(harness, head)
+        for count in (1, 2):
+            harness.path.write_bytes(content * count)
+            with caplog.at_level("WARNING", logger="recall.parsers.checkpoint"):
+                harness.reconcile()
+            assert harness.item.current and harness.item.last_error is None
+            assert [row[5] for row in harness.rows()["messages"]] == ["kept"] * count
+            assert harness.stored_checkpoint() is None
+            assert "normalization checkpoint declined" in caplog.text
+
+
+def test_req_index_028_a_chunk_ends_only_where_its_deferred_completions_still_fit(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completions held to the end of a chunk still add their times to its state."""
+    monkeypatch.setattr("recall.services.coordinator.RESUMED_APPEND_TARGET", ChunkTarget(2, 100000))
+
+    def head(cwd: str) -> bytes:
+        return (json.dumps({"type": "session_meta", "payload": {"cwd": cwd}}) + "\n").encode()
+
+    prefix = _largest_resumable_head(harness, head)
+    harness.path.write_bytes(prefix)
+    harness.reconcile()
+    assert harness.stored_checkpoint() is not None
+    completions = [
+        _event(
+            {
+                "type": "item_completed",
+                "item": {
+                    "type": "CommandExecution",
+                    "id": f"exec-{second}",
+                    "command": "ls",
+                    "aggregated_output": "ok",
+                    "exit_code": 0,
+                },
+            },
+            at=f"2026-02-01T09:00:0{second}.123456Z",
+        )
+        for second in range(1, 4)
+    ]
+    content = prefix + b"".join(completions)
+    expected = _reference_reconciled(harness, content)
+    harness.path.write_bytes(content)
+    harness.reconcile()
+    assert harness.item.current
+    assert _reconciled(harness) == expected
+
+
+def test_an_append_to_a_parked_source_is_pending_since_the_append(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status warns about a backlog by age, so a day-old park is not a day-old backlog."""
+    harness.config.data_dir.mkdir()
+    now = 1_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    content = PREFIX + UNSUPPORTED_RECORD
+    harness.path.write_bytes(content)
+    harness.reconcile()
+    assert harness.item.last_error == "unsupported" and harness.item.current
+
+    monkeypatch.setattr(
+        "recall.services.coordinator.all_parsers", lambda *_args, **_kwargs: [harness.parser]
+    )
+
+    def pending_ages() -> list[object]:
+        coverage = reconciliation_status(harness.config, conn=harness.conn)["coverage"]
+        return [row["oldest_pending_age"] for row in coverage]
+
+    now += 86_400
+    harness.path.write_bytes(content + APPEND)
+    observe_path(harness.parser, capture_path(harness.parser, harness.path), conn=harness.conn)
+    now += 4
+    assert pending_ages() == [4.0]
+
+    harness.reconcile()
+    assert harness.item.last_error == "unsupported" and pending_ages() == [None]
+    now += 86_400
+    harness.catalog.fail(harness.source, harness.key_path, "retry failed")
+    now += 5
+    assert pending_ages() == [5.0]

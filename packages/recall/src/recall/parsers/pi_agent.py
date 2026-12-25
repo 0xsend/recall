@@ -280,15 +280,7 @@ class PiAgentParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=resume_checkpoint(
-                capture,
-                metadata=metadata,
-                parser_revision=parser_revision(type(self)),
-                resumable=_resumable(),
-                diagnostics=diagnostics,
-                message_idx_base=message_idx_base + len(messages),
-                orphan_tool_call_idx_base=orphan_tool_call_idx_base,
-            ),
+            normalization_checkpoint=budget.boundary(checkpoint),
             tail_facts=TailFacts(
                 tool_results=tuple(tool_results),
                 stop_markers=tuple(stop_markers),

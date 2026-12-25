@@ -37,6 +37,7 @@ from recall.core.models import (
     StopMarker,
 )
 from recall.parsers.antigravity_cli import AntigravityCliParser
+from recall.parsers.checkpoint import storable_checkpoint
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.parsers.codex import CodexParser
 from recall.parsers.grok import GrokParser
@@ -1152,10 +1153,12 @@ def test_codex_checkpoint_decline_is_operator_visible(tmp_path: Path, caplog: An
     """A genuine size refusal must explain a full-parse performance fallback."""
     parser, path = _codex_file(tmp_path, (CODEX_SESSION_META, *_codex_unpaired_mirrors(3_000)))
 
-    with caplog.at_level("WARNING", logger="recall.parsers.checkpoint"):
-        result = parser.parse(path)
+    checkpoint = parser.parse(path).normalization_checkpoint
+    assert checkpoint is not None
 
-    assert result.normalization_checkpoint is None
+    with caplog.at_level("WARNING", logger="recall.parsers.checkpoint"):
+        assert storable_checkpoint(checkpoint, path=path) is None
+
     assert any(
         "normalization checkpoint declined" in record.message
         and str(path) in record.message

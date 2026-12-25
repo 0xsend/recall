@@ -16,7 +16,6 @@ import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -150,10 +149,14 @@ def resume_checkpoint(
     each later suffix still reports the gap and the session as incomplete. An
     unterminated tail was never yielded, so the boundary is the same one a
     clean parse ending at the last complete record would declare.
+
+    Whether the envelope can hold the state is `storable_checkpoint`'s answer.
     """
     assert message_idx_base >= 0 and orphan_tool_call_idx_base >= 0
     assert capture.source_dev is not None and capture.source_inode is not None
-    checkpoint = NormalizationCheckpoint(
+    if not resumable or any(diagnostic.stops_capture for diagnostic in diagnostics):
+        return None
+    return NormalizationCheckpoint(
         parser_revision=parser_revision,
         offset=capture.next_byte_offset,
         prefix_sha256=capture.committed_prefix_sha256,
@@ -167,33 +170,16 @@ def resume_checkpoint(
             _UNSUPPORTED_RECORDS: _unsupported_state(diagnostics),
         },
     )
-    verdict = boundary_verdict(
-        checkpoint, resumable=resumable, diagnostics=diagnostics, path=capture.path
-    )
-    assert not capture.stopped or verdict is BoundaryVerdict.RESUMABLE
-    return checkpoint if verdict is BoundaryVerdict.RESUMABLE else None
 
 
-class BoundaryVerdict(Enum):
-    RESUMABLE = "resumable"
-    NOT_RESUMABLE = "not_resumable"
-    DIAGNOSED = "diagnosed"
+def storable_checkpoint(checkpoint: NormalizationCheckpoint, *, path: Path) -> str | None:
+    """Encode the state for the catalog, or decline a state the envelope cannot hold.
 
-
-def boundary_verdict(
-    checkpoint: NormalizationCheckpoint,
-    *,
-    resumable: bool,
-    diagnostics: Sequence[ParseDiagnostic],
-    path: Path,
-) -> BoundaryVerdict:
-    """One eligibility decision for both EOF and artificial record boundaries."""
-    if any(diagnostic.stops_capture for diagnostic in diagnostics):
-        return BoundaryVerdict.DIAGNOSED
-    if not resumable:
-        return BoundaryVerdict.NOT_RESUMABLE
+    The answer holds for exactly this state, so ask it of the state that is
+    stored: after the commit has bound it, or where a chunk is cut.
+    """
     try:
-        checkpoint.encode()
+        return checkpoint.encode()
     except ValueError as err:
         logger.warning(
             "normalization checkpoint declined path=%s offset=%s error=%s",
@@ -201,8 +187,7 @@ def boundary_verdict(
             checkpoint.offset,
             err,
         )
-        return BoundaryVerdict.NOT_RESUMABLE
-    return BoundaryVerdict.RESUMABLE
+        return None
 
 
 @dataclass(frozen=True)
@@ -219,8 +204,11 @@ class ChunkTarget:
 
 @dataclass
 class ChunkBudget:
+    """Where one resumed capture may be cut, and the boundary it was cut at."""
+
     target: ChunkTarget | None
     deferred_identities: int = 0
+    _cut: NormalizationCheckpoint | None = None
 
     def accept_deferred(self, identities: int) -> None:
         assert identities >= 0
@@ -241,4 +229,22 @@ class ChunkBudget:
         identities: int,
         checkpoint: Callable[[], NormalizationCheckpoint | None],
     ) -> bool:
-        return self.reached(capture, identities) and checkpoint() is not None
+        """Cut here if the target is met and the state at this record can be stored."""
+        assert self._cut is None
+        if not self.reached(capture, identities):
+            return False
+        boundary = checkpoint()
+        if boundary is None or storable_checkpoint(boundary, path=capture.path) is None:
+            return False
+        self._cut = boundary
+        return True
+
+    def boundary(
+        self, checkpoint: Callable[[], NormalizationCheckpoint | None]
+    ) -> NormalizationCheckpoint | None:
+        """The checkpoint the capture was cut at, else the one where its records ran out.
+
+        A cut returns the very state `stop` accepted. Building it again would
+        let the parse store a state nobody had judged.
+        """
+        return self._cut if self._cut is not None else checkpoint()

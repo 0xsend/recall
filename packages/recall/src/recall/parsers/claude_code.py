@@ -538,7 +538,7 @@ class ClaudeCodeParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=checkpoint(),
+            normalization_checkpoint=budget.boundary(checkpoint),
             claude_usage=(
                 ClaudeUsageFull(usage.projection())
                 if is_full_parse

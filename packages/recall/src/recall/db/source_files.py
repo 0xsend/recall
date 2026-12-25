@@ -77,11 +77,15 @@ SOURCE_PARKED_UNSUPPORTED_LIMIT = (
     "= 'unsupported_limit'"
 )
 
+# Nothing observed is left to commit. `first_pending_at` is NULL then, unless the
+# source failed: it dates the wait that status reports, not the last service.
+_CAUGHT_UP = "desired_generation = committed_generation AND committed_offset = size"
+
 # Coverage and inventory share the committed-boundary definition. Unsupported
 # records limit what the parser understood, not whether it published these bytes.
 SOURCE_CURRENT = (
     "NOT missing AND committed_generation > 0"
-    " AND desired_generation = committed_generation AND committed_offset = size"
+    f" AND {_CAUGHT_UP}"
     " AND (last_error IS NULL OR last_error = 'unsupported')"
 )
 
@@ -556,6 +560,7 @@ class SourceCatalog:
         self._conn.execute(
             """UPDATE source_files SET retry_count = ?, next_retry_at = ?,
                    last_error = ?, diagnostics = ?,
+                   first_pending_at = COALESCE(first_pending_at, ?),
                    missing = missing AND NOT ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files)
@@ -565,6 +570,7 @@ class SourceCatalog:
                 self._clock() + delay,
                 error,
                 json.dumps(diagnostics or {}),
+                self._clock(),
                 present,
                 source_key(source, source_path),
             ],
@@ -614,7 +620,9 @@ class SourceCatalog:
             self._conn,
             f"""UPDATE source_files SET last_error = ?, diagnostics = ?,
                    retry_count = 0,
-                   first_pending_at = COALESCE(first_pending_at, ?), next_retry_at = ?,
+                   first_pending_at = CASE WHEN {_CAUGHT_UP} THEN NULL
+                                           ELSE COALESCE(first_pending_at, ?) END,
+                   next_retry_at = ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files)
                {where}""",

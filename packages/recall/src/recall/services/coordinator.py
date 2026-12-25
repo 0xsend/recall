@@ -23,7 +23,12 @@ import duckdb
 from recall.core.config import AppConfig, SourceConfig
 from recall.core.daemon_status import IndexRunCounts, ReconciliationCoverage, SourcePage
 from recall.core.failure_observation import FailureObserver
-from recall.core.models import NormalizationCheckpoint, ParseResult, Session
+from recall.core.models import (
+    ClaudeUsageFull,
+    NormalizationCheckpoint,
+    ParseResult,
+    Session,
+)
 from recall.core.source_io import open_source
 from recall.core.source_path import SourcePath
 from recall.core.telemetry import Stage, measured
@@ -44,7 +49,11 @@ from recall.db.source_files import (
 )
 from recall.db.source_keywords import PendingKeywords
 from recall.parsers import SessionParser, all_parsers
-from recall.parsers.checkpoint import ChunkTarget, UnsupportedResumeState
+from recall.parsers.checkpoint import (
+    ChunkTarget,
+    UnsupportedResumeState,
+    storable_checkpoint,
+)
 from recall.parsers.compressed import CompressedCaptureLimitError
 from recall.parsers.discovery import DiscoveryScope, current_scope
 from recall.parsers.revision import parser_revision
@@ -1385,7 +1394,10 @@ def _commit_raw_content(
                 if prefix is None:
                     raise RuntimeError("raw reconciliation requires a captured prefix digest")
                 checkpoint = result.normalization_checkpoint
-                if checkpoint is not None and result.claude_usage is not None:
+                # Only a full parse opens a usage scope. A suffix carries the one
+                # its own checkpoint named, so a chunk stores the state its cut
+                # was judged on.
+                if checkpoint is not None and isinstance(result.claude_usage, ClaudeUsageFull):
                     checkpoint = claude_usage.bind_checkpoint(conn, session.id, checkpoint)
                 catalog.bind_session(source.source, source.source_path, session.id)
                 if not catalog.acknowledge(
@@ -1400,7 +1412,9 @@ def _commit_raw_content(
                     # The proof rides in the acknowledgement that commits the
                     # rows it describes, so no later turn can read one beside
                     # an offset it does not belong to (REQ-INDEX-025).
-                    checkpoint=checkpoint.encode() if checkpoint is not None else None,
+                    checkpoint=storable_checkpoint(checkpoint, path=Path(source.source_path))
+                    if checkpoint is not None
+                    else None,
                     full_parse=result.is_full_parse,
                 ):
                     raise RuntimeError("catalog generation changed before acknowledgement")

@@ -685,8 +685,9 @@ class KimiCodeParser:
                         )
                     )
 
-            # Snapshot before the final flush clears the accumulators.
-            resumable_at_boundary = _resumable(step_open, step_text, step_thinking, step_tool_calls)
+            # Taken before the final flush clears the accumulators that make an
+            # open step ineligible.
+            boundary = budget.boundary(checkpoint)
             flush_step()
 
         published = metadata.model_copy(update={"cwd": _read_work_dir(path)})
@@ -726,16 +727,7 @@ class KimiCodeParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=resume_checkpoint(
-                capture,
-                metadata=metadata,
-                parser_revision=parser_revision(type(self)),
-                resumable=resumable_at_boundary,
-                diagnostics=diagnostics,
-                message_idx_base=message_idx_base + len(messages),
-                orphan_tool_call_idx_base=orphan_tool_call_idx_base,
-                adapter_state=mirrors.to_state(),
-            ),
+            normalization_checkpoint=boundary,
             tail_facts=TailFacts(
                 tool_results=tuple(tool_results),
                 stop_markers=tuple(stop_markers),

@@ -120,6 +120,17 @@ class GrokParser:
         is_full_parse = offset == 0
         budget = ChunkBudget(target if not is_full_parse else None)
 
+        # Derive cwd from the encoded workspace directory in the path:
+        # ~/.grok/sessions/<encoded-cwd>/<uuid>/chat_history.jsonl
+        try:
+            uuid_dir = path.parent
+            metadata.source_session_id = uuid_dir.name
+            encoded_workspace = uuid_dir.parent.name
+            metadata.cwd = unquote(encoded_workspace) if encoded_workspace else None
+        except Exception:
+            metadata.source_session_id = None
+            metadata.cwd = None
+
         messages: list[Message] = []
         tool_calls: list[ToolCall] = []
         tool_results: list[ToolResult] = []
@@ -312,17 +323,6 @@ class GrokParser:
         trailing_assistant = bool(messages) and messages[-1].role is Role.ASSISTANT
         assert trailing_assistant or not had_pending
 
-        # Derive cwd from the encoded workspace directory in the path:
-        # ~/.grok/sessions/<encoded-cwd>/<uuid>/chat_history.jsonl
-        try:
-            uuid_dir = path.parent
-            metadata.source_session_id = uuid_dir.name
-            encoded_workspace = uuid_dir.parent.name
-            metadata.cwd = unquote(encoded_workspace) if encoded_workspace else None
-        except Exception:
-            metadata.source_session_id = None
-            metadata.cwd = None
-
         # REQ-PARSE-014 / REQ-GROK-TS-*: enrich from sibling sidecars when present.
         # Tokens stay None here — chat_history has no usage; harvest fills them
         # (REQ-PARSE-012 / REQ-USAGE-015). Never map contextTokensUsed → tokens.
@@ -383,15 +383,7 @@ class GrokParser:
             reached_end=capture.reached_end,
             committed_prefix_sha256=capture.committed_prefix_sha256,
             is_full_parse=is_full_parse,
-            normalization_checkpoint=resume_checkpoint(
-                capture,
-                metadata=metadata,
-                parser_revision=parser_revision(type(self)),
-                resumable=_resumable(messages, pending_thinking, pending_backend_calls),
-                diagnostics=diagnostics,
-                message_idx_base=message_idx_base + len(messages),
-                orphan_tool_call_idx_base=orphan_tool_call_idx_base,
-            ),
+            normalization_checkpoint=budget.boundary(checkpoint),
             # Grok has no named stop field. An assistant with tool_calls is
             # mid-turn; a text-only assistant is the end of the turn.
             tail_facts=TailFacts(
