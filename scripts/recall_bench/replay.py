@@ -215,7 +215,7 @@ def reads(per_hour: dict[Read, float], window_seconds: float) -> list[tuple[floa
     for kind, rate in per_hour.items():
         if rate > 0:
             step = 3600 / rate
-            # Half a step in, so a rate under one per window is not always zero.
+            # A read the host makes less than every other window does not occur in one.
             count = round(window_seconds / step)
             planned += [((index + 0.5) * window_seconds / count, kind) for index in range(count)]
     return sorted(planned)

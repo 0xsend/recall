@@ -387,6 +387,66 @@ ONNX and MLX qualifications and the full fixed-query retrieval controls; #139
 needs the affected populated MLX database at 2GB plus a matched 4GB control.
 CUDA and native GPU-kernel utilization remain outside this profile's claims.
 
+## Recorded workload replay
+
+`replay` answers one question: how much daemon CPU does a build spend on a real
+day's work? It records a host's transcript appends as counts, makes the same
+appends at the same speed against an isolated daemon, and checks that nothing
+was lost. It is the before-and-after instrument for performance work.
+
+```text
+bench record --source-root claude_code=<dir> --source-root codex=<dir> \
+  --start 2026-01-01T07:00:00Z --window 1800 \
+  [--diagnostics <data-dir>/diagnostics.jsonl] --output <new-directory>
+
+bench replay --trace <trace.json> --build <checkout> \
+  --work <existing-short-directory> --output <new-evidence-directory> \
+  --history-files 400 --runs 3 --quiet-runs 1
+```
+
+`record` only reads. `trace.json` holds, per file, an opaque number, its source,
+starting size, age, and the time and record sizes of each append, plus the host's
+read rates. Its schema admits only numbers and fixed vocabularies, so it cannot
+hold text, a name or a path. `private.json` maps the numbers back to paths; it
+never leaves the host. Append times are the records' own timestamps. Grok, Kimi
+and Antigravity files are counted under `excluded` and are not replayed.
+
+`replay` makes synthetic transcripts of the traced sizes and kinds, which anyone
+can run. With `--private-map <private.json>` it copies this host's own bytes
+instead; its work directory then holds private text.
+
+The first run in a work directory indexes the starting files (`--history-files`
+quiet ones, plus every file the window appends to) and keeps the result as
+`<work>/template`. Later runs, of any build, start from that same index, so
+measure a baseline and a candidate in one work directory, with the same options.
+Session ids depend on absolute paths, so runs reuse `<work>/r` and go one at a
+time. Delete the work directory to change the trace, mode or history size.
+
+Reads are spaced evenly at the traced rate; a kind the host makes less than once in
+two windows is left out. Appends run at real speed because coalescing depends on real time; there is no
+time compression. The `summary` step gives each kind of window its median, worst
+and range. `cpu_seconds` runs from the window's first instant until everything is
+settled, at least `--tail` seconds after it, so deferred work still counts. Two
+builds closer than `smallest_visible_difference_percent` are not told apart.
+Compare CPU, not elapsed time, on a shared host; each run records the host load.
+
+The bench's own calls cost the daemon CPU: one status a minute, and for up to 40
+appends one keyword search a second until the append is found. The run prices
+those calls afterwards and reports `observer_cpu_seconds_estimate` beside the
+headline without subtracting it. Freshness is therefore accurate to about a
+second. Product floors are reported, not judged.
+
+A run fails if any appended message or command is not found by keyword search,
+or a synthetic one is found twice. `replay-verify` then compares the stopped
+database with a from-scratch index of the touched files by the same build, with
+the ids this checkout's parser reads from them, and, for every other file, with
+the starting index. Any row missing, extra or different fails it. A failed run
+keeps `<work>/r` and `<work>/s` for diagnosis; remove them before the next run.
+
+Embedding is off, so enrichment CPU is outside these numbers. The jobs
+`replay-prepare`, `daemon-run --profile replay` and `replay-verify` can also be
+run one by one.
+
 ## Conditioned idle CPU
 
 ```text
