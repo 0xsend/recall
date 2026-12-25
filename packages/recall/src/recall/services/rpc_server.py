@@ -1058,6 +1058,8 @@ class RpcServer:
         self._inventory_error: str | None = None
         self._inventory_complete = False
         self._source_views = SourceViews()
+        # Why each source that is walked every period supports no view, as logged.
+        self._viewless: dict[str, str] = {}
         self._latest_look: InventoryLook | None = None
         self._look_lock = asyncio.Lock()
         # Set, and replaced, whenever `_latest_look` is.
@@ -6198,7 +6200,8 @@ class RpcServer:
             if reason is None:
                 walk_due_at.pop(source, None)
                 continue
-            logger.info("walking source=%s reason=%s", source, reason)
+            if source not in self._viewless:
+                logger.info("walking source=%s reason=%s", source, reason)
             self._source_views.discard(source)
             # Set first, so a walk that fails is not tried back to back.
             walk_due_at[source] = time.monotonic() + interval
@@ -6207,8 +6210,11 @@ class RpcServer:
                 return False
             if unsupported is None:
                 walk_due_at.pop(source, None)
+                self._viewless.pop(source, None)
             else:
-                logger.info("no view of source=%s reason=%s", source, unsupported)
+                if self._viewless.get(source) != unsupported:
+                    logger.info("walking source=%s every period reason=%s", source, unsupported)
+                self._viewless[source] = unsupported
                 walk_due_at[source] = time.monotonic() + interval
         runtime = self._watch_runtime
         if runtime is not None:

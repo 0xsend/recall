@@ -382,6 +382,24 @@ class DiscoveryScope:
         roots = parser.default_roots() if parser.roots is None else parser.roots
         return self.pattern == parser.file_pattern and self._configured == tuple(roots)
 
+    def arrived_later(self, path: Path) -> bool:
+        """Whether a transcript came after this scope listed the directory it entered.
+
+        That directory's timestamps then differ from the ones held here, or are
+        not settled, so `refreshed` lists it again and finds the transcript.
+        """
+        try:
+            entered = transcript_file(path)
+            entered.lstat()
+        except OSError:
+            return False
+        while entered.parent not in self.directories:
+            if entered.parent == entered:
+                return False
+            entered = entered.parent
+        listed = self.directories[entered.parent]
+        return entered.name not in listed.transcripts | listed.subdirectories
+
     def refreshed(self) -> tuple[DiscoveryScope, tuple[Path, ...]]:
         """The scope as the filesystem now stands, and the transcripts that appeared.
 

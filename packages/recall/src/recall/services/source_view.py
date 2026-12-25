@@ -224,12 +224,16 @@ class CompleteWalk:
     def view(self, catalog: SourceCatalog, *, process_started_at: float) -> SourceView | None:
         """The view this walk supports, read in the writer turn that installs it.
 
-        None when the catalog holds other transcripts than the walk saw, or when
-        a root's durable scan is not a complete one begun by this process: the
-        same condition readiness reports (REQ-DAEMON-079).
+        None when the catalog holds other transcripts than the walk saw, except
+        those an event cataloged while the walk ran, which the next look finds.
+        None also when a root's durable scan is not a complete one begun by this
+        process: the same condition readiness reports (REQ-DAEMON-079).
         """
         held = catalog.present_signatures(self.scope.source)
-        if held.keys() != self.signatures.keys():
+        if self.signatures.keys() - held.keys():
+            return None
+        unseen = held.keys() - self.signatures.keys()
+        if not all(self.scope.arrived_later(Path(path)) for path in unseen):
             return None
         recorded = catalog.root_scans()
         scans: dict[str, RootScan] = {}

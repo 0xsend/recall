@@ -269,6 +269,26 @@ def test_a_catalog_that_holds_more_than_the_walk_saw_supports_no_view(tree: Tree
     assert tree.walk() is None
 
 
+@pytest.mark.parametrize("name", ["new.jsonl", "nested/deep/new.jsonl"])
+def test_a_session_created_during_a_walk_does_not_cost_the_view(tree: Tree, name: str) -> None:
+    """Its event may catalog it before the walk ends; the next look must still find it."""
+    created: list[Path] = []
+    present_signatures = tree.catalog.present_signatures
+
+    def with_created(source: str):
+        path = _write(tree.project / name)
+        root, source_path, signature = capture_path(tree.parser, path)
+        tree.catalog.observe(source, root, source_path, signature)
+        created.append(Path(source_path))
+        return present_signatures(source)
+
+    tree.catalog.present_signatures = with_created
+
+    assert tree.walk() is not None
+    assert tree.look(files=False) == set(created)
+    assert tree.look() == set()
+
+
 def test_a_view_is_not_changed_by_what_happens_after_it_was_read(walked: Tree) -> None:
     before = walked.view
     assert before is not None
