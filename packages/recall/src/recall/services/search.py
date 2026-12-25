@@ -979,8 +979,13 @@ def _vector_search_messages(
     host: str | None = None,
     per_session: int | None = None,
 ) -> list[SearchResult]:
-    scoped_where_parts = ["TRUE"]
-    params: list[object] = [query_embedding, MIN_VECTOR_SIMILARITY, MIN_VECTOR_SIMILARITY]
+    scoped_where_parts = ["(scores.content_score >= ? OR scores.thinking_score >= ?)"]
+    params: list[object] = [
+        query_embedding,
+        query_embedding,
+        MIN_VECTOR_SIMILARITY,
+        MIN_VECTOR_SIMILARITY,
+    ]
     if source is not None:
         scoped_where_parts.append("s.source = ?")
         params.append(source.value)
@@ -1025,30 +1030,15 @@ def _vector_search_messages(
     # hydration. DuckDB 1.5.5 otherwise retains vectors or wide message_state
     # strings in hash-join build tables and exhausts memory.
     # test_vector_search_memory covers all three boundaries.
+    # Score every row, absent vectors included: DuckDB copies whole vectors
+    # through a filter on them, which costs more than comparing them.
     sql = f"""
-        WITH query_vector AS (
-            SELECT ?::FLOAT[{embed_dim}] AS embedding
-        ), scores AS MATERIALIZED (
-            SELECT message_id, content_score, thinking_score
-            FROM (
-                SELECT
-                    me.message_id,
-                    CASE
-                        WHEN me.content_embedding IS NOT NULL
-                            THEN array_cosine_similarity(me.content_embedding, q.embedding)
-                        ELSE NULL
-                    END AS content_score,
-                    CASE
-                        WHEN me.thinking_embedding IS NOT NULL
-                            THEN array_cosine_similarity(me.thinking_embedding, q.embedding)
-                        ELSE NULL
-                    END AS thinking_score
-                FROM message_embeddings me
-                CROSS JOIN query_vector q
-                WHERE me.content_embedding IS NOT NULL OR me.thinking_embedding IS NOT NULL
-            )
-            WHERE COALESCE(content_score, -2.0) >= ?
-               OR COALESCE(thinking_score, -2.0) >= ?
+        WITH scores AS MATERIALIZED (
+            SELECT
+                message_id,
+                array_cosine_similarity(content_embedding, ?::FLOAT[{embed_dim}]) AS content_score,
+                array_cosine_similarity(thinking_embedding, ?::FLOAT[{embed_dim}]) AS thinking_score
+            FROM message_embeddings
         ), scoped AS MATERIALIZED (
             SELECT
                 m.id AS message_id,
@@ -1174,7 +1164,6 @@ def _vector_search_tool_calls(
                     tce.bash_embedding, ?::FLOAT[{len(query_embedding)}]
                 ) AS score
             FROM tool_call_embeddings tce
-            WHERE tce.bash_embedding IS NOT NULL
         ), ranked AS MATERIALIZED (
             SELECT tc.id AS tool_call_id, scores.score
             FROM scores
