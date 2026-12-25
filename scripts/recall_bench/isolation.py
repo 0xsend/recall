@@ -782,6 +782,10 @@ class ContextMode(StrEnum):
     LLM_CODEX = "llm-codex"
 
 
+# Above any load a host reaches.
+LOAD_THRESHOLD = 1000.0
+
+
 class ReplayEmbedding(StrEnum):
     """How a replay's daemon embeds."""
 
@@ -1171,6 +1175,13 @@ def _config_text(
     replayed = replay_embedding != ReplayEmbedding.OFF
     embeds = embedding or enrichment or replayed
     lines = ["[daemon]", 'mode = "watch"', f"embed = {str(embeds).lower()}", ""]
+    if replayed:
+        # The product puts embedding off on a busy host. A replay must embed whatever
+        # else the host is doing, or two runs would do different work.
+        lines += [
+            f"load_threshold = {LOAD_THRESHOLD}",
+            "battery_threshold = 1",
+        ]
     if replay_embedding == ReplayEmbedding.DRAIN:
         lines += ["embed_interval = 1", "embed_backoff = 1", "embed_idle_session = 1", ""]
     if embedding or enrichment:
