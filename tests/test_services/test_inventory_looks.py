@@ -14,6 +14,7 @@ import pytest
 from lane_harness import build_lane
 from recall.core.config import AppConfig, SourceConfig
 from recall.db.source_files import SourceCatalog, SourceFile, source_key
+from recall.parsers import SessionParser
 from recall.services import coordinator, rpc_server
 from recall.services.live_session_set import LiveSessionSet
 from recall.services.rpc_server import RpcServer
@@ -260,6 +261,28 @@ def test_the_inventory_and_the_discovery_sweep_share_their_looks(
         assert 2 <= len(looks) <= 5
 
     watching(server, monkeypatch, scenario)
+
+
+def test_a_look_beside_a_walk_does_not_cost_another_walk(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a large tree a walk takes seconds, long enough for the sweep's look to start in it."""
+    write(projects() / "a" / "a.jsonl")
+    walks: list[str] = []
+    walk = server._walk_source
+
+    async def walk_beside_a_look(cfg: AppConfig, parser: SessionParser, *, epoch: int):
+        walks.append(parser.source.value)
+        await server._look_after(server._latest_look)
+        return await walk(cfg, parser, epoch=epoch)
+
+    monkeypatch.setattr(server, "_walk_source", walk_beside_a_look)
+
+    async def scenario() -> None:
+        await asyncio.sleep(5 * LOOK_SECONDS)
+        assert sorted(walks) == sorted(set(walks))
+
+    with_inventory(server, scenario)
 
 
 @pytest.mark.parametrize("hidden_by", ["checkpoint contention", "a root out of scope", "a claim"])

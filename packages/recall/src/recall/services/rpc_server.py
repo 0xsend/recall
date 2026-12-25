@@ -6162,7 +6162,7 @@ class RpcServer:
         from recall.db.source_files import SourceCatalog
         from recall.parsers import all_parsers
         from recall.parsers.discovery import renew_scope
-        from recall.services.source_view import Explained
+        from recall.services.source_view import Explained, look_at
 
         epoch = look.database_epoch
         scans = await self._run_readonly(
@@ -6179,6 +6179,13 @@ class RpcServer:
             found = look.sources.get(source)
             if found is None or epoch != self._database_epoch:
                 return False
+            view = self._source_views.get(parser, database_epoch=epoch)
+            if view is not None and (found.view is None or view.scans is not found.view.scans):
+                # The look ran beside the walk that made this view, and did not see it.
+                found = await self._await_shared_conn_work(
+                    self._jobs.start(JobLane.WRITER, "inventory look", bind(look_at, view)),
+                    "inventory look",
+                )
             reason: str | None = None
             if not isinstance(found, Explained):
                 reason = found.reason
