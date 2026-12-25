@@ -3,8 +3,6 @@
 import json
 import os
 import signal
-import subprocess
-import sys
 from pathlib import Path
 
 import duckdb
@@ -14,6 +12,7 @@ from recall.services.self_repair import remember_fatal_failure
 
 from tests.test_core.test_schema_cutover import _create_v13_db_with_blocked_0014
 from tests.test_services.test_repair_process import _diagnostic_copy
+from tests.warm_process import run_module
 
 _HISTORICAL = tuple(m for m in get_migrations() if 13 < m.target_version < 41)
 
@@ -77,11 +76,12 @@ def test_each_historical_boundary_retains_acknowledged_rows_and_legacy_origin(
     )
     original = (tmp_path / "daemon-failure.json").read_bytes()
     selected = f"{when}:{effect}:{migration.id}"
-    result = subprocess.run(
-        [sys.executable, "-m", "tests.migration_process", selected, fault, "strict"],
+    result = run_module(
+        "tests.migration_process",
+        selected,
+        fault,
+        "strict",
         env=_environment(tmp_path, database),
-        capture_output=True,
-        text=True,
         timeout=30,
     )
     assert f"checkpoint:{selected}" in result.stdout, result.stderr
@@ -131,11 +131,12 @@ def test_supported_v13_chain_reaches_the_committed_fence_with_literal_rows(
 ):
     database = tmp_path / "recall.duckdb"
     _legacy(database)
-    result = subprocess.run(
-        [sys.executable, "-m", "tests.migration_process", "none", "kill", mode],
+    result = run_module(
+        "tests.migration_process",
+        "none",
+        "kill",
+        mode,
         env=_environment(tmp_path, database),
-        capture_output=True,
-        text=True,
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
