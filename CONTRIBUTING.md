@@ -30,9 +30,14 @@ uv run ty check            # type check
 For one test or a `-k` filter, omit `-n auto` so pytest does not start workers.
 
 Git hooks come from `lefthook.yml`: pre-commit runs format, lint, and the release
-metadata guard; pre-push runs the type check and the test suite. With
+metadata guard; pre-push runs the type check. With
 [direnv](https://direnv.net/) the hooks install automatically; otherwise run
 `uv run lefthook install`.
+
+No hook runs the whole suite. Before you push, run the tests for what you changed,
+for example `uv run pytest -q tests/test_services/test_indexer.py`. The whole suite
+runs on GitHub, in the required `check`, when the pull request is marked ready. It
+takes about 20 minutes, and runs again on each later push to a ready pull request.
 
 Tests use fixtures in `tests/fixtures/` (also reachable as `fixtures/` at the repo
 root).
@@ -96,8 +101,9 @@ or the service will point at the checkout's virtualenv. `uv tool install` honors
 
 Use [Conventional Commits](https://www.conventionalcommits.org/); release-please
 derives versions and `CHANGELOG.md` from them (see [RELEASE.md](RELEASE.md)).
-CI does not run on draft pull requests; run the checks above locally and mark the
-PR ready for review when it is complete.
+CI does not run on draft pull requests. Run lint, format, the type check and the
+tests for what you changed locally, then mark the PR ready for review when it is
+complete; that starts the whole suite.
 
 ## Where things are documented
 
