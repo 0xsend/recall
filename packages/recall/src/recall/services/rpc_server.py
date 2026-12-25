@@ -164,9 +164,9 @@ _INVENTORY_WAKE_SPACING_SECONDS = 1.0
 # A source whose every change is explained by its view is still walked in full
 # this often, so a fact the view got wrong cannot outlive the hour.
 _INVENTORY_WALK_SECONDS = 3600.0
-# How often active transcripts are looked at. An event that arrives sooner is
-# observed after its own debounce, so this bounds only what events miss.
-_ACTIVE_OBSERVATION_SECONDS = 5.0
+# How often active transcripts are looked at. An event is observed only after its
+# debounce, so this look decides how soon an append to a live session is found.
+_ACTIVE_OBSERVATION_SECONDS = 1.0
 # With nothing due, only an edge or a retry deadline needs a scheduling turn.
 _RAW_IDLE_RESCAN_SECONDS = 300.0
 # How soon a turn that left due work unserved, or could not look, is tried again.
