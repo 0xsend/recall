@@ -666,15 +666,8 @@ def observe_path(
 
 
 @dataclass(frozen=True)
-class ActiveObservationTarget:
-    source: str
-    source_path: str
-    signature: SourceSignature
-
-
-@dataclass(frozen=True)
 class ActiveObservationPage:
-    targets: tuple[ActiveObservationTarget, ...]
+    targets: tuple[SourcePath, ...]
     next_cursor: str | None
 
 
@@ -694,8 +687,7 @@ def active_observation_page(
     )
     scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots) or "FALSE"
     rows = conn.execute(
-        f"""SELECT source, source_path, dev, inode, ctime_ns, mtime_ns, size,
-                   sidecar_mtime_ns, sidecar_signature
+        f"""SELECT source, source_path
             FROM source_files
             WHERE source_key > COALESCE(?, '') AND mtime_ns >= ? AND NOT missing
               AND ({scope}) ORDER BY source_key LIMIT ?""",
@@ -706,24 +698,9 @@ def active_observation_page(
             OBSERVATION_BATCH_LIMIT + 1,
         ],
     ).fetchall()
-    targets = tuple(
-        ActiveObservationTarget(
-            source=str(row[0]),
-            source_path=str(row[1]),
-            signature=SourceSignature(
-                dev=row[2],
-                inode=row[3],
-                ctime_ns=int(row[4]),
-                mtime_ns=int(row[5]),
-                size=int(row[6]),
-                sidecar_mtime_ns=int(row[7]),
-                sidecar_signature=str(row[8]),
-            ),
-        )
-        for row in rows[:OBSERVATION_BATCH_LIMIT]
-    )
+    targets = tuple(SourcePath(str(row[0]), str(row[1])) for row in rows[:OBSERVATION_BATCH_LIMIT])
     next_cursor = (
-        source_key(targets[-1].source, targets[-1].source_path)
+        source_key(targets[-1].source, targets[-1].path)
         if len(rows) > OBSERVATION_BATCH_LIMIT
         else None
     )
@@ -731,13 +708,13 @@ def active_observation_page(
 
 
 @measured(Stage.INVENTORY)
-def capture_active_observations(
-    config: AppConfig, page: ActiveObservationPage
+def capture_known_sources(
+    config: AppConfig, targets: tuple[SourcePath, ...]
 ) -> tuple[InventoryBatch, tuple[str, ...]]:
     """Capture one bounded stat/sidecar batch without holding a database connection."""
     parsers = {parser.source.value: parser for parser in all_parsers(config.sources)}
     batch, failures = _capture_observations(
-        tuple((parsers[target.source], Path(target.source_path)) for target in page.targets)
+        tuple((parsers[target.source], Path(target.path)) for target in targets)
     )
     return batch, tuple(
         f"{failure.source}:{failure.path}: {failure.detail}" for failure in failures[:32]

@@ -5,7 +5,7 @@ import logging
 import platform
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -64,6 +64,7 @@ from recall.services.indexer import (
 )
 from recall.services.live_events import live_path_key
 from recall.services.live_session_set import LiveSessionSet
+from recall.services.source_view import SourceViews
 
 logger = logging.getLogger("recall.watcher")
 
@@ -238,6 +239,9 @@ class LiveWatchRuntime:
     structural_watch_error: str | None = None
     topology: TopologyChanges = field(default_factory=TopologyChanges)
     cancelled: Callable[[], bool] = lambda: False
+    # What the inventory last found, in a daemon that keeps one. Without it each
+    # discovery sweep walks the roots itself.
+    source_views: SourceViews = field(default_factory=SourceViews)
 
     def announce(self, *, marked: Callable[[], object], topology: Callable[[], object]) -> None:
         """Say when a path is queued and when directories changed, from any thread."""
@@ -253,6 +257,10 @@ class LiveWatchRuntime:
             if at is not None
         ]
         return max(0.0, min(ready_at) - self.clock.monotonic()) if ready_at else None
+
+    def scope(self, parser: SessionParser) -> DiscoveryScope:
+        view = self.source_views.get(parser)
+        return DiscoveryScope.build(parser) if view is None else view.scope
 
     def noticed_pending(self) -> int:
         """Transcripts with a reported write that no observation has reached (REQ-DAEMON-079)."""
@@ -928,6 +936,24 @@ def _reconcile_observer_subscriptions(
                 poll_fallback.add(path)
 
 
+def _written_since(
+    parser: SessionParser, source_views: SourceViews | None, *, now: datetime, idle_threshold: float
+) -> Iterator[tuple[Path, float]]:
+    """One source's recently written transcripts and their modification times."""
+    view = source_views.get(parser) if source_views is not None else None
+    if view is not None:
+        # The catalog already holds what the view does, and active observation
+        # keeps these times current, so nothing here needs a walk.
+        for path, mtime in view.recent(now.timestamp() - idle_threshold):
+            yield Path(path), mtime
+        return
+    for path in parser.live_candidates(now=now, idle_threshold=idle_threshold):
+        try:
+            yield path, transcript_file(path).stat().st_mtime
+        except OSError as err:
+            logger.debug("live discovery stat failed path=%s reason=%s", path, err)
+
+
 def _run_discovery_tick(
     *,
     parsers: list[SessionParser],
@@ -941,6 +967,7 @@ def _run_discovery_tick(
     discovery_interval: float,
     clock: WatcherClock,
     reconcile_lock: threading.Lock,
+    source_views: SourceViews | None = None,
 ) -> None:
     wall_now = clock.wall()
     monotonic_now = clock.monotonic()
@@ -959,12 +986,9 @@ def _run_discovery_tick(
     # nothing.
     scan_threshold = max(idle_threshold, discovery_interval * 2.0)
     for parser in parsers:
-        for path in parser.live_candidates(now=now, idle_threshold=scan_threshold):
-            try:
-                mtime = transcript_file(path).stat().st_mtime
-            except OSError as err:
-                logger.debug("live discovery stat failed path=%s reason=%s", path, err)
-                continue
+        for path, mtime in _written_since(
+            parser, source_views, now=now, idle_threshold=scan_threshold
+        ):
             if wall_now - mtime > idle_threshold:
                 # Swept but too quiet to be live: index the bytes without
                 # claiming the session is running.
@@ -1160,7 +1184,7 @@ def _watch_source_roots(runtime: LiveWatchRuntime) -> None:
     inventory walk (REQ-DAEMON-055).
     """
 
-    scopes = tuple(DiscoveryScope.build(parser) for parser in runtime.parsers)
+    scopes = tuple(runtime.scope(parser) for parser in runtime.parsers)
     runtime.handler.refresh_scopes(scopes)
     configured = {root for scope in scopes for root in scope.roots}
     candidates = {root for scope in scopes for root in scope.structural_roots()}
@@ -1264,6 +1288,7 @@ def run_live_discovery_tick(runtime: LiveWatchRuntime) -> None:
             discovery_interval=float(runtime.config.daemon.live_discovery_interval),
             clock=runtime.clock,
             reconcile_lock=runtime.reconcile_lock,
+            source_views=runtime.source_views,
         )
 
 

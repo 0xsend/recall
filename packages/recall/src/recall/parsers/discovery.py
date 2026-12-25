@@ -10,6 +10,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Protocol
@@ -35,7 +36,9 @@ SCAN_ENTRY_LIMIT = 2_000_000
 DIAGNOSTIC_LIMIT = 32
 DETAIL_LIMIT = 256
 DELEGATED_WATCH_LIMIT = 1_024
-_SCOPE_MAX_AGE_SECONDS = 30.0
+# Longer than the pause between two looks at the directories, each of which
+# renews an unchanged scope, so a quiet tree is not rebuilt for a capture.
+_SCOPE_MAX_AGE_SECONDS = 45.0
 _CANCELLED: ContextVar[Callable[[], bool]] = ContextVar(
     "discovery_cancelled", default=lambda: False
 )
@@ -106,7 +109,7 @@ class Link:
     identity: tuple[int, int, int, int]
 
 
-def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
+def directory_identity(status: os.stat_result) -> tuple[int, int, int, int]:
     return status.st_dev, status.st_ino, status.st_ctime_ns, status.st_mtime_ns
 
 
@@ -151,6 +154,10 @@ class DiscoveryScope:
         self._cancelled = cancelled or _CANCELLED.get()
         self._exhausted = False
         self.source_wide = False
+        # Directories are read after this instant; a later change can share a
+        # coarse timestamp with one that came just before it.
+        self.started_ns = time.time_ns()
+        self._configured: tuple[Path, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -198,6 +205,7 @@ class DiscoveryScope:
         # Bound before canonicalization, including duplicate spellings.
         scope = cls(source, parser.file_pattern, (), cancelled=cancelled)
         scope.source_wide = roots is None
+        scope._configured = tuple(raw_roots)
         if len(raw_roots) > ROOT_LIMIT:
             scope._limit(raw_roots[0], "configured_roots")
             raw_roots = raw_roots[:ROOT_LIMIT]
@@ -275,7 +283,9 @@ class DiscoveryScope:
         entries = self._entries(path, root)
         if entries is None:
             return
-        self.directories[path] = Directory(path, root, _identity(status), parent, entrance or path)
+        self.directories[path] = Directory(
+            path, root, directory_identity(status), parent, entrance or path
+        )
         self._unread[path] = [
             entry for entry in entries if transcript_name_matches(entry.name, self.pattern)
         ]
@@ -298,7 +308,7 @@ class DiscoveryScope:
                     target_status = target.stat()
                     if S_ISDIR(target_status.st_mode):
                         if target not in self.directories:
-                            self.links.append(Link(child, target, root, _identity(status)))
+                            self.links.append(Link(child, target, root, directory_identity(status)))
                         self._visit(target, root, depth + 1, parent=path, entrance=child)
                     elif transcript_name_matches(entry.name, self.pattern):
                         target = physical_leaf_spelling(target)
@@ -308,13 +318,63 @@ class DiscoveryScope:
                         if len(self.file_links) == FILE_LINK_LIMIT:
                             self._limit(root, "file_link_targets")
                             return
-                        self.links.append(Link(child, target, root, _identity(status)))
+                        self.links.append(Link(child, target, root, directory_identity(status)))
                         self.file_links.setdefault(canonical, root)
                 elif entry.is_dir(follow_symlinks=False):
                     child = path / entry.name
                     self._visit(child, root, depth + 1, parent=path)
             except (OSError, RuntimeError) as error:
                 self.fail(root, error)
+
+    def covers(self, parser: DiscoveryParser) -> bool:
+        """Whether this scope was built for the parser's present configuration."""
+        roots = parser.default_roots() if parser.roots is None else parser.roots
+        return self.pattern == parser.file_pattern and self._configured == tuple(roots)
+
+    def begin_refresh(self) -> None:
+        """Each look at the tree has its own entry budget."""
+        self.examined_entries = 0
+
+    def routes_current(self) -> bool:
+        """Whether every configured root and link still leads where the build found it."""
+        try:
+            return all(
+                spelling.resolve() == canonical for spelling, canonical in self.root_spellings
+            ) and all(
+                directory_identity(link.path.lstat()) == link.identity
+                and self._link_target(link) == link.target
+                for link in self.links
+            )
+        except (OSError, RuntimeError):
+            return False
+
+    def _link_target(self, link: Link) -> Path:
+        selected = transcript_file(link.path)
+        if link.target in self.directories:
+            return Path(os.path.realpath(selected, strict=True))
+        return physical_transcript_path(selected)
+
+    def list_directory(self, directory: Directory) -> list[os.DirEntry[str]] | None:
+        """Read one directory again, or None when it cannot be read."""
+        failures = self.failure_count
+        entries = self._entries(directory.path, directory.root)
+        return entries if self.failure_count == failures else None
+
+    def add_directory(self, parent: Directory, name: str) -> list[Directory]:
+        """Admit a directory that appeared under `parent`; return it and its descendants."""
+        depth = 1
+        ancestor: Directory | None = parent
+        while ancestor is not None and ancestor.parent is not None:
+            ancestor = self.directories.get(ancestor.parent)
+            depth += 1
+        before = len(self.directories)
+        self._visit(parent.path / name, parent.root, depth, parent=parent.path)
+        # Insertion order puts each directory after its parent.
+        return list(islice(self.directories.values(), before, None))
+
+    def take_listed_transcripts(self, path: Path) -> list[str]:
+        """Transcript names from a newly admitted directory's listing."""
+        return [entry.name for entry in self._unread.pop(path, ())]
 
     def owner(self, path: Path) -> Path | None:
         """Owner of a canonical file, without treating a file link as a subtree."""
@@ -464,7 +524,7 @@ class DiscoveryScope:
             if self._stopped(directory.root):
                 return False
             try:
-                changed = _identity(directory.path.stat()) != directory.identity
+                changed = directory_identity(directory.path.stat()) != directory.identity
             except OSError as error:
                 self.fail(directory.root, error)
                 continue
@@ -487,16 +547,10 @@ class DiscoveryScope:
             if self._stopped(link.root):
                 return False
             try:
-                if _identity(link.path.lstat()) != link.identity:
+                if directory_identity(link.path.lstat()) != link.identity:
                     self.fail(link.root, f"link changed during scan: {link.path}")
                     continue
-                selected = transcript_file(link.path)
-                target = (
-                    Path(os.path.realpath(selected, strict=True))
-                    if link.target in self.directories
-                    else physical_transcript_path(selected)
-                )
-                if target != link.target:
+                if self._link_target(link) != link.target:
                     self.fail(link.root, f"link changed during scan: {link.path}")
             except (OSError, RuntimeError) as error:
                 self.fail(link.root, error)
@@ -514,6 +568,17 @@ def minimal_roots(paths: set[Path]) -> tuple[Path, ...]:
     return tuple(
         sorted(path for path in paths if not any(parent in paths for parent in path.parents))
     )
+
+
+def renew_scope(parser: DiscoveryParser, scope: DiscoveryScope) -> None:
+    """Keep serving a scope whose directories were all just found unchanged or updated."""
+    assert scope.source_wide and scope.covers(parser)
+    with _SCOPE_LOCK:
+        _SCOPE_CACHE[scope.source] = (
+            (scope.pattern, scope._configured),
+            time.monotonic(),
+            scope,
+        )
 
 
 def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> DiscoveryScope:
