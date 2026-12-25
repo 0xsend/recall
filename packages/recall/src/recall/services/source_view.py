@@ -180,7 +180,8 @@ def look_at(view: SourceView | None, *, files: bool = True) -> SourceLook:
     due: list[str] = []
     for path in map(str, appeared):
         facts = view.files.get(path)
-        if facts is None or not facts.unchanged():
+        # A plain transcript takes over from the compressed one its facts describe.
+        if facts is None or facts.physical != path or not facts.unchanged():
             due.append(path)
     if files:
         due.extend(
