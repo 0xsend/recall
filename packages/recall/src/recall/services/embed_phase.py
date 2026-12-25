@@ -35,6 +35,7 @@ from recall.services.enrichment_inputs import (
     admit_targets,
     read_enrichment_session,
     select_pending_targets,
+    selected_predicate,
 )
 
 logger = logging.getLogger("recall.embed_phase")
@@ -1111,6 +1112,21 @@ def commit_prepared_embed_cycle_on(
     )
 
 
+def _stored_context(
+    conn: duckdb.DuckDBPyConnection, message_ids: tuple[str, ...]
+) -> dict[str, tuple]:
+    """Each message's stored context and the keyword text derived from it."""
+    keys, params = selected_predicate("message_id", message_ids)
+    return {
+        row[0]: row[1:]
+        for row in conn.execute(
+            "SELECT message_id, context_text, context_mode, fts_content, fts_thinking "
+            f"FROM message_state WHERE {keys}",
+            params,
+        ).fetchall()
+    }
+
+
 def _commit_prepared_embed_cycle(
     lease: DbLease,
     prepared: PreparedEmbedCycle,
@@ -1140,6 +1156,7 @@ def _commit_prepared_embed_cycle(
             refreshed: list[str] = []
             original_inputs = {entry.message_id: entry for entry in item.inputs}
             context_changed_ids = []
+            stored_context = _stored_context(conn, item.targets.message_ids)
             for message in result.session.messages:
                 before = original_inputs[message.id]
                 if (before.context_text, before.context_mode) != (
@@ -1147,11 +1164,7 @@ def _commit_prepared_embed_cycle(
                     message.context_mode,
                 ):
                     context_changed_ids.append(message.id)
-                existing_row = conn.execute(
-                    "SELECT context_text, context_mode, fts_content, fts_thinking "
-                    "FROM message_state WHERE message_id = ?",
-                    [message.id],
-                ).fetchone()
+                existing_row = stored_context.get(message.id)
                 if existing_row is None:
                     continue
                 fts_content = derive_fts_text(message.context_text, message.content)
