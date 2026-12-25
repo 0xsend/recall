@@ -649,6 +649,22 @@ def _package_version() -> str | None:
         return None
 
 
+def _runtime_config_facts(path: Path) -> tuple[object, ...]:
+    """Everything the runtime refresh reads: while equal, a reload would change nothing."""
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        file_facts = None
+    else:
+        file_facts = (status.st_dev, status.st_ino, status.st_ctime_ns, status.st_size)
+    return (
+        path,
+        file_facts,
+        os.environ.get("RECALL_CONFIG_PATH"),
+        *(os.environ.get(name) for name in _CONTEXT_ENV_VARS),
+    )
+
+
 def _config_with_context_mode(config: AppConfig, mode_value: object | None) -> AppConfig:
     if mode_value is None:
         return config
@@ -1064,6 +1080,7 @@ class RpcServer:
         self._embed_backend: Any = None
         self._embed_lock = threading.Lock()
         self._config_fp = config_fingerprint(self._config)
+        self._runtime_config_facts: tuple[object, ...] | None = None
         self._embed_state: Any = None
         # A deferred outcome means the keyword index sync is still owed:
         # keyword repair retries it, and keyword search is not ready until then.
@@ -1459,6 +1476,9 @@ class RpcServer:
         watch/embed loops must pick up `[embedding.context]` edits without
         moving the running daemon to a different database or socket.
         """
+        facts = _runtime_config_facts(self._config.config_path)
+        if facts == self._runtime_config_facts:
+            return self._config
         loaded = AppConfig.load()
         context_env_present = any(name in os.environ for name in _CONTEXT_ENV_VARS)
         if not context_env_present and (
@@ -1475,7 +1495,8 @@ class RpcServer:
             logger.info("daemon runtime config changed; reloaded embedding context")
             self._config = cfg
             self._config_fp = fp
-        return cfg
+        self._runtime_config_facts = facts
+        return self._config
 
     @measured_async(Stage.USAGE_HARVEST, process_cpu=True)
     async def _harvest_usage_once(
