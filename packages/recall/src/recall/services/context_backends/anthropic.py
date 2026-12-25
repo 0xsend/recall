@@ -150,14 +150,34 @@ def _render_message(message: Message) -> str:
 
 
 def _extract_response_text(response: object) -> str:
+    """Return the model's text, which is empty when the model wrote none.
+
+    The SDK does not validate a 200 answer: a web page arrives as `str` and
+    missing fields as None. Those raise, so the configured fallback applies.
+    """
     content = getattr(response, "content", None)
-    if not content:
-        return ""
+    if not isinstance(content, list):
+        raise _no_message_content(response)
     for block in content:
-        text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+        text = _block_field(block, "text")
         if isinstance(text, str):
             return strip_think_blocks(text)
+    # A model may answer with other blocks only, such as thinking.
+    if any(_block_field(block, "type") in (None, "text") for block in content):
+        raise _no_message_content(response)
     return ""
+
+
+def _block_field(block: object, field: str) -> object:
+    return block.get(field) if isinstance(block, dict) else getattr(block, field, None)
+
+
+def _no_message_content(response: object) -> RuntimeError:
+    # This reaches the log: name only the type, since the answer may be private.
+    return RuntimeError(
+        "llm-remote endpoint answered without message content "
+        f"(got {type(response).__name__}); check [embedding.context].base_url"
+    )
 
 
 def _usage_value(usage: object | None, field: str) -> int:
