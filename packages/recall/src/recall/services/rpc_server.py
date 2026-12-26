@@ -117,6 +117,7 @@ from recall.read_budget import (
     SERVER_READ_BUDGET,
     ReadBudget,
 )
+from recall.services.compact_schedule import CompactCheckSchedule
 from recall.services.connection_owner import ConnectionOwner, ReadToken
 from recall.services.connection_owner import ReadAbandoned as _ReadAbandoned
 from recall.services.live import FreshReadResult
@@ -1234,7 +1235,9 @@ class RpcServer:
         self._database = ConnectionOwner(
             self._jobs, self._recovery_admission.open, self._recovery_admission.resolve_completion
         )
-        self.last_compact_check_at: float | None = None
+        self.compact_checks = CompactCheckSchedule(
+            self._config.compaction.check_interval_hours * 3600
+        )
         # Most recent bloat ratio, cached for `recall daemon status` / CLI health
         # notices. Populated at startup and refreshed on each auto-compact check.
         self._last_bloat_ratio: float | None = None
@@ -6517,17 +6520,20 @@ class RpcServer:
         """Run scheduled auto-compaction checks away from the asyncio thread."""
         from recall.services.daemon import _maybe_run_auto_compact
 
-        interval = self._config.compaction.check_interval_hours * 3600
-        logger.info("auto-compact monitor started, interval=%ds", interval)
+        checks = self.compact_checks
+        logger.info(
+            "auto-compact monitor started, interval=%ds",
+            self._config.compaction.check_interval_hours * 3600,
+        )
         try:
             while not self._shutdown_event.is_set():
-                try:
-                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=interval)
-                    break
-                except TimeoutError:
-                    pass
+                # A check outside this monitor moves the due time as well.
+                checks.changed.clear()
+                await self._wait_for_edge(checks.changed, timeout=checks.monitor_delay())
                 if self._shutdown_event.is_set():
                     break
+                if checks.changed.is_set():
+                    continue
                 try:
                     await _maybe_run_auto_compact(self, self._config)
                 except Exception:

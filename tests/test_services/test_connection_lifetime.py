@@ -171,3 +171,46 @@ def test_owned_reads_preserve_domain_exception_identity_and_validation(tmp_path:
         assert read_failure_marker(tmp_path) is None
     finally:
         asyncio.run(server.stop())
+
+
+def test_completion_diagnosis_interrupts_an_optional_read(tmp_path: Path) -> None:
+    """New reads are refused until the diagnosis runs, so it must not wait for an estimate."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from recall.core.read_cancellation import ReadCancelled, check_read_cancelled
+    from recall.db.connection import connect
+    from recall.db.lease import DbLease
+    from recall.services.connection_owner import ConnectionOwner
+    from recall.services.owned_jobs import DaemonJobs
+
+    server = server_at(tmp_path)
+    jobs = DaemonJobs(lambda error, site, role: None, lambda: None)
+    diagnosed = threading.Event()
+    owner = ConnectionOwner(jobs, lambda: connect(server._config), lambda _failure: diagnosed.set())
+    reading = threading.Event()
+    release = threading.Event()
+    origin = OSError("completion failed")
+
+    def estimate(_lease: DbLease) -> None:
+        reading.set()
+        while not release.wait(0.005):
+            check_read_cancelled()
+
+    def fail_completion(_lease: DbLease) -> None:
+        jobs.completion_failed(origin)
+        raise origin
+
+    token = owner.prepare_read(yield_to_recovery=True)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            read = pool.submit(owner.read, token, "estimate", estimate)
+            assert reading.wait(5)
+            write = pool.submit(owner.run, "completion", fail_completion)
+            assert diagnosed.wait(5), "the diagnosis waited for the optional read"
+            assert write.exception(5) is origin
+            assert isinstance(read.exception(5), ReadCancelled)
+        finally:
+            release.set()
+    owner.close()
+    asyncio.run(server.stop())

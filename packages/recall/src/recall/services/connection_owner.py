@@ -237,7 +237,7 @@ class ConnectionOwner:
             failure = self._jobs.pending_completion
             if failure is not None:
                 try:
-                    with self.exclusive():
+                    with self.exclusive(on_wait=self._interrupt_optional_reads):
                         if (
                             self._jobs.pending_completion is failure
                             and self._resolution_attempted is not failure
