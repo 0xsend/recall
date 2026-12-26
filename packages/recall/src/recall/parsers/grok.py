@@ -40,6 +40,7 @@ from recall.parsers.common import (
     resolve_grok_home,
     summarize_tool_result,
 )
+from recall.parsers.discovery import DirectoryRule
 from recall.parsers.protocol import (
     default_discover,
     default_live_candidates,
@@ -47,6 +48,12 @@ from recall.parsers.protocol import (
 )
 from recall.parsers.revision import parser_revision
 from recall.parsers.skills import derive_skill_name
+
+# Harness directories that hold tool output or compaction state rather than
+# `chat_history.jsonl` transcripts.
+_DIRECTORY_RULE = DirectoryRule(
+    skip_names=frozenset({"terminal", "compaction_checkpoints", "compaction", "web_fetch"})
+)
 
 
 @dataclass
@@ -75,6 +82,10 @@ class GrokParser:
     @property
     def file_pattern(self) -> str:
         return "chat_history.jsonl"
+
+    @property
+    def directory_rule(self) -> DirectoryRule:
+        return _DIRECTORY_RULE
 
     def default_roots(self) -> list[Path]:
         return [resolve_grok_home() / "sessions"]

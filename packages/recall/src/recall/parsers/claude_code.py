@@ -50,6 +50,7 @@ from recall.parsers.common import (
     parse_timestamp,
     resolve_home,
 )
+from recall.parsers.discovery import DirectoryRule
 from recall.parsers.protocol import (
     default_discover,
     default_live_candidates,
@@ -114,6 +115,9 @@ _LOG_RECORD_TYPES = _REQUEST_LOG_RECORD_TYPES | _CALL_LOG_RECORD_TYPES
 # Subagent transcripts live at <project>/<parent sessionId>/subagents/agent-<id>.jsonl
 # beside agent-<id>.meta.json (REQ-PARSE-046).
 _SUBAGENT_DIRECTORY = "subagents"
+# Harness directories that hold tool output, project memory, or raw model-call
+# logs rather than session transcripts.
+_DIRECTORY_RULE = DirectoryRule(skip_names=frozenset({"tool-results", "memory", "model-calls"}))
 _AGENT_FILE_PREFIX = "agent-"
 _TRANSCRIPT_SUFFIX = ".jsonl"
 _AGENT_META_SUFFIX = ".meta.json"
@@ -264,6 +268,10 @@ class ClaudeCodeParser:
     @property
     def file_pattern(self) -> str:
         return "*.jsonl"
+
+    @property
+    def directory_rule(self) -> DirectoryRule:
+        return _DIRECTORY_RULE
 
     def default_roots(self) -> list[Path]:
         return [resolve_home() / ".claude/projects"]

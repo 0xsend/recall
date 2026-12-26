@@ -41,6 +41,7 @@ from recall.parsers.common import (
     parse_timestamp,
     resolve_home,
 )
+from recall.parsers.discovery import DirectoryRule
 from recall.parsers.protocol import (
     default_discover,
     default_live_candidates,
@@ -51,6 +52,14 @@ from recall.parsers.skills import derive_skill_name
 
 _USER_REQUEST_RE = re.compile(r"(?:^|\n)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _SYSTEM_MESSAGE_RE = re.compile(r"(?:^|\n)<SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>", re.DOTALL)
+# Directly inside `.system_generated`, enter only `logs`: this is the one place
+# across all parsers where unknown sibling folder names are skipped (covering
+# `steps/<n>/`, `messages/`, etc.). `chunks` is ignored per REQ-PARSE-042;
+# `scratch` and `.user_uploaded` hold non-transcript artifacts.
+_DIRECTORY_RULE = DirectoryRule(
+    skip_names=frozenset({"chunks", "scratch", ".user_uploaded"}),
+    only_in_parent=((".system_generated", frozenset({"logs"})),),
+)
 
 
 @dataclass
@@ -95,6 +104,10 @@ class AntigravityCliParser:
     @property
     def file_pattern(self) -> str:
         return "transcript_full.jsonl"
+
+    @property
+    def directory_rule(self) -> DirectoryRule:
+        return _DIRECTORY_RULE
 
     def default_roots(self) -> list[Path]:
         return [resolve_home() / ".gemini" / "antigravity-cli" / "brain"]
