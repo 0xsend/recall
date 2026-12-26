@@ -19,8 +19,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
+from recall.services.diagnostics import CPU_DIAGNOSTICS_NAME, CpuSpansSample
 from recall.services.diagnostics import Sample as DaemonSample
 
 from .evidence import JobIncomplete
@@ -48,6 +49,18 @@ class Span:
         return self.end - self.start
 
 
+def _parse_span(item) -> Span:
+    return Span(
+        item.id,
+        str(item.stage),
+        item.start,
+        item.end,
+        item.outcome,
+        item.process_cpu_seconds,
+        item.label,
+    )
+
+
 @dataclass(frozen=True)
 class Sample:
     """One diagnostics line of the owned daemon."""
@@ -65,47 +78,42 @@ class Sample:
     output_failures: int = 0
     cpu_spans: tuple[Span, ...] = ()
     dropped_cpu_spans: int = 0
+    started_at: float = 0.0
 
     @classmethod
     def parse(cls, line: Mapping[str, object]) -> Sample:
         sample = DaemonSample.model_validate(line)
         telemetry = sample.telemetry
 
-        def span(item) -> Span:
-            return Span(
-                item.id,
-                str(item.stage),
-                item.start,
-                item.end,
-                item.outcome,
-                item.process_cpu_seconds,
-                item.label,
-            )
-
         return cls(
             timestamp=sample.timestamp,
             monotonic=sample.monotonic,
             stages={str(stage): asdict(aggregate) for stage, aggregate in telemetry.stages.items()},
             counters={str(counter): value for counter, value in telemetry.counters.items()},
-            spans=tuple(span(item) for item in telemetry.spans),
+            spans=tuple(_parse_span(item) for item in telemetry.spans),
             slowest=tuple(
-                span(item) for items in telemetry.slowest_spans.values() for item in items
+                _parse_span(item) for items in telemetry.slowest_spans.values() for item in items
             ),
             dropped_spans=telemetry.dropped_spans,
             active=tuple((str(item.stage), item.start) for item in telemetry.active),
             dropped_active=telemetry.dropped_active,
             sampling_cpu_seconds=sample.sampling_cpu_seconds,
             output_failures=sample.output_failures,
-            cpu_spans=tuple(span(item) for item in telemetry.cpu_spans),
+            cpu_spans=tuple(_parse_span(item) for item in telemetry.cpu_spans),
             dropped_cpu_spans=telemetry.dropped_cpu_spans,
+            started_at=sample.started_at,
         )
 
 
 def read_samples(root: Directory, pid: int) -> list[Sample]:
     """Every sample the daemon `pid` wrote into the held run directory, oldest first."""
     names = [f"{DIAGNOSTICS_NAME}.{index}" for index in range(DIAGNOSTICS_BACKUPS, 0, -1)]
+    cpu_names = [f"{CPU_DIAGNOSTICS_NAME}.{index}" for index in range(DIAGNOSTICS_BACKUPS, 0, -1)]
     samples: list[Sample] = []
     total = 0
+    # Read diagnostics.jsonl before diagnostics-cpu.jsonl: the daemon appends the
+    # sidecar line before the main line, so reading in reverse order guarantees any
+    # main record observed here already has its matching sidecar line on disk.
     for name in [*names, DIAGNOSTICS_NAME]:
         file = root.open_present_file(ARGUMENT, name)
         if file is None:
@@ -127,6 +135,37 @@ def read_samples(root: Directory, pid: int) -> list[Sample]:
                 raise JobIncomplete(
                     "diagnostics", f"invalid diagnostic record in {name}: {error}"
                 ) from error
+    cpu_by_key: dict[tuple[float, float], tuple[Span, ...]] = {}
+    for name in [*cpu_names, CPU_DIAGNOSTICS_NAME]:
+        file = root.open_present_file(ARGUMENT, name)
+        if file is None:
+            continue
+        with file:
+            size = file.status.st_size
+            total += size
+            if total > DIAGNOSTICS_BYTES_MAX:
+                raise OSError(f"diagnostics exceed {DIAGNOSTICS_BYTES_MAX} bytes")
+            data = file.head(size)
+        for raw in data.split(b"\n")[:-1]:
+            try:
+                line = json.loads(raw)
+                if line.get("pid") == pid:
+                    parsed = CpuSpansSample.model_validate(line)
+                    cpu_by_key[(parsed.started_at, parsed.monotonic)] = tuple(
+                        _parse_span(item) for item in parsed.cpu_spans
+                    )
+            except (ValueError, AttributeError) as error:
+                raise JobIncomplete(
+                    "diagnostics", f"invalid diagnostic record in {name}: {error}"
+                ) from error
+    if cpu_by_key:
+        samples = [
+            replace(sample, cpu_spans=sidecar)
+            if not sample.cpu_spans
+            and (sidecar := cpu_by_key.get((sample.started_at, sample.monotonic)))
+            else sample
+            for sample in samples
+        ]
     samples.sort(key=lambda sample: sample.monotonic)
     return samples
 
