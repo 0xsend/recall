@@ -37,6 +37,7 @@ from recall.cli.utils import (
     parse_flush_incomplete_notice,
     render_flush_incomplete_notice,
     search_again_advice,
+    search_session_note,
     with_fleet_host,
 )
 from recall.core.config import AppConfig
@@ -591,8 +592,19 @@ def command(
         fleet_coverage: FleetCoverage | None = None
         flush_incomplete_emitted = False
 
+        session_unreadable: bool | None = None
+        scoped_flush: dict[str, Any] | None = None
+
         def on_search_notification(method: str, payload: dict[str, Any]) -> None:
-            nonlocal flush_incomplete_emitted
+            nonlocal flush_incomplete_emitted, scoped_flush, session_unreadable
+            if session is not None:
+                # Prefer the file observation to a pending-write warning.
+                if method == "_search_session" and isinstance(payload.get("unreadable"), bool):
+                    session_unreadable = payload["unreadable"]
+                    return
+                if method == "flush_incomplete":
+                    scoped_flush = payload
+                    return
             if _render_search_progress(
                 method,
                 payload,
@@ -686,6 +698,17 @@ def command(
             output_format=output_format,
         )
         raise typer.Exit(code=2) from None
+
+    if session is not None and session_unreadable is not None:
+        typer.echo(
+            search_session_note(session, unreadable=session_unreadable, has_matches=bool(results)),
+            err=True,
+        )
+        flush_incomplete_emitted = True
+    elif scoped_flush is not None:
+        flush_incomplete_emitted = _render_search_progress(
+            "flush_incomplete", scoped_flush, session=session
+        )
 
     # One daemon_status read serves both stderr consumers below: the
     # zero-result coverage clause (REQ-CLI-019) and the health notice

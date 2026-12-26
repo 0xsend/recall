@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -2330,5 +2331,35 @@ def test_live_does_not_count_a_session_saved_while_it_reads(
         answer = await lane.server._handle_live({"all": True}, client.as_connection())
         behind = [row for row in answer["sessions"] if not row.freshness.current]
         assert _waiting(client) == [len(behind)] == [1]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["missing", "unreadable", "locked", "unlocked"])
+def test_scoped_search_checks_the_file_even_without_a_watch_event(lane: Lane, change: str) -> None:
+    path = lane.watched
+    scope = {"session": WATCHED_SESSION}
+
+    async def scenario() -> None:
+        assert await _search_scope(lane, "suite", scope) == (True, [])
+        if change == "missing":
+            path.unlink()
+        elif change == "unreadable":
+            path.chmod(0)
+        else:
+            lane.append(path, "unseen", uuid="unseen")
+            if change == "locked":
+                path.parent.chmod(0)
+        try:
+            if change in ("unreadable", "locked") and os.access(path, os.R_OK):
+                pytest.skip("process can read mode 000")
+            expected = [("_search_session", {"unreadable": change != "unlocked"})]
+            assert await _search_scope(lane, "unseen", scope) == (False, expected)
+            assert await _search_scope(lane, "suite", scope) == (True, expected)
+            assert await _search_scope(lane, "unseen", {}) == (False, [])
+        finally:
+            path.parent.chmod(0o755)
+            if path.exists():
+                path.chmod(0o644)
 
     asyncio.run(scenario())

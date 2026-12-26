@@ -33,6 +33,7 @@ from recall.db.lease import DbLease
 from recall.db.ownership import standalone_read_lease
 from recall.db.read_snapshot import SCHEMA_MISMATCH_ERRORS
 from recall.services.fts_sidecar_reconcile import iter_tool_call_inputs_bounded
+from recall.services.live import Freshness, catalog_progress_for_session, derive_freshness
 from recall.services.session_ids import resolve_session_identifier
 
 logger = logging.getLogger("recall.search")
@@ -168,6 +169,7 @@ def search_on(
     embed_backend_factory: Callable[[], EmbeddingBackend] | None = None,
     query_embedding: list[float] | None = None,
     keyword_access: KeywordAccess = _COMPAT_KEYWORD_ACCESS,
+    on_freshness: Callable[[Freshness], None] | None = None,
 ) -> list[SearchResult]:
     return lease.call(
         "search:search",
@@ -190,6 +192,7 @@ def search_on(
             embed_backend_factory=embed_backend_factory,
             query_embedding=query_embedding,
             keyword_access=keyword_access,
+            on_freshness=on_freshness,
         ),
     )
 
@@ -214,6 +217,7 @@ def _search(
     embed_backend_factory: Callable[[], EmbeddingBackend] | None = None,
     query_embedding: list[float] | None = None,
     keyword_access: KeywordAccess = _COMPAT_KEYWORD_ACCESS,
+    on_freshness: Callable[[Freshness], None] | None = None,
 ) -> list[SearchResult]:
     if tool is not None and roles:
         raise ValueError("--role cannot be combined with --tool")
@@ -222,12 +226,24 @@ def _search(
     if since is not None:
         since = to_naive_utc(since)
     if session is not None:
-        session = resolve_session_identifier(
+        identity = resolve_session_identifier(
             conn,
             session,
             source=source.value if source is not None else None,
             host=host,
-        ).id
+        )
+        session = identity.id
+        if on_freshness is not None:
+            # Read the boundary before searching. A later commit cannot vouch
+            # for the results of an earlier scan.
+            progress = catalog_progress_for_session(
+                conn, session_id=session, source_path=identity.source_path
+            )
+            on_freshness(
+                derive_freshness(
+                    identity.source_path, indexed_mtime=None, indexed_size=None, catalog=progress
+                )
+            )
     if tool:
         return _finalize_results(
             lease,

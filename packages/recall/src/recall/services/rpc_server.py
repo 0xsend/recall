@@ -120,7 +120,7 @@ from recall.read_budget import (
 )
 from recall.services.connection_owner import ConnectionOwner, ReadToken
 from recall.services.connection_owner import ReadAbandoned as _ReadAbandoned
-from recall.services.live import FreshReadResult
+from recall.services.live import Freshness, FreshReadResult
 from recall.services.live_events import SessionIndexedNotifier
 from recall.services.migration_backup import UnqualifiedMigrationBackupError
 from recall.services.owned_jobs import DaemonJobs, JobLane, ObservedFailure, WorkNotAdmitted
@@ -3275,6 +3275,12 @@ class RpcServer:
                 logger.warning("automatic search using keyword: %s", err)
                 effective_mode = SearchMode.KEYWORD
 
+        freshness: Freshness | None = None
+
+        def remember_freshness(value: Freshness) -> None:
+            nonlocal freshness
+            freshness = value
+
         def _do_search(lease: DbLease) -> Any:
             return search_on(
                 lease,
@@ -3292,6 +3298,7 @@ class RpcServer:
                 config=self._config,
                 query_embedding=query_embedding,
                 keyword_access=DAEMON_KEYWORD_ACCESS,
+                on_freshness=remember_freshness if client is not None else None,
             )
 
         async def notify(payload: SearchWaiting | SearchReleased, until: float) -> None:
@@ -3402,6 +3409,12 @@ class RpcServer:
             raise RpcError(code=APP_LOCKED, message=str(err), data=details) from err
         if effective_mode is not SearchMode.VECTOR:
             self._record_keyword_read_success(read_started_at)
+        if client is not None and freshness is not None and not freshness.current:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await client.send_notification(
+                        "_search_session", {"unreadable": freshness.file_size is None}
+                    )
         return result
 
     def _record_keyword_read_failure(self, failure: KeywordIndexFailure) -> None:

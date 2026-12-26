@@ -129,6 +129,22 @@ def search_again_advice(
     return f"{again} to include them."
 
 
+def search_session_note(session: str, *, unreadable: bool, has_matches: bool) -> str:
+    """Explain why searching the stored transcript may miss lines."""
+    if unreadable:
+        reason = "recall could not read the transcript file."
+        advice = "Check that the file exists and is readable."
+    else:
+        reason = "the stored copy may be behind the transcript file."
+        advice = (
+            f"Run `recall show {session} --fresh`."
+            if has_matches
+            else f"To check for missing lines, {search_again_advice(session=session)}"
+        )
+    scope = "" if has_matches else " No matches in the stored copy."
+    return f"note: {reason}{scope} {advice}"
+
+
 def format_flush_incomplete_notice(
     waiting_sessions: int,
     *,
