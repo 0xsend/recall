@@ -379,6 +379,49 @@ def test_a_capture_under_an_unreadable_folder_does_not_walk_the_source(
         tree.observe(locked / "hidden.jsonl")
 
 
+def _delete_folder(tree: Tree) -> None:
+    tree.first.unlink()
+    tree.second.unlink()
+    tree.project.rmdir()
+
+
+def _folder_becomes_a_file(tree: Tree) -> None:
+    _delete_folder(tree)
+    tree.project.write_text("", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [
+        _delete,
+        _delete_folder,
+        _folder_becomes_a_file,
+        pytest.param(lambda tree: tree.project.chmod(0), marks=needs_permissions, id="_lock"),
+    ],
+)
+def test_a_capture_of_a_transcript_that_cannot_be_reached_does_not_walk_the_source(
+    walked: Tree, monkeypatch: pytest.MonkeyPatch, leave: Callable[[Tree], None]
+) -> None:
+    """It is tried every second while its last write is recent, and no walk would find it."""
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery.DiscoveryScope, "build", lambda *_a, **_k: pytest.fail("walked"))
+        leave(walked)
+        try:
+            with pytest.raises(OSError):
+                walked.observe(walked.first)
+        finally:
+            if walked.project.is_dir():
+                walked.project.chmod(0o700)
+
+
+def test_a_capture_in_a_folder_that_just_appeared_finds_it(walked: Tree) -> None:
+    appeared = _write(walked.project.parent / "added" / "new.jsonl")
+
+    walked.observe(appeared)
+
+    assert str(appeared) in walked.catalog.present_transcripts()["claude_code"]
+
+
 @needs_permissions
 def test_another_scan_of_a_root_with_an_unreadable_folder_leaves_no_view(
     tree: Tree, locked: Path

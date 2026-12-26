@@ -920,6 +920,15 @@ def minimal_roots(paths: set[Path]) -> tuple[Path, ...]:
     )
 
 
+def _leads_to_a_file(path: Path) -> bool:
+    """Whether `path` can be resolved at all, whichever scope is asked for it."""
+    try:
+        transcript_identity(path)
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
 def renew_scope(scope: DiscoveryScope) -> None:
     """Serve a source-wide scope whose every directory was just checked."""
     assert scope.source_wide and scope.accounted
@@ -934,8 +943,9 @@ def renew_scope(scope: DiscoveryScope) -> None:
 def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> DiscoveryScope:
     """Reuse bounded topology between inventories; revalidate the selected route on capture.
 
-    A new directory or changed route triggers a fresh scope. Notifications remain
-    hints; every periodic inventory independently rebuilds complete membership.
+    A new directory or changed route triggers a fresh scope, unless `path` leads to
+    no file: no scope could locate it. Notifications remain hints; every periodic
+    inventory independently rebuilds complete membership.
     """
     roots = parser.default_roots() if parser.roots is None else parser.roots
     source = str(getattr(parser.source, "value", parser.source))
@@ -953,6 +963,8 @@ def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> Disco
         try:
             scope.locate(path)
         except (OSError, RuntimeError):
+            if not _leads_to_a_file(path):
+                return scope
             hidden_by = scope.unreadable_above(path)
             if hidden_by is not None and not _can_be_read(hidden_by):
                 # Another walk would stop at the same folder.
