@@ -643,6 +643,14 @@ def capture_source_observation(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _CommitWindow:
+    first: float
+    latest: float
+    fingerprint: object
+    immediate: bool
+
+
 class Coalescer:
     """Injected-clock quiet/max debounce without resetting a source's durable age."""
 
@@ -658,7 +666,7 @@ class Coalescer:
         self._clock = clock
         self._quiet_seconds = min(quiet_seconds, QUIET_SECONDS)
         self._max_seconds = min(max_seconds, COALESCE_SECONDS)
-        self._marks: dict[str, tuple[float, float, object]] = {}
+        self._marks: dict[str, _CommitWindow] = {}
 
     @property
     def enabled(self) -> bool:
@@ -676,7 +684,9 @@ class Coalescer:
         if not self.enabled:
             self._marks.clear()
 
-    def mark(self, source_path: str, *, fingerprint: object = None) -> bool:
+    def mark(
+        self, source_path: str, *, fingerprint: object = None, immediate: bool = False
+    ) -> bool:
         if not self.enabled:
             return True
         if len(self._marks) >= NOTIFICATION_LIMIT and source_path not in self._marks:
@@ -684,13 +694,19 @@ class Coalescer:
         now = self._clock()
         existing = self._marks.get(source_path)
         if existing is None:
-            self._marks[source_path] = (now, now, fingerprint)
-            return True
-        first, _latest, prev_fingerprint = existing
-        if fingerprint is not None and fingerprint == prev_fingerprint:
-            return True
-        self._marks[source_path] = (first, now, fingerprint)
+            self._marks[source_path] = _CommitWindow(now, now, fingerprint, immediate)
+        elif immediate or fingerprint is None or fingerprint != existing.fingerprint:
+            # An active poll can see a second write before the first raw turn.
+            # It must not take eligibility away from a resumed session.
+            self._marks[source_path] = _CommitWindow(
+                existing.first, now, fingerprint, immediate or existing.immediate
+            )
         return True
+
+    def _deadline(self, mark: _CommitWindow) -> float:
+        if mark.immediate:
+            return mark.first
+        return min(mark.first + self._max_seconds, mark.latest + self._quiet_seconds)
 
     def is_held(self, source_path: str) -> bool:
         return source_path in self._marks
@@ -699,8 +715,7 @@ class Coalescer:
         mark = self._marks.get(source_path)
         if mark is None:
             return None
-        first, latest, _ = mark
-        return min(first + self._max_seconds, latest + self._quiet_seconds)
+        return self._deadline(mark)
 
     def ready(self, source_path: str) -> bool:
         due = self.ready_at(source_path)
@@ -711,28 +726,23 @@ class Coalescer:
         now = self._clock()
         return tuple(
             key
-            for key, (first, latest, _) in self._marks.items()
-            if key not in bypass
-            and now < min(first + self._max_seconds, latest + self._quiet_seconds)
+            for key, mark in self._marks.items()
+            if key not in bypass and now < self._deadline(mark)
         )
 
     def next_ready_at(self, *, bypass: Collection[str] = ()) -> float | None:
         """Earliest monotonic time at which a held key becomes ready, or None."""
-        deadlines = [
-            min(first + self._max_seconds, latest + self._quiet_seconds)
-            for key, (first, latest, _) in self._marks.items()
-            if key not in bypass
-        ]
+        deadlines = [self._deadline(mark) for key, mark in self._marks.items() if key not in bypass]
         return min(deadlines) if deadlines else None
 
     def flush(self, keys: Iterable[str] | None = None) -> tuple[str, ...]:
         """Release held keys most-recently-written first; return the keys that were held."""
         if keys is None:
-            ordered = sorted(self._marks, key=lambda key: self._marks[key][1], reverse=True)
+            ordered = sorted(self._marks, key=lambda key: self._marks[key].latest, reverse=True)
             self._marks.clear()
             return tuple(ordered)
         present = [key for key in dict.fromkeys(keys) if key in self._marks]
-        present.sort(key=lambda key: self._marks[key][1], reverse=True)
+        present.sort(key=lambda key: self._marks[key].latest, reverse=True)
         for key in present:
             self._marks.pop(key)
         return tuple(present)
@@ -740,9 +750,9 @@ class Coalescer:
     def ordered_keys(self, keys: Iterable[str] | None = None) -> tuple[str, ...]:
         """Return held keys ordered most-recently-written first without releasing them."""
         if keys is None:
-            return tuple(sorted(self._marks, key=lambda key: self._marks[key][1], reverse=True))
+            return tuple(sorted(self._marks, key=lambda key: self._marks[key].latest, reverse=True))
         present = [key for key in dict.fromkeys(keys) if key in self._marks]
-        present.sort(key=lambda key: self._marks[key][1], reverse=True)
+        present.sort(key=lambda key: self._marks[key].latest, reverse=True)
         return tuple(present)
 
     def consume(self, source_path: str) -> None:
