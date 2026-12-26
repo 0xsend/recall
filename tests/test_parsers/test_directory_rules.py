@@ -17,7 +17,6 @@ from recall.parsers.discovery import (
     DirectoryRule,
     DiscoveryScope,
     WalkRequired,
-    directory_rule_for,
 )
 from recall.parsers.protocol import SessionParser
 
@@ -190,10 +189,11 @@ def test_directory_rule_matches_base_outside_named_skipped_folders(
     assert {p: parser.sidecar_paths(p) for p in actual_files} == {
         p: parser.sidecar_paths(p) for p in base_files - expected_skipped
     }
-    # No parser's own rule skips any entered directory.
-    rule = directory_rule_for(parser)
+    # Every entered relative directory was entered by the walk.
     for rel in _ENTERED_RELATIVE_DIRS[parser.source]:
-        assert rule.enters_path(root.name, rel), f"{parser.source.value} skipped {rel}"
+        assert root.joinpath(*rel).resolve() in actual_scope.directories, (
+            f"{parser.source.value} skipped {rel}"
+        )
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod 000")

@@ -100,15 +100,6 @@ class DirectoryRule:
                 return child_name in allowed
         return True
 
-    def enters_path(self, root_name: str, relative_parts: tuple[str, ...]) -> bool:
-        """Whether a relative directory path from a root is entered by this rule."""
-        parent = root_name
-        for child in relative_parts:
-            if not self.enters(parent, child):
-                return False
-            parent = child
-        return True
-
 
 ALL_DIRECTORIES = DirectoryRule()
 
