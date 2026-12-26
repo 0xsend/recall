@@ -28,8 +28,10 @@ from recall.cli.fleet_help import FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
 from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import DaemonBusyError, DaemonUnreachableError, rpc_call_or_error
 from recall.cli.utils import (
+    FlushIncompleteNotice,
     format_datetime,
-    render_flush_incomplete_notice,
+    format_live_flush_incomplete_notice,
+    parse_flush_incomplete_notice,
     source_unreadable_note,
     stale_after_fresh_note,
     with_fleet_host,
@@ -220,14 +222,20 @@ def command(
 
             # A distinct method fails closed on daemons that ignore unknown filters.
             method = "recall.live" if session is None else "recall.live_by_session"
+            flush_incomplete: FlushIncompleteNotice | None = None
+
+            def on_live_notification(notif_method: str, notif_payload: dict[str, Any]) -> None:
+                nonlocal flush_incomplete
+                parsed = parse_flush_incomplete_notice(notif_method, notif_payload)
+                if parsed is not None:
+                    flush_incomplete = parsed
+
             result = cast(
                 dict[str, Any],
                 rpc_call_or_error(
                     method,
                     rpc_params,
-                    on_notification=lambda m, p: render_flush_incomplete_notice(
-                        m, p, action="live"
-                    ),
+                    on_notification=on_live_notification,
                 ),
             )
             sessions = cast(list[dict[str, Any]], result.get("sessions", []))
@@ -237,6 +245,21 @@ def command(
                 note = stale_after_fresh_note(sessions)
                 if note is not None:
                     typer.echo(note, err=True)
+            elif flush_incomplete is not None:
+                shown_lag = sum(
+                    1
+                    for row in sessions
+                    if source_unreadable_note(row) is None
+                    and not (row.get("freshness") or {}).get("current", False)
+                )
+                typer.echo(
+                    format_live_flush_incomplete_notice(
+                        shown_lag=shown_lag,
+                        waiting_sessions=flush_incomplete.waiting_sessions,
+                        window_seconds=flush_incomplete.window_seconds,
+                    ),
+                    err=True,
+                )
 
         if result.get("next_cursor"):
             typer.echo(

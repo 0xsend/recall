@@ -95,7 +95,14 @@ def _normalize_search_snippets(
     return normalized
 
 
-def _render_search_progress(method: str, payload: dict[str, Any]) -> bool:
+def _render_search_progress(
+    method: str,
+    payload: dict[str, Any],
+    *,
+    project: str | None = None,
+    source: str | None = None,
+    session: str | None = None,
+) -> bool:
     """Keep advisory search state on stderr, including for structured callers.
 
     Returns True when a `flush_incomplete` notice was emitted.
@@ -103,7 +110,14 @@ def _render_search_progress(method: str, payload: dict[str, Any]) -> bool:
     if method == "flush_incomplete":
         if parse_flush_incomplete_notice(method, payload) is None:
             return False
-        render_flush_incomplete_notice(method, payload, action="search")
+        render_flush_incomplete_notice(
+            method,
+            payload,
+            action="search",
+            project=project,
+            source=source,
+            session=session,
+        )
         return True
     if method != "search_progress":
         return False
@@ -241,6 +255,70 @@ def _keyword_search_state(reconciliation: Mapping[str, object]) -> KeywordSearch
     return None
 
 
+def _source_has_pending_coverage(
+    reconciliation: Mapping[str, object] | None,
+    source: str,
+) -> bool | None:
+    """Return whether coverage shows pending work for `source`, or None if unknown."""
+    if not isinstance(reconciliation, Mapping):
+        return None
+    coverage = reconciliation.get("coverage")
+    if not isinstance(coverage, list):
+        return None
+    matched_any = False
+    for row in coverage:
+        if not isinstance(row, Mapping) or row.get("source") != source:
+            continue
+        matched_any = True
+        pending = row.get("pending")
+        if isinstance(pending, int) and not isinstance(pending, bool) and pending > 0:
+            return True
+    return False if matched_any else None
+
+
+def _scoped_recent_writes_note(
+    *,
+    reconciliation: Mapping[str, object] | None,
+    project: str | None,
+    source: str | None,
+    session: str | None,
+) -> str | None:
+    """Return the unified recent-writes note when it can apply to the requested scope."""
+    scoped = project is not None or source is not None or session is not None
+    if not scoped:
+        return (
+            "note: active sessions have recent lines not searchable yet; "
+            "run the search again to include them."
+        )
+    # In watch mode the daemon looks for this scope's recent writes before the
+    # read and sends `flush_incomplete` for any it could not save or place, so
+    # its absence means none are missing. Pending coverage alone is backlog.
+    if isinstance(reconciliation, Mapping) and reconciliation.get("runtime_mode") == "watch":
+        return None
+    if session is not None:
+        return (
+            "note: active sessions have recent lines not searchable yet "
+            f"(whether session {session} is affected is not known); "
+            f"run the search again, or run `recall show {session} --fresh`."
+        )
+    if project is not None:
+        return (
+            "note: active sessions have recent lines not searchable yet "
+            f"(whether project {project} is affected is not known); "
+            "run the search again to include them."
+        )
+    assert source is not None
+    if _source_has_pending_coverage(reconciliation, source) is False:
+        return None
+    return (
+        f"note: {source} sessions have recent lines not searchable yet; "
+        "run the search again to include them."
+    )
+
+
+_UNSET_RECENT_WRITES = object()
+
+
 def _emit_search_guidance(
     results: list[dict],
     *,
@@ -253,6 +331,8 @@ def _emit_search_guidance(
     coverage_note: str | None = None,
     keyword_state: KeywordSearchState | None = None,
     flush_incomplete_emitted: bool = False,
+    recent_writes_note: str | object | None = _UNSET_RECENT_WRITES,
+    vector_search_off: bool = False,
     probe: ToolProbe = NO_PROBE,
 ) -> None:
     """Emit human guidance about search matches and coverage to stderr.
@@ -282,17 +362,27 @@ def _emit_search_guidance(
 
     recent_writes_noted = flush_incomplete_emitted
     if not flush_incomplete_emitted and keyword_state is KeywordSearchState.RECENT_WRITES:
-        emit_guidance(
-            "note: active sessions may be missing their latest messages; "
-            "recent writes are still being indexed. "
-            "Run the search again, or run `recall show SESSION --fresh` for one session."
-        )
-        recent_writes_noted = True
+        if recent_writes_note is _UNSET_RECENT_WRITES:
+            note: str | None = (
+                "note: active sessions have recent lines not searchable yet; "
+                "run the search again to include them."
+            )
+        else:
+            note = recent_writes_note if isinstance(recent_writes_note, str) else None
+        if note is not None:
+            emit_guidance(note)
+            recent_writes_noted = True
     elif flush_incomplete_emitted and not results and coverage_note:
         typer.echo(coverage_note, err=True)
 
     if not results:
         if recent_writes_noted:
+            return
+        if mode == "vector" and vector_search_off and not tool:
+            emit_guidance(
+                "note: meaning-based search (--mode vector) is off because embeddings "
+                "are disabled and no vectors are stored; try --mode keyword."
+            )
             return
         if tool:
             reprobe_total = probe.total if isinstance(probe, CountedProbe) else None
@@ -506,7 +596,13 @@ def command(
 
         def on_search_notification(method: str, payload: dict[str, Any]) -> None:
             nonlocal flush_incomplete_emitted
-            if _render_search_progress(method, payload):
+            if _render_search_progress(
+                method,
+                payload,
+                project=filters.project,
+                source=source,
+                session=session,
+            ):
                 flush_incomplete_emitted = True
 
         if fleet:
@@ -609,6 +705,16 @@ def command(
         if not fleet and uses_keyword and isinstance(reconciliation, dict)
         else None
     )
+    recent_writes_note = (
+        _scoped_recent_writes_note(
+            reconciliation=reconciliation if isinstance(reconciliation, dict) else None,
+            project=filters.project,
+            source=source,
+            session=session,
+        )
+        if not flush_incomplete_emitted and keyword_state is KeywordSearchState.RECENT_WRITES
+        else None
+    )
     # REQ-CLI-018/019: stderr guidance for empty or semantic-only results, in
     # every output mode (runs before the structured early-return below).
     probe = _acquire_tool_probe(
@@ -625,9 +731,17 @@ def command(
         limit=limit,
         keyword_index_unready=(
             keyword_state is KeywordSearchState.UNREADY
-            or keyword_state is KeywordSearchState.RECENT_WRITES
+            or recent_writes_note is not None
             or flush_incomplete_emitted
         ),
+    )
+    vector_search_off = (
+        not fleet
+        and mode == "vector"
+        and not tool
+        and status is not None
+        and status.get("embed_phase_enabled") is False
+        and not status.get("embed_model_loaded")
     )
     _emit_search_guidance(
         results,
@@ -640,6 +754,8 @@ def command(
         coverage_note=coverage_note,
         keyword_state=keyword_state,
         flush_incomplete_emitted=flush_incomplete_emitted,
+        recent_writes_note=recent_writes_note,
+        vector_search_off=vector_search_off,
         probe=probe,
     )
 

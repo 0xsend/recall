@@ -128,12 +128,12 @@ def test_empty_tool_search_guidance_does_not_render_probe_progress(monkeypatch, 
     [
         (
             1,
-            "Warning: 1 session has lines from the last 10 seconds that are not searchable yet; "
+            "note: 1 session has recent lines (from the last 10s) not searchable yet; "
             "run the search again to include them.",
         ),
         (
             3,
-            "Warning: 3 sessions have lines from the last 10 seconds that are not searchable yet; "
+            "note: 3 sessions have recent lines (from the last 10s) not searchable yet; "
             "run the search again to include them.",
         ),
     ],
@@ -183,10 +183,10 @@ def test_search_flush_incomplete_deduplicates_recent_writes_and_omits_no_hit_adv
     result = CliRunner().invoke(app, ["search", "needle", "--format", "text"])
     assert result.exit_code == 0
     assert (
-        "Warning: 2 sessions have lines from the last 10 seconds that are not searchable yet; "
+        "note: 2 sessions have recent lines (from the last 10s) not searchable yet; "
         "run the search again to include them."
     ) in result.stderr
-    assert "active sessions may be missing" not in result.stderr
+    assert "active sessions have recent lines" not in result.stderr
     assert "no matches for" not in result.stderr
     assert "Widen the query" not in result.stderr
 
@@ -221,15 +221,122 @@ def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
     show_res = CliRunner().invoke(app, ["show", "s1", "--json"])
     assert show_res.exit_code == 0
     assert (
-        "Warning: 1 session has lines from the last 10 seconds that are not saved yet; "
-        "run show again to include them."
+        "note: 1 session has recent lines (from the last 10s) not saved yet; "
+        "run `recall show --fresh` to catch up."
     ) in show_res.stderr
     assert json.loads(show_res.stdout)["freshness"]["current"] is False
 
     live_res = CliRunner().invoke(app, ["live", "--json"])
     assert live_res.exit_code == 0
     assert (
-        "Warning: 2 sessions have lines from the last 10 seconds that are not saved yet; "
-        "run live again to include them."
+        "note: 2 sessions outside this page have recent lines (from the last 10s) not saved yet; "
+        "run `recall live --fresh` to catch up."
     ) in live_res.stderr
     assert json.loads(live_res.stdout)["coverage"]["complete"] is True
+
+
+def test_scoped_search_flush_incomplete_names_scope_and_unknown_sessions(monkeypatch) -> None:
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+
+    def run(args: list[str], payload: dict[str, int]) -> str:
+        def call(_method, _params, *, on_notification):
+            on_notification("flush_incomplete", payload)
+            return []
+
+        monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+        res = CliRunner().invoke(app, ["search", "needle", *args, "--format", "text"])
+        assert res.exit_code == 0
+        return res.stderr
+
+    assert (
+        run(["--project", "alpha"], {"waiting_sessions": 2, "window_seconds": 10})
+        == "note: 2 sessions in project alpha have recent lines (from the last 10s) "
+        "not searchable yet; run the search again to include them.\n"
+    )
+    assert (
+        run(
+            ["--project", "alpha"],
+            {"waiting_sessions": 2, "window_seconds": 10, "unknown_scope_sessions": 2},
+        )
+        == "note: 2 new sessions (project not yet known) have recent lines (from the last 10s) "
+        "not searchable yet; run the search again to include them.\n"
+    )
+    assert (
+        run(
+            ["--project", "alpha"],
+            {"waiting_sessions": 3, "window_seconds": 10, "unknown_scope_sessions": 2},
+        )
+        == "note: 1 session in project alpha and 2 new sessions (project not yet known) "
+        "have recent lines (from the last 10s) not searchable yet; "
+        "run the search again to include them.\n"
+    )
+    assert (
+        run(["--source", "codex"], {"waiting_sessions": 1, "window_seconds": 10})
+        == "note: 1 codex session has recent lines (from the last 10s) not searchable yet; "
+        "run the search again to include them.\n"
+    )
+    assert (
+        run(["--session", "s1"], {"waiting_sessions": 1, "window_seconds": 10})
+        == "note: session s1 has recent lines (from the last 10s) not searchable yet; "
+        "run the search again, or run `recall show s1 --fresh`.\n"
+    )
+    assert (
+        run(
+            ["--session", "s1"],
+            {"waiting_sessions": 2, "window_seconds": 10, "unknown_scope_sessions": 2},
+        )
+        == "note: 2 sessions have recent lines (from the last 10s) not searchable yet "
+        "(session s1 is not indexed yet, so it may be among them); "
+        "run the search again to include them.\n"
+    )
+
+
+def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch) -> None:
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+
+    def run(args: list[str], payload: dict[str, int | bool]) -> str:
+        def call(_method, _params, *, on_notification):
+            on_notification("flush_incomplete", payload)
+            return []
+
+        monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+        res = CliRunner().invoke(app, ["search", "needle", *args, "--format", "text"])
+        assert res.exit_code == 0
+        return res.stderr
+
+    assert (
+        run(
+            ["--project", "alpha"],
+            {"waiting_sessions": 0, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: some waiting sessions were not checked "
+        "(whether project alpha is among them is not known); "
+        "run the search again to include them.\n"
+    )
+    assert (
+        run(
+            ["--source", "codex"],
+            {"waiting_sessions": 0, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: some waiting sessions were not checked "
+        "(whether codex sessions are among them is not known); "
+        "run the search again to include them.\n"
+    )
+    assert (
+        run(
+            ["--session", "s1"],
+            {"waiting_sessions": 0, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: some waiting sessions were not checked "
+        "(whether session s1 is among them is not known); "
+        "run the search again, or run `recall show s1 --fresh`.\n"
+    )
+    assert (
+        run(
+            ["--project", "alpha"],
+            {"waiting_sessions": 1, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: 1 session in project alpha has recent lines (from the last 10s) "
+        "not searchable yet, and other waiting sessions were not checked; "
+        "run the search again to include them.\n"
+    )

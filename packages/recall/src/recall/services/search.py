@@ -571,21 +571,8 @@ def _run_keyword_search(
         raise RuntimeError(f"search failed: {err}") from err
 
 
-def _resolve_mode(
-    conn: duckdb.DuckDBPyConnection,
-    mode: SearchMode,
-    *,
-    embed_backend_available: bool = True,
-) -> SearchMode:
-    """Resolve AUTO mode based on whether embeddings exist and a backend can serve queries.
-
-    Falls back to KEYWORD when the DB has embeddings but no backend is available
-    to embed the query — avoids erroring on hosts without an embedding extra.
-    """
-    if mode != SearchMode.AUTO:
-        return mode
-    if not embed_backend_available:
-        return SearchMode.KEYWORD
+def _has_embeddings(conn: duckdb.DuckDBPyConnection) -> bool:
+    """Return True when at least one message or tool-call embedding is stored."""
     has_embeddings = conn.execute(
         """
         SELECT
@@ -603,7 +590,29 @@ def _resolve_mode(
             )
         """
     ).fetchone()
-    if has_embeddings and has_embeddings[0]:
+    return bool(has_embeddings and has_embeddings[0])
+
+
+def has_embeddings_on(lease: DbLease) -> bool:
+    return lease.call("search:has_embeddings", _has_embeddings)
+
+
+def _resolve_mode(
+    conn: duckdb.DuckDBPyConnection,
+    mode: SearchMode,
+    *,
+    embed_backend_available: bool = True,
+) -> SearchMode:
+    """Resolve AUTO mode based on whether embeddings exist and a backend can serve queries.
+
+    Falls back to KEYWORD when the DB has embeddings but no backend is available
+    to embed the query — avoids erroring on hosts without an embedding extra.
+    """
+    if mode != SearchMode.AUTO:
+        return mode
+    if not embed_backend_available:
+        return SearchMode.KEYWORD
+    if _has_embeddings(conn):
         return SearchMode.HYBRID
     return SearchMode.KEYWORD
 
