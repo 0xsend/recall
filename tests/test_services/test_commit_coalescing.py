@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1620,6 +1621,10 @@ class _FailingSave:
         server = self.lane.server
         if self._cause == "unreachable directory":
             self.path.parent.chmod(0)
+        elif self._cause == "deleted":
+            self.path.unlink()
+        elif self._cause == "moved away":
+            self.path.rename(self.lane.watched.parents[3] / "elsewhere.jsonl")
         elif self._cause == "unreadable file":
             self.path.chmod(0)
         elif self._cause == "capacity":
@@ -1652,7 +1657,8 @@ class _FailingSave:
     def mend(self) -> None:
         self._mended = True
         self.path.parent.chmod(0o755)
-        self.path.chmod(0o644)
+        if self.path.exists():
+            self.path.chmod(0o644)
         self.lane.server._fresh_jobs.clear()
 
 
@@ -1830,3 +1836,120 @@ def test_a_fatal_database_error_in_the_save_still_fails_the_read_and_stops_the_d
         assert lane.server._shutdown_event.is_set()
 
     asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+@pytest.fixture
+def pass_time(lane: Lane, monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Move every clock of the process forward without waiting."""
+    passed = 0.0
+    wall, monotonic = time.time, time.monotonic
+    monkeypatch.setattr(time, "time", lambda: wall() + passed)
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic() + passed)
+    lane.server._commit_coalescer = Coalescer(clock=lambda: time.monotonic())
+
+    def advance(seconds: float) -> None:
+        nonlocal passed
+        passed += seconds
+
+    return advance
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held", "tried"])
+@pytest.mark.parametrize(
+    "cause", ["parser", "unreadable file", "unreachable directory", "deleted", "moved away"]
+)
+def test_an_unsaved_session_is_a_recent_write_only_while_it_is_recent(
+    lane: Lane,
+    monkeypatch: pytest.MonkeyPatch,
+    pass_time: Callable[[float], None],
+    cause: str,
+    held: bool,
+) -> None:
+    server = lane.server
+    failing = _FailingSave(lane, monkeypatch, cause)
+    # A departed file is recent only until the daemon meets its absence.
+    departed = cause in ("deleted", "moved away")
+
+    async def readers() -> dict[str, list[object]]:
+        counts: dict[str, list[object]] = {}
+        for name, params in (
+            ("elsewhere", {"query": "stored", "mode": "keyword", "project": "project"}),
+            ("search", {"query": "stored", "mode": "keyword"}),
+        ):
+            client = _RecordingClient()
+            await server._handle_search(params, client.as_connection())
+            counts[name] = _waiting(client)
+        client = _RecordingClient()
+        await server._handle_live({"all": True}, client.as_connection())
+        counts["live"] = _waiting(client)
+        return counts
+
+    async def scenario() -> None:
+        await failing.arrange([0.0])
+        if not held:
+            pass_time(11.0)
+            while await server._serve_raw_turn():
+                pass
+        waiting: list[object] = [] if departed else [1]
+        assert await readers() == {"elsewhere": [], "search": waiting, "live": waiting}
+        for _ in range(4):
+            pass_time(15.0)
+            await server._serve_raw_turn()
+        assert await readers() == {"elsewhere": [], "search": waiting, "live": waiting}
+        for _ in range(9):
+            pass_time(60.0)
+            await server._serve_raw_turn()
+        assert not server._has_pending_writes()
+        assert await readers() == {"elsewhere": [], "search": [], "live": []}
+        status = await server._handle_daemon_status({}, None)
+        assert status["reconciliation"]["pending"] == 1
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        failing.mend()
+
+
+def test_a_deleted_session_no_read_asks_for_leaves_the_waiting_writes(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, pass_time: Callable[[float], None]
+) -> None:
+    server = lane.server
+    failing = _FailingSave(lane, monkeypatch, "deleted")
+
+    async def scenario() -> None:
+        await failing.arrange([0.0])
+        inventory = asyncio.create_task(server._run_inventory_loop())
+        while not server._inventory_complete:
+            await asyncio.sleep(0.01)
+        inventory.cancel()
+        await asyncio.gather(inventory, return_exceptions=True)
+        pass_time(11.0)
+        while await server._serve_raw_turn():
+            pass
+        # A due session that no turn will serve must not keep the raw loop awake.
+        assert server._commit_coalescer.next_ready_at() is None
+        pass_time(600.0)
+        assert not server._has_pending_writes()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failing_save", ["unreachable directory", "parser"], indirect=True)
+def test_live_counts_an_unsaved_session_that_only_the_watcher_has_noticed(
+    failing_save: _FailingSave,
+) -> None:
+    server = failing_save.lane.server
+    runtime = build_live_watch_runtime(config=server._config, source=None)
+    server._watch_runtime = runtime
+
+    async def scenario() -> None:
+        await failing_save.arrange([0.0])
+        server._coalesce_clear()
+        runtime.queue.mark_canonical(str(failing_save.path), now=time.monotonic())
+        await server._handle_search({"query": "stored", "mode": "keyword"}, None)
+        runtime.settle(str(failing_save.path), time.monotonic())
+        client = _RecordingClient()
+        await server._handle_live({"all": True}, client.as_connection())
+        assert _waiting(client) == [1]
+
+    asyncio.run(scenario())
