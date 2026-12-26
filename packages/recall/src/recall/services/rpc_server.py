@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from functools import partial as bind
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -1149,6 +1150,8 @@ class RpcServer:
         self._catalog_snapshot: CatalogSnapshot | None = None
         # Why each source that is walked every period supports no view, as logged.
         self._viewless: dict[str, str] = {}
+        # The folders that each source's last walk could not read, by source.
+        self._unreadable_folders: dict[str, tuple[Path, ...]] = {}
         self._latest_look: InventoryLook | None = None
         self._look_lock = asyncio.Lock()
         # Set, and replaced, whenever `_latest_look` is.
@@ -3793,8 +3796,13 @@ class RpcServer:
             keyword_search_state = KeywordSearchState.READY
         else:
             keyword_search_state = KeywordSearchState.RECENT_WRITES
+        unreadable = sorted(set(chain.from_iterable(self._unreadable_folders.values())))
         reconciliation: ReconciliationStatus = {
             **coverage,
+            "unreadable_folders": {
+                "count": len(unreadable),
+                "first_path": str(unreadable[0]) if unreadable else None,
+            },
             "noticed_pending": noticed_pending,
             "coalesced_pending": self._coalesced_waiting_count(),
             "raw_indexing_ready": raw_indexing_ready,
@@ -7085,6 +7093,8 @@ class RpcServer:
         parsers = all_parsers(cfg.sources)
         for source in walk_due_at.keys() - {parser.source.value for parser in parsers}:
             del walk_due_at[source]
+        for source in self._unreadable_folders.keys() - {parser.source.value for parser in parsers}:
+            del self._unreadable_folders[source]
         deferred = False
         for parser in parsers:
             if self._shutdown_event.is_set():
@@ -7169,7 +7179,7 @@ class RpcServer:
         """Walk one source completely; return why it supports no view, None when it does."""
         from recall.db.source_files import SourceCatalog
         from recall.services.coordinator import prepare_raw_cycle
-        from recall.services.reconciler import InventoryBatch, unobserved
+        from recall.services.reconciler import InventoryBatch, InventoryRefusal, unobserved
         from recall.services.source_view import SourceView
 
         events = prepare_raw_cycle(cfg, source=parser.source, cancelled=self._shutdown_event.is_set)
@@ -7177,6 +7187,8 @@ class RpcServer:
         confirmed_count = 0
         unsupported: str | None = None
         scope: DiscoveryScope | None = None
+        scans_started: dict[str, float] = {}
+        refused: dict[str, InventoryRefusal] = {}
         # The walked root's catalog, read once per walk: filtering batches
         # against it keeps an unchanged root away from the writer, and one
         # read costs less than a per-batch lookup across the table.
@@ -7190,17 +7202,17 @@ class RpcServer:
                 break
             if isinstance(event.event, InventoryBatch):
                 captured = event.event
-                if captured.refused:
-                    refusal = captured.refused[0]
-                    unsupported = f"{refusal.error}: {refusal.source_path}"
+                refused.update((item.source_path, item) for item in captured.refused)
                 event = replace(event, event=unobserved(captured, present))
                 confirmed_count += len(captured.files) - len(event.event.files)
                 if not event.event.has_updates:
                     continue
             elif event.event is not None:
-                if not event.event.complete:
-                    unsupported = "incomplete walk"
                 scope = event.event.scope
+                assert scope is not None
+                if not scope.accounted:
+                    unsupported = "incomplete walk"
+                scans_started[event.event.root_path] = event.event.started_at
 
             @self._database.unit("persist_event")
             def persist_event(
@@ -7241,6 +7253,8 @@ class RpcServer:
                         conn, clock=time.time
                     ).root_identities(source, root)
                 )
+        if scope is not None:
+            self._unreadable_folders[parser.source.value] = tuple(sorted(scope.unreadable))
         if unsupported is not None:
             return unsupported
         if scope is None:
@@ -7266,6 +7280,8 @@ class RpcServer:
                 database_epoch=epoch,
                 walked_at=walked_at,
                 process_started_at=self._process_started_at,
+                scans_started=scans_started,
+                refused=refused,
                 confirmed_count=confirmed_for_view if uncontested else None,
             )
             if view is None:
@@ -7287,7 +7303,8 @@ class RpcServer:
     ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
         """Capture and catalog one batch; return changed existing paths, failures and refusals.
 
-        The catalog owns a refused entry's diagnosis, and no view accounts for one.
+        The catalog owns a refused entry's diagnosis. One that a view holds as
+        recorded is not recorded again, and only one no view accounts for is returned.
         """
         from recall.db.source_files import SourceCatalog
         from recall.services.coordinator import capture_known_sources
@@ -7302,13 +7319,9 @@ class RpcServer:
             ),
             "known source capture",
         )
-        refusals = tuple(
-            f"{item.source}:{item.source_path}: {item.error}" for item in batch.refused
-        )
-        for item in batch.refused:
-            self._source_views.discard(item.source)
+        batch = replace(batch, refused=self._source_views.unrecorded(batch.refused))
         if not batch.has_updates:
-            return (), failures, refusals
+            return (), failures, ()
 
         @self._database.unit("persist_observations")
         def persist_observations(
@@ -7340,8 +7353,12 @@ class RpcServer:
             persist_observations, "known source batch", affects_enrichment=False
         )
         if persisted is None:
-            return (), failures, refusals
+            return (), failures, ()
         changed, captured, pending_paths = persisted
+        refusals = tuple(
+            f"{item.source}:{item.source_path}: {item.error}"
+            for item in self._source_views.record(batch.files, batch.refused)
+        )
         settled_noticed: set[str] = set()
         runtime = self._watch_runtime
         if runtime is not None:
@@ -8095,8 +8112,7 @@ class RpcServer:
                 if persisted is None:
                     return observed_any
                 changed, captured, pending_paths = persisted
-                for item in batch.refused:
-                    self._source_views.discard(item.source)
+                self._source_views.record(persist_items, batch.refused)
                 for item in (*persist_items, *batch.refused):
                     runtime.settle(item.source_path, observed_from)
                 for path in changed:

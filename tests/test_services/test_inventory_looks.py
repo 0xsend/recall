@@ -166,6 +166,250 @@ def test_a_source_that_cannot_be_read_does_not_stop_the_others(
     with_inventory(server, scenario)
 
 
+class Counted:
+    """How many walks and looks the daemon made."""
+
+    def __init__(self, server: RpcServer, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.walks = self.looks = 0
+        prepare, look = coordinator.prepare_raw_cycle, server._look
+
+        def walk(*args, **kwargs):
+            self.walks += kwargs["source"].value == "claude_code"
+            return prepare(*args, **kwargs)
+
+        async def counted_look(cfg: AppConfig, *, files: bool):
+            self.looks += files
+            return await look(cfg, files=files)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_cycle", walk)
+        monkeypatch.setattr(server, "_look", counted_look)
+
+    async def rests(self) -> None:
+        """Wait for three looks in a row that ask for no walk."""
+
+        async def resting() -> bool:
+            walks, looks = self.walks, self.looks
+            await eventually(lambda: asyncio.sleep(0, result=self.looks >= looks + 3))
+            return self.walks == walks
+
+        await eventually(resting, seconds=15)
+
+
+async def unreadable_folders(server: RpcServer) -> dict[str, object]:
+    return (await server._handle_daemon_status({}, None))["reconciliation"]["unreadable_folders"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_an_unreadable_folder_is_named_and_does_not_keep_the_daemon_walking(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hidden = write(projects() / "locked" / "hidden.jsonl")
+    departed = write(projects() / "open" / "departed.jsonl")
+    counted = Counted(server, monkeypatch)
+    locked = hidden.parent
+
+    async def is_missing(path: Path) -> bool:
+        row = await catalogued(server, path)
+        assert row is not None
+        return row.missing
+
+    async def scenario() -> None:
+        await eventually(lambda: scan_is_ready(server))
+        assert await unreadable_folders(server) == {"count": 0, "first_path": None}
+        behind = write(locked / "behind.jsonl")
+        locked.chmod(0)
+        try:
+
+            async def named() -> bool:
+                return await unreadable_folders(server) == {
+                    "count": 1,
+                    "first_path": str(locked.resolve()),
+                }
+
+            await eventually(named)
+            departed.unlink()
+            await counted.rests()
+            assert not await scan_is_ready(server)
+            imported = write(projects() / "open" / "imported.jsonl")
+
+            async def found() -> bool:
+                return await catalogued(server, imported) is not None
+
+            await eventually(found)
+            assert not await is_missing(hidden)
+            assert not await is_missing(departed)
+        finally:
+            locked.chmod(0o700)
+        await eventually(lambda: scan_is_ready(server))
+        assert await catalogued(server, behind) is not None
+        assert not await is_missing(hidden)
+        assert await is_missing(departed)
+        assert await unreadable_folders(server) == {"count": 0, "first_path": None}
+        await counted.rests()
+
+    with_inventory(server, scenario)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_shared_unreadable_folder_is_counted_once_across_sources(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sources hitting the same locked folder count it once and keep separate ownership."""
+    shared = Path.home() / "shared"
+    locked = shared / "locked"
+    write(locked / "hidden.jsonl")
+    other_root = Path.home() / "other-codex"
+    other_root.mkdir()
+    configure(
+        server,
+        monkeypatch,
+        replace(
+            server._config,
+            sources={
+                "claude_code": SourceConfig(roots=(shared,)),
+                "codex": SourceConfig(roots=(shared,)),
+            },
+        ),
+    )
+
+    async def scenario() -> None:
+        await eventually(lambda: scan_is_ready(server))
+        locked.chmod(0)
+        try:
+            await eventually(
+                lambda: asyncio.sleep(
+                    0,
+                    result=(
+                        len(server._unreadable_folders.get("claude_code", ())) == 1
+                        and len(server._unreadable_folders.get("codex", ())) == 1
+                    ),
+                )
+            )
+            assert await unreadable_folders(server) == {
+                "count": 1,
+                "first_path": str(locked.resolve()),
+            }
+            # Moving one source away clears only that source's record; the other still reports it.
+            configure(
+                server,
+                monkeypatch,
+                replace(
+                    server._config,
+                    sources={
+                        "claude_code": SourceConfig(roots=(shared,)),
+                        "codex": SourceConfig(roots=(other_root,)),
+                    },
+                ),
+            )
+            await eventually(
+                lambda: asyncio.sleep(
+                    0, result=len(server._unreadable_folders.get("codex", ())) == 0
+                )
+            )
+            assert await unreadable_folders(server) == {
+                "count": 1,
+                "first_path": str(locked.resolve()),
+            }
+        finally:
+            locked.chmod(0o700)
+
+    with_inventory(server, scenario)
+
+
+def test_a_refused_entry_is_tried_again_without_walks(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = write(projects() / "a" / "a.jsonl")
+    unknown = projects() / "a" / "pipe.jsonl"
+    counted = Counted(server, monkeypatch)
+
+    async def error_of(path: Path) -> str | None:
+        row = await catalogued(server, path)
+        return None if row is None else row.last_error
+
+    async def scenario() -> None:
+        os.mkfifo(unknown)
+        refused.unlink()
+        os.mkfifo(refused)
+
+        async def recorded() -> bool:
+            return "regular file" in (await error_of(refused) or "")
+
+        await eventually(recorded)
+        await counted.rests()
+        assert await catalogued(server, unknown) is None
+        walks = counted.walks
+        unknown.unlink()
+        write(unknown)
+
+        async def found() -> bool:
+            return await catalogued(server, unknown) is not None
+
+        await eventually(found)
+        assert counted.walks <= walks + 1
+
+    with_inventory(server, scenario)
+
+
+def test_a_transcript_whose_sidecar_cannot_be_used_grows_without_walks(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = write(projects() / "a" / "session" / "subagents" / "agent-1.jsonl")
+    agent.with_name("agent-1.meta.json").mkdir()
+    counted = Counted(server, monkeypatch)
+
+    async def scenario() -> None:
+        await counted.rests()
+        row = await catalogued(server, agent)
+        assert row is not None and row.last_error is not None
+        walks = counted.walks
+        agent.write_text("{}\n{}\n", encoding="utf-8")
+
+        async def grown() -> bool:
+            row = await catalogued(server, agent)
+            assert row is not None and row.signature is not None
+            return row.signature.size == agent.stat().st_size
+
+        await eventually(grown)
+        await counted.rests()
+        assert counted.walks == walks
+
+    with_inventory(server, scenario)
+
+
+@pytest.mark.parametrize("root", ["absent", "under a file", "a file"])
+def test_a_root_that_is_not_a_folder_does_not_keep_the_daemon_walking(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    place = Path.home() / "place"
+    if root != "absent":
+        place.write_text("", encoding="utf-8")
+    configured = place if root == "a file" else place / "sessions"
+    configure(
+        server,
+        monkeypatch,
+        replace(
+            server._config,
+            sources={"claude_code": SourceConfig(roots=(projects(), configured))},
+        ),
+    )
+    counted = Counted(server, monkeypatch)
+
+    async def scenario() -> None:
+        await counted.rests()
+        if root != "absent":
+            place.unlink()
+        appeared = write(configured / "p" / "p.jsonl")
+
+        async def found() -> bool:
+            return await catalogued(server, appeared) is not None
+
+        await eventually(found)
+        await eventually(lambda: scan_is_ready(server))
+
+    with_inventory(server, scenario)
+
+
 def test_a_transcript_replaced_by_a_directory_is_left_to_walks(
     server: RpcServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

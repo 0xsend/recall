@@ -158,6 +158,12 @@ inventory, and watch mode attaches its structural watch on a discovery tick.
 Permission errors, non-directory paths, and other scan failures still block
 readiness and preserve prior catalog membership (`REQ-RECON-030`).
 
+`reconciliation.unreadable_folders` counts the folders under the session roots
+that the last walk could not read, and gives the first path. Their stored
+sessions are kept but not updated, and `catalog_scan_complete` stays false.
+Restore the folder's permissions: the next look, at most 30 s later, catches up
+its sessions without a restart.
+
 `pending` is not an embedding count. Embedding work is counted in message and
 tool-call rows, read fresh on every status call: `embed_pending_eligible` for
 sessions idle at least `embed_idle_session`, which the embed loop may select

@@ -169,8 +169,7 @@ def test_failed_discovery_does_not_qualify_as_a_zero_item_run(
 
     def denied(scope, directory, owner):
         if directory == root:
-            scope.fail(owner, PermissionError("capture unavailable"))
-            return None
+            raise PermissionError("capture unavailable")
         return original(scope, directory, owner)
 
     monkeypatch.setattr(DiscoveryScope, "_entries", denied)

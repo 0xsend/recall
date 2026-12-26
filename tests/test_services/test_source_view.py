@@ -13,9 +13,10 @@ from recall.core.config import AppConfig
 from recall.core.types import Source
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, source_key
+from recall.parsers import discovery
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services.coordinator import capture_path, persist_prepared_inventory, prepare_raw_cycle
-from recall.services.reconciler import InventoryResult
+from recall.services.reconciler import InventoryRefusal, InventoryResult
 from recall.services.source_view import (
     CatalogSnapshot,
     Explained,
@@ -56,12 +57,17 @@ class Tree:
         """Walk and catalog the source, and keep the view that the walk supports."""
         scope = None
         generation = None
+        scans_started: dict[str, float] = {}
+        refused: dict[str, InventoryRefusal] = {}
         for prepared in prepare_raw_cycle(AppConfig.load(), source=Source.CLAUDE_CODE):
             generation, _ = persist_prepared_inventory(prepared, generation, conn=self.conn)
             if isinstance(prepared.event, InventoryResult):
                 scope = prepared.event.scope
+                scans_started[prepared.event.root_path] = prepared.event.started_at
+            elif prepared.event is not None:
+                refused.update((item.source_path, item) for item in prepared.event.refused)
         assert scope is not None
-        if not scope.complete or scope.irregular is not None:
+        if not scope.accounted or scope.irregular is not None:
             return None
         before_view()
         view = SourceView.after_walk(
@@ -71,6 +77,8 @@ class Tree:
             database_epoch=0,
             walked_at=0.0,
             process_started_at=process_started_at,
+            scans_started=scans_started,
+            refused=refused,
         )
         if view is not None:
             self.views.install(view)
@@ -292,6 +300,227 @@ def test_an_absent_root_that_cannot_be_examined_asks_for_a_walk(
         assert isinstance(tree.compare(), Unexplained)
     finally:
         volume.chmod(0o700)
+
+
+@pytest.fixture
+def locked(tree: Tree) -> Iterator[Path]:
+    """A folder that held one cataloged transcript and can no longer be read."""
+    folder = tree.project / "locked"
+    _write(folder / "hidden.jsonl")
+    tree.walk()
+    folder.chmod(0)
+    yield folder
+    folder.chmod(0o700)
+
+
+needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+
+
+@needs_permissions
+@pytest.mark.parametrize("mode", [0o000, 0o300, 0o600])
+def test_an_unreadable_folder_costs_one_walk_and_hides_only_itself(
+    tree: Tree, locked: Path, mode: int
+) -> None:
+    locked.chmod(mode)
+    assert isinstance(tree.compare(), Unexplained)
+    assert tree.walk() is not None
+
+    assert tree.look() == set()
+    imported = _write(tree.project / "nested" / "import.jsonl")
+    _write(tree.first, "{}\n{}\n")
+    assert tree.look() == {imported, tree.first}
+    assert tree.look() == set()
+    assert str(locked / "hidden.jsonl") in tree.catalog.present_transcripts()["claude_code"]
+
+
+@needs_permissions
+def test_a_folder_that_can_be_read_again_asks_for_a_walk(tree: Tree, locked: Path) -> None:
+    tree.walk()
+    locked.chmod(0o700)
+
+    assert isinstance(tree.compare(files=False), Unexplained)
+    view = tree.walk()
+    assert view is not None and view.scope.complete
+
+
+def test_unreadable_probe_checks_search_before_listing_and_bounds_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Probing an unreadable folder checks traversal first, bounds reads, and honors cancel."""
+    from recall.core.transcripts import DIRECTORY_ENTRY_LIMIT
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+
+    # 1. Listable but not enterable: search check rejects before scandir is opened.
+    scandir_calls = 0
+
+    def forbid_scandir(_path: object) -> object:
+        nonlocal scandir_calls
+        scandir_calls += 1
+        raise AssertionError("scandir should not run when folder cannot be entered")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            discovery,
+            "_require_search",
+            lambda _path: (_ for _ in ()).throw(PermissionError("no search")),
+        )
+        patch.setattr(os, "scandir", forbid_scandir)
+        assert discovery._can_be_read(folder) is False
+        assert scandir_calls == 0
+
+    # 2. Enterable and readable with more entries than DIRECTORY_ENTRY_LIMIT:
+    # the probe must not drain the iterator past the walker's limit.
+    yielded = 0
+
+    class FakeScandir:
+        def __enter__(self) -> Iterator[object]:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def __iter__(self) -> Iterator[object]:
+            return self
+
+        def __next__(self) -> object:
+            nonlocal yielded
+            if yielded >= DIRECTORY_ENTRY_LIMIT + 2:
+                raise StopIteration
+            yielded += 1
+            return object()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", lambda _path: FakeScandir())
+        assert discovery._can_be_read(folder) is True
+        assert yielded < DIRECTORY_ENTRY_LIMIT
+
+    # 3. Cancellation stops the probe without opening scandir.
+    scandir_calls = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", forbid_scandir)
+        with discovery.discovery_cancellation(lambda: True):
+            assert discovery._can_be_read(folder) is False
+        assert scandir_calls == 0
+
+    # 4. Missing folder still asks for a walk; a file is unreadable.
+    assert discovery._can_be_read(tmp_path / "gone") is True
+    regular_file = _write(tmp_path / "plain.jsonl")
+    assert discovery._can_be_read(regular_file) is False
+
+
+@needs_permissions
+def test_listable_unenterable_folder_does_not_open_scandir_on_look(
+    tree: Tree, locked: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked.chmod(0o600)
+    assert tree.walk() is not None
+
+    real_scandir = os.scandir
+    probed: list[Path] = []
+
+    def tracking_scandir(path: str | os.PathLike[str]):
+        target = Path(os.fspath(path))
+        if target == locked:
+            probed.append(target)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", tracking_scandir)
+    assert tree.look() == set()
+    assert probed == []
+
+
+@needs_permissions
+def test_a_departure_beside_an_unreadable_folder_costs_one_walk(tree: Tree, locked: Path) -> None:
+    """The incomplete walk may not call it absent; the next look must not ask again."""
+    tree.walk()
+    tree.first.unlink()
+
+    assert isinstance(tree.compare(), Unexplained)
+    assert tree.walk() is not None
+    assert tree.look() == set()
+    assert str(tree.first) in tree.catalog.present_transcripts()["claude_code"]
+
+    _write(tree.first, "[]\n")
+    assert tree.look() == {tree.first}
+
+
+@needs_permissions
+def test_an_unreadable_folder_hides_nothing_from_a_live_sweep_but_what_is_in_it(
+    tree: Tree, locked: Path
+) -> None:
+    tree.walk()
+    found = tree.compare()
+    assert isinstance(found, Explained)
+    assert set(found.recent(0)) == {tree.first, tree.second}
+
+
+@needs_permissions
+def test_a_capture_under_an_unreadable_folder_does_not_walk_the_source(
+    tree: Tree, locked: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree.walk()
+    monkeypatch.setattr(discovery.DiscoveryScope, "build", lambda *_a, **_k: pytest.fail("walked"))
+
+    with pytest.raises(PermissionError):
+        tree.observe(locked / "hidden.jsonl")
+
+
+def _delete_folder(tree: Tree) -> None:
+    tree.first.unlink()
+    tree.second.unlink()
+    tree.project.rmdir()
+
+
+def _folder_becomes_a_file(tree: Tree) -> None:
+    _delete_folder(tree)
+    tree.project.write_text("", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [
+        _delete,
+        _delete_folder,
+        _folder_becomes_a_file,
+        pytest.param(lambda tree: tree.project.chmod(0), marks=needs_permissions, id="_lock"),
+    ],
+)
+def test_a_capture_of_a_transcript_that_cannot_be_reached_does_not_walk_the_source(
+    walked: Tree, monkeypatch: pytest.MonkeyPatch, leave: Callable[[Tree], None]
+) -> None:
+    """It is tried every second while its last write is recent, and no walk would find it."""
+    with monkeypatch.context() as patch:
+        patch.setattr(discovery.DiscoveryScope, "build", lambda *_a, **_k: pytest.fail("walked"))
+        leave(walked)
+        try:
+            with pytest.raises(OSError):
+                walked.observe(walked.first)
+        finally:
+            if walked.project.is_dir():
+                walked.project.chmod(0o700)
+
+
+def test_a_capture_in_a_folder_that_just_appeared_finds_it(walked: Tree) -> None:
+    appeared = _write(walked.project.parent / "added" / "new.jsonl")
+
+    walked.observe(appeared)
+
+    assert str(appeared) in walked.catalog.present_transcripts()["claude_code"]
+
+
+@needs_permissions
+def test_another_scan_of_a_root_with_an_unreadable_folder_leaves_no_view(
+    tree: Tree, locked: Path
+) -> None:
+    """Both scans are incomplete, so only when each began tells them apart."""
+    root = str(tree.project.parent)
+
+    assert (
+        tree.walk(before_view=lambda: tree.catalog.start_scan("claude_code", root, time.time()))
+        is None
+    )
 
 
 def test_a_scan_begun_before_the_process_supports_no_view(tree: Tree) -> None:
