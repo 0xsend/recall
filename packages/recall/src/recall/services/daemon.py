@@ -780,14 +780,9 @@ async def _maybe_run_auto_compact(
     try:
         await _check_and_compact(state, config, check, index_held=index_held)
     finally:
-        delay = state.compact_checks.finish(check)
+        state.compact_checks.finish(check)
         if not check.decided and not state._shutdown_event.is_set():
-            if state.compact_monitor_running:
-                logger.warning("auto-compact: check did not finish; retrying in %.0fs", delay)
-            else:
-                logger.warning(
-                    "auto-compact: check did not finish; the next daemon run will try again"
-                )
+            logger.warning("auto-compact: check did not finish; it will be tried again")
 
 
 async def _check_and_compact(

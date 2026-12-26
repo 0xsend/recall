@@ -559,16 +559,12 @@ def test_cancel_waits_for_maintenance_reopen(
 
 
 @_requires_duckdb_lock
-@pytest.mark.parametrize(
-    ("monitored", "retry"),
-    [(False, "the next daemon run will try again"), (True, "retrying in 300s")],
-)
-def test_run_cycle_warns_when_the_next_compact_check_will_run(
+@pytest.mark.parametrize("monitored", [False, True])
+def test_run_cycle_warns_when_compact_check_does_not_finish(
     socket_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     monitored: bool,
-    retry: str,
 ) -> None:
     config = _config(socket_dir, monkeypatch, compaction=CompactionConfig(min_bytes=0))
     server = RpcServer(config=config)
@@ -592,7 +588,7 @@ def test_run_cycle_warns_when_the_next_compact_check_will_run(
         record.message
         for record in caplog.records
         if record.levelname == "WARNING" and "auto-compact: check did not finish" in record.message
-    ] == [f"auto-compact: check did not finish; {retry}"]
+    ] == ["auto-compact: check did not finish; it will be tried again"]
 
 
 @pytest.mark.parametrize("ending", ["client_leaves", "writer_fails", "estimate_fails", "refused"])
@@ -677,7 +673,8 @@ def test_unfinished_check_is_retried_before_the_next_interval(
             await daemon_module._maybe_run_auto_compact(server, config)
             assert compactions == 2
             assert any(
-                record.levelname == "WARNING" and "retrying in 300s" in record.message
+                record.levelname == "WARNING"
+                and record.message == "auto-compact: check did not finish; it will be tried again"
                 for record in caplog.records
             )
         finally:
@@ -738,3 +735,78 @@ def test_monitor_retries_a_check_that_another_caller_left_unfinished(
             await server.stop()
 
     asyncio.run(run())
+
+
+@_requires_duckdb_lock
+def test_resident_startup_failed_daemon_run_warns_and_retries(
+    socket_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing daemon_run during resident startup emits the unified warning and still retries."""
+    from recall.core.rpc_client import RpcClient
+    from recall.services.compaction import BloatStats
+
+    base = _config(
+        socket_dir,
+        monkeypatch,
+        compaction=CompactionConfig(min_bytes=0, bloat_ratio_threshold=2.0, check_interval_hours=6),
+    )
+    config = replace(base, daemon=replace(base.daemon, embed=False))
+    _connect_schema(config).close()
+    monkeypatch.setattr("recall.services.compact_schedule._FIRST_RETRY_SECONDS", 0.05)
+
+    gc_started = threading.Event()
+    gc_release = threading.Event()
+
+    def blocked_gc(_cfg: AppConfig) -> None:
+        gc_started.set()
+        assert gc_release.wait(10), "startup snapshot GC was never released"
+
+    attempts = 0
+    retried = threading.Event()
+
+    def estimate_then_succeed(_lease: Any, _path: Path) -> BloatStats:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise duckdb.OutOfMemoryException("simulated pressure")
+        retried.set()
+        return BloatStats(
+            file_size=1024, used_bytes=1024, live_bytes=1024, ratio=1.0, block_size=262144
+        )
+
+    monkeypatch.setattr(daemon_module, "run_startup_snapshot_gc", blocked_gc)
+    monkeypatch.setattr(daemon_module, "estimate_bloat_ratio_on", estimate_then_succeed)
+
+    server = RpcServer(config=config)
+
+    def send_daemon_run() -> Any:
+        client = RpcClient(config)
+        client.connect(auto_fork=False)
+        try:
+            return client.call("recall.daemon_run", {"once": True, "embed": False})
+        finally:
+            client.close()
+
+    async def run() -> None:
+        daemon_task = asyncio.create_task(server.start(watch=False))
+        try:
+            assert await asyncio.to_thread(gc_started.wait, 10)
+            response = await asyncio.to_thread(send_daemon_run)
+            assert response["index_summary"]["failed"] == 0
+            assert attempts == 1
+            gc_release.set()
+            assert await asyncio.to_thread(retried.wait, 10)
+            assert attempts == 2
+        finally:
+            gc_release.set()
+            server._shutdown_event.set()
+            await asyncio.wait_for(daemon_task, 10)
+
+    asyncio.run(run())
+    assert [
+        record.message
+        for record in caplog.records
+        if record.levelname == "WARNING" and "auto-compact: check did not finish" in record.message
+    ] == ["auto-compact: check did not finish; it will be tried again"]

@@ -1235,7 +1235,6 @@ class RpcServer:
         self._database = ConnectionOwner(
             self._jobs, self._recovery_admission.open, self._recovery_admission.resolve_completion
         )
-        self.compact_monitor_running = False
         self.compact_checks = CompactCheckSchedule(
             self._config.compaction.check_interval_hours * 3600
         )
@@ -6526,7 +6525,6 @@ class RpcServer:
             "auto-compact monitor started, interval=%ds",
             self._config.compaction.check_interval_hours * 3600,
         )
-        self.compact_monitor_running = True
         try:
             while not self._shutdown_event.is_set():
                 # A check outside this monitor moves the due time as well.
@@ -6543,7 +6541,6 @@ class RpcServer:
                         raise
                     logger.exception("auto-compact monitor tick failed; daemon continuing")
         finally:
-            self.compact_monitor_running = False
             logger.info("auto-compact monitor stopping")
 
     # ---- Server lifecycle ----
