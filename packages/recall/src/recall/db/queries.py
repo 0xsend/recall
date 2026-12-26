@@ -4,11 +4,14 @@ import json
 import logging
 import os
 import re
+from collections import OrderedDict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import batched
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
+from weakref import WeakKeyDictionary
 
 import duckdb
 
@@ -858,6 +861,49 @@ def retire_stop_markers(
     )
 
 
+# Per-connection monotonic upper bound on persisted `session_stop_markers.message_idx`.
+# DuckDB scans the composite primary key on SELECT, so tracking a proven high-water
+# mark per active session lets append-only commits insert markers beyond it without
+# scanning the table. Rollbacks and deletes only leave fewer rows, keeping the bound
+# sound (`idx > high_water` implies no row exists).
+_STOP_MARKER_CACHE_MAX = 4096
+_stop_marker_high_water: WeakKeyDictionary[duckdb.DuckDBPyConnection, OrderedDict[str, int]] = (
+    WeakKeyDictionary()
+)
+_stop_marker_lock = Lock()
+
+
+def _get_stop_marker_high_water(conn: duckdb.DuckDBPyConnection, session_id: str) -> int | None:
+    with _stop_marker_lock:
+        try:
+            cache = _stop_marker_high_water.get(conn)
+        except TypeError:
+            return None
+        if cache is None or session_id not in cache:
+            return None
+        cache.move_to_end(session_id)
+        return cache[session_id]
+
+
+def _record_stop_marker_high_water(
+    conn: duckdb.DuckDBPyConnection, session_id: str, high_water: int
+) -> None:
+    with _stop_marker_lock:
+        try:
+            cache = _stop_marker_high_water.get(conn)
+            if cache is None:
+                cache = OrderedDict()
+                _stop_marker_high_water[conn] = cache
+        except TypeError:
+            return
+        previous = cache.get(session_id)
+        if previous is None or high_water > previous:
+            cache[session_id] = high_water
+        cache.move_to_end(session_id)
+        while len(cache) > _STOP_MARKER_CACHE_MAX:
+            cache.popitem(last=False)
+
+
 def upsert_stop_markers(
     conn: duckdb.DuckDBPyConnection, session_id: str, markers: Iterable[StopMarker]
 ) -> None:
@@ -871,14 +917,32 @@ def upsert_stop_markers(
     final = {marker.idx: (marker.reason, marker.ends_turn) for marker in markers}
     if not final:
         return
-    stored = {
-        idx: (reason, ends_turn)
-        for idx, reason, ends_turn in conn.execute(
+    lo = min(final)
+    hi = max(final)
+    high_water = _get_stop_marker_high_water(conn, session_id)
+    if high_water is None:
+        # First write for this session on this connection: read every marker at
+        # or above `lo` in one pass so we know both what overlaps `final` and
+        # the exact upper bound above which no marker exists.
+        rows = conn.execute(
             "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
-            "WHERE session_id = ? AND message_idx BETWEEN ? AND ?",
-            [session_id, min(final), max(final)],
+            "WHERE session_id = ? AND message_idx >= ?",
+            [session_id, lo],
         ).fetchall()
-    }
+        stored = {idx: (reason, ends_turn) for idx, reason, ends_turn in rows if idx in final}
+        high_water = max((int(idx) for idx, _, _ in rows), default=lo - 1)
+    elif lo <= high_water:
+        check_hi = min(hi, high_water)
+        stored = {
+            idx: (reason, ends_turn)
+            for idx, reason, ends_turn in conn.execute(
+                "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+                "WHERE session_id = ? AND message_idx BETWEEN ? AND ?",
+                [session_id, lo, check_hi],
+            ).fetchall()
+        }
+    else:
+        stored = {}
     import pyarrow as pa
 
     schema = pa.schema(
@@ -910,6 +974,7 @@ def upsert_stop_markers(
         "WHERE marker.session_id = latest.session_id "
         "AND marker.message_idx = latest.message_idx",
     )
+    _record_stop_marker_high_water(conn, session_id, max(high_water, hi))
 
 
 def resolve_tool_call_ids(
