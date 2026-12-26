@@ -890,6 +890,8 @@ def test_recompute_capture_waits_for_vector_scan(
     monkeypatch.setattr(search_module, "_vector_search_all", held_scan)
     monkeypatch.setattr(server, "_writer_call", checked_writer)
 
+    lane.store_vector()
+
     async def scenario() -> None:
         search = asyncio.create_task(
             server._handle_search({"query": "test suite", "mode": mode}, None)

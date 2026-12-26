@@ -345,6 +345,7 @@ def test_model_preparation_does_not_hold_database_lifecycle_access(
             return [[0.25] * server._config.embedding.dimensions for _ in texts]
 
     monkeypatch.setattr(server, "_get_embed_backend", lambda: Backend())
+    lane.store_vector()
 
     def lifecycle_read() -> int:
         with server._database.exclusive() as database:
@@ -494,6 +495,7 @@ def test_explicit_vector_failure_never_returns_keyword_results(
         raise ValueError("embedding backend unavailable")
 
     monkeypatch.setattr(lane.server, "_get_embed_backend", unavailable)
+    lane.store_vector()
     with pytest.raises((RuntimeError, ValueError), match="embedding backend unavailable"):
         asyncio.run(lane.server._handle_search({"query": "hello", "mode": "vector"}, None))
 
