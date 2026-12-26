@@ -183,12 +183,12 @@ def test_captured_index_reports_later_work_separately_from_failure(
 
         monkeypatch.setattr(coordinator, "_parse_verified_source", append_after_parse)
 
-    async def append_after_commit() -> bool:
+    async def append_after_commit(**bounds: Any) -> bool:
         nonlocal appended
         if appended:
             await release.wait()
-            return await serve()
-        worked = await serve()
+            return await serve(**bounds)
+        worked = await serve(**bounds)
         if not worked:
             return worked
         appended = True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from lane_harness import UNWATCHED_SESSION, WATCHED_SESSION, Lane, build_lane
@@ -197,10 +198,10 @@ def test_live_budget_covers_probe_wait_and_final_snapshot_with_owned_raw_work(la
     release = asyncio.Event()
     serve = server._serve_raw_turn
 
-    async def blocked_service():
+    async def blocked_service(**bounds: Any):
         entered.set()
         await release.wait()
-        return await serve()
+        return await serve(**bounds)
 
     monkeypatch.setattr(server, "_serve_raw_turn", blocked_service)
 
@@ -240,10 +241,10 @@ def test_live_catch_up_stops_at_a_quarter_second_and_keeps_raw_work_owned(lane, 
     release = asyncio.Event()
     serve = server._serve_raw_turn
 
-    async def blocked_service():
+    async def blocked_service(**bounds: Any):
         entered.set()
         await release.wait()
-        return await serve()
+        return await serve(**bounds)
 
     monkeypatch.setattr(server, "_serve_raw_turn", blocked_service)
 

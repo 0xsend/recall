@@ -3,7 +3,7 @@
 import asyncio
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import duckdb
 import pytest
@@ -751,9 +751,9 @@ def test_rpc_captured_generation_keeps_its_receipt_when_a_later_append_defers(
     injected = False
     earlier_success: datetime | None = None
 
-    async def serve_with_later_append() -> bool:
+    async def serve_with_later_append(**bounds: Any) -> bool:
         nonlocal injected, earlier_success
-        worked = await serve()
+        worked = await serve(**bounds)
         if worked and not injected:
             injected = True
             earlier = server._database.call(
@@ -778,7 +778,7 @@ def test_rpc_captured_generation_keeps_its_receipt_when_a_later_append_defers(
             holder = sqlite3.connect(sidecar_path(tmp_path), isolation_level=None, timeout=0)
             try:
                 holder.execute("BEGIN EXCLUSIVE")
-                assert await serve()
+                assert await serve(**bounds)
             finally:
                 holder.rollback()
                 holder.close()

@@ -4748,7 +4748,7 @@ class RpcServer:
                 if epoch != self._database_epoch or is_paused(self._load_runtime_config()):
                     return
                 self._raw_wakeup.clear()
-                worked = await self._serve_raw_turn()
+                worked = await self._serve_raw_turn(limit=min(len(pending), _RAW_TURN_MAX_SOURCES))
                 keys = tuple((item.source, item.source_path) for item in pending.values())
 
                 def target_status(lease: DbLease, keys=keys, selected=tuple(pending)):
@@ -5528,8 +5528,15 @@ class RpcServer:
             self._flushing_shutdown_coalesced = False
 
     @measured_async(Stage.RAW_TURN, process_cpu=True)
-    async def _serve_raw_turn(self, *, allow_during_shutdown: bool = False) -> bool:
-        """Claim briefly, prepare independently, and publish through the sole writer."""
+    async def _serve_raw_turn(
+        self, *, allow_during_shutdown: bool = False, limit: int = _RAW_TURN_MAX_SOURCES
+    ) -> bool:
+        """Claim briefly, prepare independently, and publish through the sole writer.
+
+        `limit` bounds the sources one turn serves. A caller that waits for its own
+        sources passes their number, so it never waits out a batch of others
+        (REQ-RECON-025).
+        """
         from functools import partial as bind
 
         from recall.db.source_files import source_key
@@ -5596,7 +5603,7 @@ class RpcServer:
                             conn=conn,
                             scheduler=self._raw_scheduler,
                             active_paths=active,
-                            limit=_RAW_TURN_MAX_SOURCES,
+                            limit=limit,
                             max_bytes=_RAW_TURN_MAX_BYTES,
                             active_since_ns=int(
                                 (time.time() - config.daemon.live_idle_threshold) * 1e9

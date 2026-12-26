@@ -1491,10 +1491,15 @@ def _commit_raw_content(
                 and capture.read_observed
                 and not current.missing
                 and current.signature == capture.observed[2]
+                and capture.result is not None
+                and not capture.result.is_full_parse
+                and current.has_checkpoint
             ):
                 # A write observed while this source waited in the turn's batch
                 # was already read by preparation; acknowledge its generation so
-                # the same bytes are not committed a second time.
+                # the same bytes are not committed a second time. A reparse
+                # request raises the same generation but clears the resume proof
+                # (REQ-INDEX-025): without the proof the source stays owed.
                 item = current
             if capture.error is not None or capture.result is None:
                 raise RuntimeError(capture.error or "raw preparation produced no capture")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import pytest
 from lane_harness import (
@@ -31,7 +32,7 @@ def test_req_live_013_observes_the_page_before_servicing_it(lane: Lane, monkeypa
     lane.append(lane.unwatched, "second pending message", uuid="batch-second")
     serve = lane.server._serve_raw_turn
 
-    async def serve_observed_page():
+    async def serve_observed_page(**bounds: Any):
         def pending(conn):
             rows = conn.execute(
                 "SELECT source_path FROM source_files "
@@ -42,7 +43,7 @@ def test_req_live_013_observes_the_page_before_servicing_it(lane: Lane, monkeypa
         observed = await lane.server._run_readonly(pending)
         assert {str(lane.watched), str(lane.unwatched)} <= observed
         monkeypatch.setattr(lane.server, "_serve_raw_turn", serve)
-        return await serve()
+        return await serve(**bounds)
 
     monkeypatch.setattr(lane.server, "_serve_raw_turn", serve_observed_page)
 
@@ -73,10 +74,10 @@ def test_req_live_013_budget_covers_all_paths_and_leaves_their_work_owned(lane: 
     release = asyncio.Event()
     serve = lane.server._serve_raw_turn
 
-    async def blocked_service():
+    async def blocked_service(**bounds: Any):
         entered.set()
         await release.wait()
-        return await serve()
+        return await serve(**bounds)
 
     monkeypatch.setattr(lane.server, "_serve_raw_turn", blocked_service)
 
@@ -125,13 +126,13 @@ def test_req_live_013_later_append_does_not_extend_the_captured_wait(lane: Lane,
     appended = False
     later_service = asyncio.Event()
 
-    async def append_after_commit():
+    async def append_after_commit(**bounds: Any):
         nonlocal appended
         if appended:
             await later_service.wait()
-            return await serve()
+            return await serve(**bounds)
         appended = True
-        worked = await serve()
+        worked = await serve(**bounds)
         assert worked
         lane.append(lane.watched, "later message", uuid="batch-later")
         captured = capture_path(parser, lane.watched)
