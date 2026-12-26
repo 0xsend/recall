@@ -33,7 +33,7 @@ from recall.cli.status_notices import (
     pending_coverage_guidance,
     render_status_notice_for_status,
 )
-from recall.cli.utils import with_fleet_host
+from recall.cli.utils import render_flush_incomplete_notice, with_fleet_host
 from recall.core.config import AppConfig
 from recall.core.daemon_status import KeywordSearchState
 from recall.core.fleet_page import FleetCoverage
@@ -93,6 +93,9 @@ def _normalize_search_snippets(
 
 def _render_search_progress(method: str, payload: dict[str, Any]) -> None:
     """Keep advisory search state on stderr, including for structured callers."""
+    if method == "flush_incomplete":
+        render_flush_incomplete_notice(method, payload, action="search")
+        return
     if method != "search_progress":
         return
     attempt = payload.get("attempt")

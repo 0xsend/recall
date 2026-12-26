@@ -1113,6 +1113,61 @@ class TestWatchModeConfigReload:
 
         assert captured_modes == ["template"]
 
+    def test_load_runtime_config_detects_same_tick_overwrite_and_skips_settled_reads(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+
+        base_config = _tmp_config(
+            tmp_path,
+            monkeypatch,
+            compaction=CompactionConfig(auto_trigger=False),
+        )
+        base_config.config_path.parent.mkdir(parents=True, exist_ok=True)
+        text_a = '[embedding.context]\nmode = "off"     \n'
+        text_b = '[embedding.context]\nmode = "template"\n'
+        assert len(text_a) == len(text_b)
+        base_config.config_path.write_text(text_a, encoding="utf-8")
+        server = RpcServer(config=AppConfig.load())
+
+        initial = server._load_runtime_config()
+        assert initial.embedding.context.mode == "off"
+
+        # Simulate an in-place overwrite with identical stat metadata within the same clock tick.
+        orig_stat = base_config.config_path.stat()
+        base_config.config_path.write_text(text_b, encoding="utf-8")
+        orig_stat_fn = os.stat
+        target_str = str(base_config.config_path)
+
+        def fake_stat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if str(p) == target_str:
+                return orig_stat
+            return orig_stat_fn(p, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "stat", fake_stat)
+            reloaded = server._load_runtime_config()
+            assert reloaded.embedding.context.mode == "template"
+
+        # Once the settle window has passed, stat alone suffices and neither reads nor parses run.
+        future_ns = time.time_ns() + 10_000_000_000
+        monkeypatch.setattr(time, "time_ns", lambda: future_ns)
+        server._load_runtime_config()
+
+        load_calls: list[int] = []
+        orig_load = AppConfig.load
+
+        def spy_load(*args: Any, **kwargs: Any) -> AppConfig:
+            load_calls.append(1)
+            return orig_load(*args, **kwargs)
+
+        monkeypatch.setattr(AppConfig, "load", spy_load)
+        cached = server._load_runtime_config()
+        assert cached.embedding.context.mode == "template"
+        assert load_calls == []
+
 
 class _FetchOneCursor:
     def __init__(self, row: tuple[int, ...] = (1,)) -> None:

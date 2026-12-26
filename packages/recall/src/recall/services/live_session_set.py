@@ -235,7 +235,7 @@ class LiveSessionSet:
             )
             self._members[path] = refreshed
             if log_promote:
-                logger.info(
+                logger.debug(
                     "refreshed live session path=%s mtime=%s bump_event=%s",
                     path,
                     mtime,
