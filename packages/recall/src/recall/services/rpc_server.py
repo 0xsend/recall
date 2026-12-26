@@ -1605,6 +1605,7 @@ class RpcServer:
                 self._config_fp = fp
                 self._runtime_config_path = cfg.config_path
                 self._runtime_config_path_str = str(cfg.config_path)
+                self._empty_raw_schedule = None
             self._runtime_config_facts = facts
             self._runtime_config_bytes = raw_bytes
             return self._config
@@ -4960,9 +4961,10 @@ class RpcServer:
         async with self._raw_slots:
             async with self._raw_turn_lock:
                 config = self._load_runtime_config()
-                if is_paused(config) or (
-                    not allow_during_shutdown and self._shutdown_event.is_set()
-                ):
+                if is_paused(config):
+                    self._empty_raw_schedule = None
+                    return False
+                if not allow_during_shutdown and self._shutdown_event.is_set():
                     return False
                 self._sync_coalescer_config(config)
                 parsers = {parser.source.value: parser for parser in all_parsers(config.sources)}

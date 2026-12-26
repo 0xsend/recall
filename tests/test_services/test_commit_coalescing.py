@@ -723,3 +723,60 @@ def test_active_page_cache_invalidates_on_write_config_and_age(
         assert page_calls == 4
 
     asyncio.run(scenario())
+
+
+def test_empty_schedule_cache_drops_on_disk_config_reload_and_pause_file_lift(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disk config reload and pause-file lift drop the empty-schedule cache."""
+    import os
+    from typing import Any
+
+    from recall.services.coordinator import set_paused
+
+    _inject_clock(lane)
+    config_path = lane.server._config.config_path
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    text_a = '[embedding.context]\nmode = "off"     \n'
+    text_b = '[embedding.context]\nmode = "template"\n'
+    assert len(text_a) == len(text_b)
+    config_path.write_text(text_a, encoding="utf-8")
+    monkeypatch.setenv("RECALL_CONFIG_PATH", str(config_path))
+
+    async def scenario() -> None:
+        # 1. Populate the empty-schedule cache under text_a.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        assert lane.server._config.embedding.context.mode == "off"
+
+        # 2. Overwrite config.toml in-place with the same size and simulated same stat tick.
+        orig_stat = config_path.stat()
+        config_path.write_text(text_b, encoding="utf-8")
+        orig_stat_fn = os.stat
+        target_str = str(config_path)
+
+        def fake_stat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if str(p) == target_str:
+                return orig_stat
+            return orig_stat_fn(p, *args, **kwargs)
+
+        token_before = lane.server._database.snapshot_token()
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "stat", fake_stat)
+            assert not await lane.server._serve_raw_turn()
+        assert lane.server._config.embedding.context.mode == "template"
+        # Cache was dropped by the reload, so _serve_raw_turn re-ran selection.
+        assert lane.server._database.snapshot_token() != token_before
+
+        # 3. Populate cache again, then pause and lift directly via the pause marker file.
+        assert lane.server._empty_raw_schedule is not None
+        set_paused(lane.server._config, True)
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is None
+
+        set_paused(lane.server._config, False)
+        token_before_lift = lane.server._database.snapshot_token()
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._database.snapshot_token() != token_before_lift
+
+    asyncio.run(scenario())
