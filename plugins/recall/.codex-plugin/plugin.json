@@ -1,6 +1,6 @@
 {
   "name": "recall",
-  "version": "0.50.11",
+  "version": "0.50.12",
   "description": "Live agent activity, session recall, and analytics for AI agent sessions",
   "author": {
     "name": "Allen Eubank",
