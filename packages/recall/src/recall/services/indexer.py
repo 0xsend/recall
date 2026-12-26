@@ -565,14 +565,29 @@ def _normalize_session_identity(
     keep their positional identity in the adopted session's namespace.
     """
     from recall.core.types import default_session_host
+    from recall.db.source_files import source_key
 
-    bound = conn.execute(
-        "SELECT s.id FROM sessions s LEFT JOIN source_files f"
-        " ON f.source = s.source AND f.source_path = s.source_path"
-        " WHERE s.source = ? AND s.source_path = ?"
-        " AND (f.session_id IS NULL OR f.session_id = s.id)",
-        [session.source.value, session.source_path],
+    catalog_row = conn.execute(
+        "SELECT session_id FROM source_files WHERE source_key = ?",
+        [source_key(session.source.value, session.source_path)],
     ).fetchone()
+    if catalog_row is not None and catalog_row[0] is not None:
+        session_row = conn.execute(
+            "SELECT id, source, source_path FROM sessions WHERE id = ?",
+            [str(catalog_row[0])],
+        ).fetchone()
+        bound = (
+            (session_row[0],)
+            if session_row is not None
+            and session_row[1] == session.source.value
+            and session_row[2] == session.source_path
+            else None
+        )
+    else:
+        bound = conn.execute(
+            "SELECT id FROM sessions WHERE source = ? AND source_path = ?",
+            [session.source.value, session.source_path],
+        ).fetchone()
     predecessors: tuple[str, ...] = ()
     if bound is not None:
         identity = str(bound[0])
