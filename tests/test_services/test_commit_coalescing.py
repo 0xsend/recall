@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
 from lane_harness import UNWATCHED_SESSION, WATCHED_SESSION, Lane, build_lane
 from recall.core.source_path import SourcePath
 from recall.db.source_files import SourceCatalog, source_key
 from recall.services.reconciler import Coalescer
+from recall.services.rpc_server import ClientConnection
 
 
 @pytest.fixture
@@ -778,5 +780,212 @@ def test_empty_schedule_cache_drops_on_disk_config_reload_and_pause_file_lift(
         token_before_lift = lane.server._database.snapshot_token()
         assert not await lane.server._serve_raw_turn()
         assert lane.server._database.snapshot_token() != token_before_lift
+
+    asyncio.run(scenario())
+
+
+class _RecordingClient:
+    def __init__(self) -> None:
+        self.notifications: list[tuple[str, dict[str, object]]] = []
+
+    async def send_notification(self, method: str, params: dict[str, object]) -> None:
+        self.notifications.append((method, params))
+
+    def as_connection(self) -> ClientConnection:
+        return cast(ClientConnection, self)
+
+
+def test_search_notifies_when_flush_budget_expires_with_sessions_waiting(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the bounded reader flush ends with sessions still waiting, search says so."""
+    from recall.services import rpc_server
+
+    now = _inject_clock(lane)
+    lane.append(lane.unwatched, "missed_unflushed_needle_xyz", uuid="unflushed-needle-1")
+    lane.append(lane.watched, "flushed_newer_line_xyz", uuid="flushed-newer-1")
+
+    original_index = lane.server._index_sessions_now
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def gated_index(paths, **kwargs):
+        started.set()
+        await gate.wait()
+        return await original_index(paths, **kwargs)
+
+    monkeypatch.setattr(lane.server, "_index_sessions_now", gated_index)
+    monkeypatch.setattr(rpc_server, "_COALESCE_READER_FLUSH_SECONDS", 0.05)
+
+    client = _RecordingClient()
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.unwatched)
+        now[0] = 101.0
+        await _observe_coalesced(lane, lane.watched)
+
+        # Both sessions are still waiting when the 0.05 s budget expires (1 in-flight + 1 held).
+        hits = await lane.server._handle_search(
+            {"query": "missed_unflushed_needle_xyz", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert hits == []
+        assert started.is_set()
+        flush_notices = [p for m, p in client.notifications if m == "flush_incomplete"]
+        assert flush_notices == [{"waiting_sessions": 2, "window_seconds": 10}]
+
+        status_during = await lane.server._handle_daemon_status({}, None)
+        assert status_during["reconciliation"]["coalesced_pending"] == 2
+
+        # Release the first in-flight commit and wait for it to finish; 1 session remains held.
+        gate.set()
+        for _ in range(50):
+            if not lane.server._flushing_coalesced:
+                break
+            await asyncio.sleep(0.01)
+        assert not lane.server._flushing_coalesced
+
+        # Pause so the second search leaves the remaining 1 session waiting.
+        await lane.server._handle_daemon_pause({}, None)
+        client2 = _RecordingClient()
+        hits2 = await lane.server._handle_search(
+            {"query": "missed_unflushed_needle_xyz", "mode": "keyword"},
+            client2.as_connection(),
+        )
+        assert hits2 == []
+        assert [p for m, p in client2.notifications if m == "flush_incomplete"] == [
+            {"waiting_sessions": 1, "window_seconds": 10}
+        ]
+        status_one = await lane.server._handle_daemon_status({}, None)
+        assert status_one["reconciliation"]["coalesced_pending"] == 1
+
+        # Resume and restore normal budget: search flushes the remaining session, finds the line,
+        # and emits no flush_incomplete notice.
+        await lane.server._handle_daemon_resume({}, None)
+        monkeypatch.setattr(rpc_server, "_COALESCE_READER_FLUSH_SECONDS", 1.0)
+        client3 = _RecordingClient()
+        hits3 = await lane.server._handle_search(
+            {"query": "missed_unflushed_needle_xyz", "mode": "keyword"},
+            client3.as_connection(),
+        )
+        assert any("missed_unflushed_needle_xyz" in str(hit) for hit in hits3)
+        assert [p for m, p in client3.notifications if m == "flush_incomplete"] == []
+        status_clear = await lane.server._handle_daemon_status({}, None)
+        assert status_clear["reconciliation"]["coalesced_pending"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_show_and_live_notify_on_incomplete_flush_while_list_and_stats_stay_silent(
+    lane: Lane,
+) -> None:
+    """show and live emit flush_incomplete with true counts; list and stats do not flush."""
+    _inject_clock(lane)
+    lane.append(lane.watched, "paused-show-live-line", uuid="paused-show-live-1")
+    lane.append(lane.unwatched, "paused-other-live-line", uuid="paused-show-live-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        await lane.server._handle_daemon_pause({}, None)
+
+        show_client = _RecordingClient()
+        shown = await lane.server._handle_show(
+            {"session_id": WATCHED_SESSION},
+            show_client.as_connection(),
+        )
+        assert shown["freshness"].current is False
+        assert shown["freshness"].lag_bytes and shown["freshness"].lag_bytes > 0
+        assert [p for m, p in show_client.notifications if m == "flush_incomplete"] == [
+            {"waiting_sessions": 1, "window_seconds": 10}
+        ]
+
+        live_client = _RecordingClient()
+        live_resp = await lane.server._handle_live(
+            {"all": True},
+            live_client.as_connection(),
+        )
+        assert [p for m, p in live_client.notifications if m == "flush_incomplete"] == [
+            {"waiting_sessions": 2, "window_seconds": 10}
+        ]
+        watched_row = next(
+            s
+            for s in live_resp["sessions"]
+            if s.source_session_id == WATCHED_SESSION or s.id == WATCHED_SESSION
+        )
+        assert watched_row.freshness.current is False
+        assert watched_row.freshness.lag_bytes and watched_row.freshness.lag_bytes > 0
+
+        # list and stats do not flush and emit no flush_incomplete notice.
+        list_client = _RecordingClient()
+        await lane.server._handle_list({}, list_client.as_connection())
+        assert list_client.notifications == []
+
+        stats_client = _RecordingClient()
+        await lane.server._handle_stats({}, stats_client.as_connection())
+        assert stats_client.notifications == []
+
+        # Resume and flush cleanly: show and live are quiet when nothing remains waiting.
+        await lane.server._handle_daemon_resume({}, None)
+        quiet_show_client = _RecordingClient()
+        shown_after = await lane.server._handle_show(
+            {"session_id": WATCHED_SESSION},
+            quiet_show_client.as_connection(),
+        )
+        assert shown_after["freshness"].current is True
+        assert quiet_show_client.notifications == []
+
+    asyncio.run(scenario())
+
+
+def test_search_project_scope_flushes_matching_project_without_flushing_others(
+    lane: Lane, tmp_path: Path
+) -> None:
+    """A --project search flushes matching coalesced sessions first and leaves others held."""
+    now = _inject_clock(lane)
+    alpha_repo = tmp_path / "repo-alpha"
+    beta_repo = tmp_path / "repo-beta"
+    (alpha_repo / ".git").mkdir(parents=True)
+    (beta_repo / ".git").mkdir(parents=True)
+
+    # Point each transcript's cwd at its own real git repo so parsed git_repo is distinct.
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(alpha_repo)),
+        encoding="utf-8",
+    )
+    lane.watched.write_text(
+        lane.watched.read_text(encoding="utf-8").replace("/home/dev/project", str(beta_repo)),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        # Commit the repo paths first so both sessions are already indexed with distinct git_repo.
+        await lane.server._index_sessions_now(
+            (
+                SourcePath("claude_code", str(lane.unwatched)),
+                SourcePath("claude_code", str(lane.watched)),
+            ),
+            allow_stored_read=True,
+        )
+
+        # Now append new lines to both; mark alpha older and beta newer.
+        # Without project scoping, beta would flush first.
+        lane.append(lane.unwatched, "alpha_project_needle_99", uuid="alpha-proj-1")
+        lane.append(lane.watched, "beta_project_newer_99", uuid="beta-proj-1")
+        await _observe_coalesced(lane, lane.unwatched)
+        now[0] = 101.0
+        await _observe_coalesced(lane, lane.watched)
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {"query": "alpha_project_needle_99", "project": "repo-alpha", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert any("alpha_project_needle_99" in str(hit) for hit in hits)
+        # No waiting sessions remain in alpha's scope -> no notice.
+        assert client.notifications == []
+        # Beta's newer write was untouched and remains held in the coalescer.
+        beta_key = source_key("claude_code", str(lane.watched))
+        assert lane.server._commit_coalescer.is_held(beta_key)
 
     asyncio.run(scenario())

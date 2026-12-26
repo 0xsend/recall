@@ -120,3 +120,83 @@ def test_empty_tool_search_guidance_does_not_render_probe_progress(monkeypatch, 
         assert "retry without --tool" in result.stderr
     else:
         assert "1 results without it (1 keyword matches)" in result.stderr
+
+
+@pytest.mark.parametrize("format_name", ["text", "json"])
+@pytest.mark.parametrize(
+    ("waiting", "expected_prefix"),
+    [
+        (
+            1,
+            "Warning: 1 session has lines from the last 10 seconds that are not searchable yet; "
+            "run the search again to include them.",
+        ),
+        (
+            3,
+            "Warning: 3 sessions have lines from the last 10 seconds that are not searchable yet; "
+            "run the search again to include them.",
+        ),
+    ],
+)
+def test_search_flush_incomplete_notice_stays_on_stderr(
+    monkeypatch, format_name, waiting, expected_prefix
+):
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+
+    def call(_method, _params, *, on_notification):
+        on_notification(
+            "flush_incomplete",
+            {"waiting_sessions": waiting, "window_seconds": 10},
+        )
+        return []
+
+    monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+    result = CliRunner().invoke(app, ["search", "needle", "--format", format_name])
+    assert result.exit_code == 0
+    assert expected_prefix in result.stderr
+    if format_name == "json":
+        assert json.loads(result.stdout) == []
+
+
+def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
+    from recall.cli import live as live_cli
+    from recall.cli import show as show_cli
+
+    def show_call(_method, _params, *, on_notification=None):
+        if on_notification is not None:
+            on_notification("flush_incomplete", {"waiting_sessions": 1, "window_seconds": 10})
+        return {
+            "id": "s1",
+            "source": "claude_code",
+            "messages": [],
+            "freshness": {"current": False, "lag_bytes": 42, "limitations": []},
+        }
+
+    def live_call(_method, _params, *, on_notification=None):
+        if on_notification is not None:
+            on_notification("flush_incomplete", {"waiting_sessions": 2, "window_seconds": 10})
+        return {
+            "sessions": [],
+            "coverage": {"complete": True},
+            "watching": True,
+            "next_cursor": None,
+        }
+
+    monkeypatch.setattr(show_cli, "rpc_call_or_error", show_call)
+    monkeypatch.setattr(live_cli, "rpc_call_or_error", live_call)
+
+    show_res = CliRunner().invoke(app, ["show", "s1", "--json"])
+    assert show_res.exit_code == 0
+    assert (
+        "Warning: 1 session has lines from the last 10 seconds that are not saved yet; "
+        "run show again to include them."
+    ) in show_res.stderr
+    assert json.loads(show_res.stdout)["freshness"]["current"] is False
+
+    live_res = CliRunner().invoke(app, ["live", "--json"])
+    assert live_res.exit_code == 0
+    assert (
+        "Warning: 2 sessions have lines from the last 10 seconds that are not saved yet; "
+        "run live again to include them."
+    ) in live_res.stderr
+    assert json.loads(live_res.stdout)["coverage"]["complete"] is True

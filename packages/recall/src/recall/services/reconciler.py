@@ -664,6 +664,10 @@ class Coalescer:
     def enabled(self) -> bool:
         return self._quiet_seconds > 0 and self._max_seconds > 0
 
+    @property
+    def max_seconds(self) -> float:
+        return self._max_seconds
+
     def configure(self, *, quiet_seconds: float, max_seconds: float) -> None:
         if quiet_seconds < 0 or max_seconds < 0:
             raise ValueError("coalescer windows must be non-negative")
