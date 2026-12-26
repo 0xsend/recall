@@ -15,14 +15,25 @@ from enum import StrEnum
 from functools import wraps
 from typing import Any, Literal
 
-SPANS_MAX = 256
+SPANS_MAX = 32
+ACTIVE_SPANS_MAX = 128
 # CPU attribution has its own ring: wait/read bookkeeping cannot evict an
-# operation's cost before the ten-second diagnostics flush.
+# operation's cost before the ten-second diagnostics flush. When an interval
+# exceeds this capacity, snapshot() suppresses the partial ring and counts all
+# of its spans in dropped_cpu_spans (idle attribution fails closed on any drop).
 CPU_SPANS_MAX = 1024
 # The recent-span ring evicts by age, so a burst after a slow operation would push it out
 # before the sample. Each interval also keeps this many of the longest spans per stage.
-SLOWEST_SPANS_PER_STAGE = 4
+SLOWEST_SPANS_PER_STAGE = 2
+LABEL_CHARS_MAX = 64
+BACKEND_NAME_CHARS_MAX = 64
+BACKEND_MODEL_CHARS_MAX = 128
 DURATION_BUCKETS_SECONDS = (0.001, 0.01, 0.1, 1.0, 5.0, 30.0)
+
+
+def bound_text(text: str, limit: int) -> str:
+    """Return printable ASCII text whose JSON encoding adds no escape bytes."""
+    return "".join(ch if " " <= ch <= "~" and ch not in ('"', "\\") else "_" for ch in text[:limit])
 
 
 class Stage(StrEnum):
@@ -161,6 +172,7 @@ class Recorder:
         self.gauges: dict[Gauge, float] = {}
         self.spans: deque[SpanRecord] = deque(maxlen=SPANS_MAX)
         self.cpu_spans: deque[SpanRecord] = deque(maxlen=CPU_SPANS_MAX)
+        self._cpu_spans_overflowed = False
         self.dropped_cpu_spans = 0
         # Min-heaps of (duration, id, record); the root is the first to give way.
         self.slowest: dict[Stage, list[tuple[float, int, SpanRecord]]] = {}
@@ -173,13 +185,17 @@ class Recorder:
         with self.lock:
             self.sequence += 1
             identifier = self.sequence
-            if len(self.active) < SPANS_MAX:
+            if len(self.active) < ACTIVE_SPANS_MAX:
                 self.active[identifier] = (stage, start, parent)
             else:
                 self.dropped_active += 1
             return identifier
 
     def finish(self, record: SpanRecord) -> None:
+        if record.label is not None:
+            bounded_label = bound_text(record.label, LABEL_CHARS_MAX)
+            if bounded_label != record.label:
+                record = replace(record, label=bounded_label)
         duration = record.end - record.start
         with self.lock:
             self.active.pop(record.id, None)
@@ -196,8 +212,14 @@ class Recorder:
                 aggregate.thread_cpu_samples += 1
             if record.process_cpu_seconds is not None:
                 aggregate.process_cpu_samples += 1
-                self.dropped_cpu_spans += len(self.cpu_spans) == CPU_SPANS_MAX
-                self.cpu_spans.append(record)
+                if self._cpu_spans_overflowed:
+                    self.dropped_cpu_spans += 1
+                elif len(self.cpu_spans) == CPU_SPANS_MAX:
+                    self._cpu_spans_overflowed = True
+                    self.dropped_cpu_spans += len(self.cpu_spans) + 1
+                    self.cpu_spans.clear()
+                else:
+                    self.cpu_spans.append(record)
             bucket = next(
                 (i for i, upper in enumerate(DURATION_BUCKETS_SECONDS) if duration <= upper),
                 len(DURATION_BUCKETS_SECONDS),
@@ -242,6 +264,7 @@ class Recorder:
             )
             self.spans.clear()
             self.cpu_spans.clear()
+            self._cpu_spans_overflowed = False
             self.slowest.clear()
             return result
 
@@ -264,7 +287,7 @@ class Span:
         self.stage = stage
         self.thread_cpu = thread_cpu
         self.process_cpu = thread_cpu or process_cpu
-        self.label = label[:256] if label is not None else None
+        self.label = bound_text(label, LABEL_CHARS_MAX) if label is not None else None
         self.recorder = current.get()
         self.token: Token[int | None] | None = None
 
@@ -356,7 +379,11 @@ def backend_loaded(
     if recorder is not None:
         with recorder.lock:
             recorder.backend = Backend(
-                backend, device, model[:256], runtime[:64], cache_limit_bytes=cache_limit_bytes
+                bound_text(backend, BACKEND_NAME_CHARS_MAX),
+                bound_text(device, BACKEND_NAME_CHARS_MAX),
+                bound_text(model, BACKEND_MODEL_CHARS_MAX),
+                bound_text(runtime, BACKEND_NAME_CHARS_MAX),
+                cache_limit_bytes=cache_limit_bytes,
             )
 
 
