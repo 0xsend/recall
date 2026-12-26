@@ -182,6 +182,7 @@ class SourceProgress:
     committed_generation: int
     last_serviced_seq: int
     last_error: str | None
+    next_retry_at: float
     current: bool
     capture_limit_parked: bool
 
@@ -616,7 +617,7 @@ class SourceCatalog:
             raise ValueError("progress batch must contain 1..256 sources")
         rows = self._conn.execute(
             f"""SELECT source, source_path, desired_generation, committed_generation,
-                       last_serviced_seq, last_error, ({SOURCE_CURRENT}),
+                       last_serviced_seq, last_error, next_retry_at, ({SOURCE_CURRENT}),
                        ({SOURCE_PARKED_UNSUPPORTED_LIMIT})
                 FROM source_files WHERE source_key IN (SELECT UNNEST(?))""",
             [[source_key(source, path) for source, path in keys]],
