@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import NamedTuple, cast
 
@@ -17,7 +17,6 @@ import duckdb
 from recall.core.models import NORMALIZATION_CHECKPOINT_BYTES_MAX
 from recall.core.source_path import SourcePath
 from recall.core.types import Source
-from recall.db.connection import registered_relation
 from recall.db.mutations import execute_count
 from recall.db.queries import _bound_identifiers
 from recall.db.source_keywords import KEYWORD_OWNERS, KeywordMembership, keyword_membership
@@ -210,6 +209,17 @@ class DueWork:
     ready: bool
     # When the next source outside `ready` comes due (epoch seconds).
     next_at: float | None
+
+
+@dataclass(frozen=True)
+class ScheduleLanes:
+    """All three scheduling lanes and the earliest retry deadline from one catalog scan."""
+
+    active: list[PendingSource]
+    recent: list[PendingSource]
+    oldest: list[PendingSource]
+    next_retry_at: float | None
+    claimed_by_key: dict[str, SourceFile] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1040,7 +1050,7 @@ class SourceCatalog:
         ).fetchone()
         return self._file(row) if row is not None else None
 
-    def priority_pending(
+    def schedule_lanes(
         self,
         active_paths: set[str],
         *,
@@ -1049,16 +1059,110 @@ class SourceCatalog:
         requested_paths: tuple[SourcePath, ...] = (),
         active_since_ns: int | None = None,
         excluded_keys: tuple[str, ...] = (),
-    ) -> tuple[list[PendingSource], list[PendingSource], list[PendingSource]]:
-        """Keep all three lanes inside one 256-row preparation roster."""
+    ) -> ScheduleLanes:
+        """Build all three bounded lanes and the next retry deadline in one catalog scan."""
         if not 1 <= limit <= 256:
             raise ValueError("limit must be between 1 and 256")
         limit = min(limit, 256 // 3)
         scope, scope_args = _lane_scope(eligible_roots, requested_paths, excluded_keys)
+        now = self._clock()
+
+        # Fast path for ordinary operation (<= 256 pending rows): narrow scan of
+        # pending keys only, followed by a PK lookup for non-excluded candidates.
+        narrow_rows = self._conn.execute(
+            f"""SELECT source_key
+                FROM source_files
+                WHERE {_PENDING} AND next_retry_at < ?
+                LIMIT 257""",
+            [_PARKED_RETRY_FLOOR],
+        ).fetchall()
+        if len(narrow_rows) <= 256:
+            excluded_set = set(excluded_keys)
+            candidate_keys = [
+                cast(str, row[0]) for row in narrow_rows if cast(str, row[0]) not in excluded_set
+            ]
+            if not candidate_keys:
+                return ScheduleLanes([], [], [], None)
+            placeholders = ", ".join("?" for _ in candidate_keys)
+            fast_rows = self._conn.execute(
+                f"""SELECT {_SOURCE_FILE_COLUMNS}, source_key, first_pending_seq
+                    FROM source_files
+                    WHERE source_key IN ({placeholders})""",
+                candidate_keys,
+            ).fetchall()
+            requested_keys = {source_key(key.source, key.path) for key in requested_paths}
+            roots_set = set(eligible_roots) if eligible_roots is not None else None
+            next_retry_at: float | None = None
+            active_items: list[tuple[tuple[int, float, str, str], PendingSource]] = []
+            recent_items: list[tuple[tuple[int, float, str, str], PendingSource]] = []
+            oldest_items: list[tuple[tuple[int, float, str, str], PendingSource]] = []
+            claimed_by_key: dict[str, SourceFile] = {}
+            for row in fast_rows:
+                path = cast(str, row[0])
+                src = cast(str, row[1])
+                root_path = cast(str, row[2])
+                skey = cast(str, row[24])
+                if (
+                    roots_set is not None
+                    and (src, root_path) not in roots_set
+                    and skey not in requested_keys
+                ):
+                    continue
+                retry_at = float(row[7])
+                if retry_at > now:
+                    if next_retry_at is None or retry_at < next_retry_at:
+                        next_retry_at = retry_at
+                    continue
+                desired_gen = int(row[3])
+                committed_gen = int(row[4])
+                first_pending_at = float("inf") if row[5] is None else float(row[5])
+                last_serviced_seq = int(row[8])
+                committed_offset = int(row[10])
+                mtime_ns = int(row[18])
+                size = int(row[19])
+                sidecar_mtime_ns = int(row[20])
+                first_pending_seq = int(row[25])
+                latest_mtime = max(mtime_ns, sidecar_mtime_ns)
+                is_recent = active_since_ns is None or latest_mtime >= active_since_ns
+                caught_up = desired_gen == committed_gen and committed_offset == size
+                has_activity_evidence = (
+                    not caught_up
+                    and (path in active_paths or (active_since_ns is not None and is_recent))
+                ) or (skey in requested_keys)
+                is_active = committed_gen > 0 and has_activity_evidence
+                pending = PendingSource(src, path, is_active)
+                claimed_by_key[skey] = self._file(row[:24])
+                fair_key = (max(last_serviced_seq, first_pending_seq), first_pending_at, src, path)
+                if is_active:
+                    active_items.append((fair_key, pending))
+                elif is_recent:
+                    recent_key = (
+                        -latest_mtime,
+                        -first_pending_at if row[5] is not None else float("inf"),
+                        src,
+                        path,
+                    )
+                    recent_items.append((recent_key, pending))
+                oldest_items.append((fair_key, pending))
+            active_items.sort(key=lambda pair: pair[0])
+            recent_items.sort(key=lambda pair: pair[0])
+            oldest_items.sort(key=lambda pair: pair[0])
+            return ScheduleLanes(
+                [item for _, item in active_items[:limit]],
+                [item for _, item in recent_items[:limit]],
+                [item for _, item in oldest_items[:limit]],
+                next_retry_at,
+                claimed_by_key,
+            )
+
         recent = "TRUE"
-        recent_args: list[str | int] = []
-        activity_evidence = "source_path IN (SELECT path FROM _recall_active_paths)"
-        activity_args: list[str | int] = []
+        recent_args: list[object] = []
+        activity_args: list[object] = []
+        if active_paths:
+            activity_evidence = "source_path IN (SELECT UNNEST(CAST(? AS VARCHAR[])))"
+            activity_args.append(list(active_paths))
+        else:
+            activity_evidence = "FALSE"
         if active_since_ns is not None:
             recent = "GREATEST(mtime_ns, sidecar_mtime_ns) >= ?"
             recent_args.append(active_since_ns)
@@ -1081,39 +1185,92 @@ class SourceCatalog:
         fair_order = (
             "GREATEST(last_serviced_seq, first_pending_seq), first_pending_at, source, source_path"
         )
-
-        def query(clause: str, args: Sequence[str | int], order: str) -> list[PendingSource]:
-            rows = self._pending_rows(
-                clause,
-                args,
+        rows = self._conn.execute(
+            f"""WITH scoped AS (
+                    SELECT source, source_path, source_key,
+                           mtime_ns, sidecar_mtime_ns,
+                           first_pending_at, first_pending_seq, last_serviced_seq,
+                           next_retry_at,
+                           ({activity}) AS is_active
+                    FROM source_files
+                    WHERE {_PENDING} AND next_retry_at < ?{scope}
+                ),
+                due AS (
+                    SELECT source, source_path, mtime_ns, sidecar_mtime_ns,
+                           first_pending_at, first_pending_seq, last_serviced_seq,
+                           is_active
+                    FROM scoped
+                    WHERE next_retry_at <= ?
+                )
+                (SELECT 1 AS lane, source, source_path, is_active, NULL::DOUBLE AS retry_at
+                 FROM due
+                 WHERE is_active
+                 ORDER BY {fair_order}
+                 LIMIT ?)
+                UNION ALL
+                (SELECT 2 AS lane, source, source_path, is_active, NULL::DOUBLE AS retry_at
+                 FROM due
+                 WHERE NOT is_active AND ({recent})
+                 ORDER BY GREATEST(mtime_ns, sidecar_mtime_ns) DESC, first_pending_at DESC,
+                          source, source_path
+                 LIMIT ?)
+                UNION ALL
+                (SELECT 3 AS lane, source, source_path, is_active, NULL::DOUBLE AS retry_at
+                 FROM due
+                 ORDER BY {fair_order}
+                 LIMIT ?)
+                UNION ALL
+                (SELECT 0 AS lane, NULL::VARCHAR AS source, NULL::VARCHAR AS source_path,
+                        FALSE AS is_active, MIN(next_retry_at) AS retry_at
+                 FROM scoped
+                 WHERE next_retry_at > ?)""",
+            [
+                *activity_args,
+                _PARKED_RETRY_FLOOR,
+                *scope_args,
+                now,
                 limit,
-                order,
-                activity=activity,
-                activity_args=activity_args,
-            )
-            return [
-                PendingSource(cast(str, row[0]), cast(str, row[1]), bool(row[-1])) for row in rows
-            ]
+                *recent_args,
+                limit,
+                limit,
+                now,
+            ],
+        ).fetchall()
+        active: list[PendingSource] = []
+        recent_rows: list[PendingSource] = []
+        oldest: list[PendingSource] = []
+        next_retry_at_cte: float | None = None
+        for lane, src, path, is_active, retry_at in rows:
+            if lane == 1:
+                active.append(PendingSource(cast(str, src), cast(str, path), bool(is_active)))
+            elif lane == 2:
+                recent_rows.append(PendingSource(cast(str, src), cast(str, path), bool(is_active)))
+            elif lane == 3:
+                oldest.append(PendingSource(cast(str, src), cast(str, path), bool(is_active)))
+            elif lane == 0 and retry_at is not None:
+                next_retry_at_cte = float(retry_at)
+        return ScheduleLanes(active, recent_rows, oldest, next_retry_at_cte)
 
-        import pyarrow as pa
-
-        # One typed relation serves every lane without per-path scalar conversion.
-        # This connection belongs to the scheduling snapshot, including registration.
-        table = pa.table({"path": pa.array(list(active_paths), type=pa.string())})
-        with registered_relation(self._conn, "_recall_active_paths", table):
-            active = query(
-                "AND is_active" + scope,
-                scope_args,
-                fair_order,
-            )
-            recent_rows = query(
-                f"AND NOT is_active AND ({recent})" + scope,
-                recent_args + scope_args,
-                "GREATEST(mtime_ns, sidecar_mtime_ns) DESC, first_pending_at DESC, "
-                "source, source_path",
-            )
-            oldest = query(scope, scope_args, fair_order)
-            return active, recent_rows, oldest
+    def priority_pending(
+        self,
+        active_paths: set[str],
+        *,
+        limit: int = 256,
+        eligible_roots: tuple[tuple[str, str], ...] | None = None,
+        requested_paths: tuple[SourcePath, ...] = (),
+        active_since_ns: int | None = None,
+        excluded_keys: tuple[str, ...] = (),
+    ) -> tuple[list[PendingSource], list[PendingSource], list[PendingSource]]:
+        """Keep all three lanes inside one 256-row preparation roster."""
+        lanes = self.schedule_lanes(
+            active_paths,
+            limit=limit,
+            eligible_roots=eligible_roots,
+            requested_paths=requested_paths,
+            active_since_ns=active_since_ns,
+            excluded_keys=excluded_keys,
+        )
+        return lanes.active, lanes.recent, lanes.oldest
 
     def _query_pending(
         self,

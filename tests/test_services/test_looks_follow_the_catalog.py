@@ -54,6 +54,7 @@ class Row:
     root: str
     missing: bool
     facts: Facts
+    pending: bool = False
 
     @property
     def mtime_ns(self) -> int:
@@ -96,11 +97,12 @@ class Host:
         found = await self.server._run_readonly(
             lambda conn: conn.execute(
                 """SELECT source_path, root_path, missing, dev, inode, ctime_ns, mtime_ns, size,
-                          sidecar_mtime_ns FROM source_files WHERE source = ?""",
+                          sidecar_mtime_ns, desired_generation > committed_generation
+                   FROM source_files WHERE source = ?""",
                 [SOURCE],
             ).fetchall()
         )
-        return {row[0]: Row(row[1], row[2], tuple(row[3:])) for row in found}
+        return {row[0]: Row(row[1], row[2], tuple(row[3:9]), bool(row[9])) for row in found}
 
     def one(self) -> Path | None:
         """Any transcript, but mostly the one last written: that is where work overlaps."""
@@ -304,13 +306,28 @@ class Host:
 
         async def behind() -> set[str]:
             disk = self.on_disk()
-            return {
-                path
-                for path, row in (await self.rows()).items()
-                if self.owns(row)
-                and row.mtime_ns >= since_ns
-                and disk.get(path, row.facts) != row.facts
-            }
+            coalescer = self.server._commit_coalescer
+            result: set[str] = set()
+            for path, row in (await self.rows()).items():
+                if not (self.owns(row) and row.mtime_ns >= since_ns):
+                    continue
+                disk_facts = disk.get(path, row.facts)
+                if disk_facts == row.facts:
+                    continue
+                # A session already held in the coalescer keeps its first durable
+                # pending observation until commit; only its size/mtime/ctime may
+                # trail disk while dev, inode, and sidecar stay level.
+                key = source_key(SOURCE, path)
+                if (
+                    coalescer.is_held(key)
+                    and not coalescer.ready(key)
+                    and row.pending
+                    and disk_facts[:2] == row.facts[:2]
+                    and disk_facts[5] == row.facts[5]
+                ):
+                    continue
+                result.add(path)
+            return result
 
         recent = [
             Path(path)
