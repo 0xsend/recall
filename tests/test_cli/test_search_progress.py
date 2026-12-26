@@ -129,12 +129,12 @@ def test_empty_tool_search_guidance_does_not_render_probe_progress(monkeypatch, 
         (
             1,
             "note: 1 session has recent lines (from the last 10s) not searchable yet; "
-            "run the search again to include them.",
+            "run the search again in about 10 seconds to include them.",
         ),
         (
             3,
             "note: 3 sessions have recent lines (from the last 10s) not searchable yet; "
-            "run the search again to include them.",
+            "run the search again in about 10 seconds to include them.",
         ),
     ],
 )
@@ -184,7 +184,7 @@ def test_search_flush_incomplete_deduplicates_recent_writes_and_omits_no_hit_adv
     assert result.exit_code == 0
     assert (
         "note: 2 sessions have recent lines (from the last 10s) not searchable yet; "
-        "run the search again to include them."
+        "run the search again in about 10 seconds to include them."
     ) in result.stderr
     assert "active sessions have recent lines" not in result.stderr
     assert "no matches for" not in result.stderr
@@ -254,7 +254,7 @@ def test_scoped_search_flush_incomplete_names_scope_and_unknown_sessions(monkeyp
     assert (
         run(["--project", "alpha"], {"waiting_sessions": 2, "window_seconds": 10})
         == "note: 2 sessions in project alpha have recent lines (from the last 10s) "
-        "not searchable yet; run the search again to include them.\n"
+        "not searchable yet; run the search again in about 10 seconds to include them.\n"
     )
     assert (
         run(
@@ -262,7 +262,7 @@ def test_scoped_search_flush_incomplete_names_scope_and_unknown_sessions(monkeyp
             {"waiting_sessions": 2, "window_seconds": 10, "unknown_scope_sessions": 2},
         )
         == "note: 2 new sessions (project not yet known) have recent lines (from the last 10s) "
-        "not searchable yet; run the search again to include them.\n"
+        "not searchable yet; run the search again in about 10 seconds to include them.\n"
     )
     assert (
         run(
@@ -271,17 +271,17 @@ def test_scoped_search_flush_incomplete_names_scope_and_unknown_sessions(monkeyp
         )
         == "note: 1 session in project alpha and 2 new sessions (project not yet known) "
         "have recent lines (from the last 10s) not searchable yet; "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
     assert (
         run(["--source", "codex"], {"waiting_sessions": 1, "window_seconds": 10})
         == "note: 1 codex session has recent lines (from the last 10s) not searchable yet; "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
     assert (
         run(["--session", "s1"], {"waiting_sessions": 1, "window_seconds": 10})
         == "note: session s1 has recent lines (from the last 10s) not searchable yet; "
-        "run the search again, or run `recall show s1 --fresh`.\n"
+        "run the search again in about 10 seconds, or run `recall show s1 --fresh`.\n"
     )
     assert (
         run(
@@ -290,7 +290,7 @@ def test_scoped_search_flush_incomplete_names_scope_and_unknown_sessions(monkeyp
         )
         == "note: 2 sessions have recent lines (from the last 10s) not searchable yet "
         "(session s1 is not indexed yet, so it may be among them); "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
 
 
@@ -314,7 +314,7 @@ def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch)
         )
         == "note: some waiting sessions were not checked "
         "(whether project alpha is among them is not known); "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
     assert (
         run(
@@ -323,7 +323,7 @@ def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch)
         )
         == "note: some waiting sessions were not checked "
         "(whether codex sessions are among them is not known); "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
     assert (
         run(
@@ -332,7 +332,7 @@ def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch)
         )
         == "note: some waiting sessions were not checked "
         "(whether session s1 is among them is not known); "
-        "run the search again, or run `recall show s1 --fresh`.\n"
+        "run the search again in about 10 seconds, or run `recall show s1 --fresh`.\n"
     )
     assert (
         run(
@@ -341,5 +341,5 @@ def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch)
         )
         == "note: 1 session in project alpha has recent lines (from the last 10s) "
         "not searchable yet, and other waiting sessions were not checked; "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )

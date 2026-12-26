@@ -439,7 +439,7 @@ def test_search_notes_recent_writes_and_keeps_its_guidance(
     assert "keyword index is not ready" not in recent.stderr
     expected_note = (
         "note: active sessions have recent lines not searchable yet; "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
     if not rows:
         # When recent writes may be missing and nothing was found, omit the generic zero-hit advice.
@@ -547,14 +547,15 @@ def test_scoped_poll_search_explains_unknown_scope_and_skips_clean_source(
     assert dirty_src.exit_code == 0
     assert (
         dirty_src.stderr == "note: codex sessions have recent lines not searchable yet; "
-        "run the search again to include them.\n"
+        "run the search again in about 10 seconds to include them.\n"
     )
 
     proj = CliRunner().invoke(app, ["search", "needle", "--project", "solo", "--format", "text"])
     assert proj.exit_code == 0
     assert (
         proj.stderr == "note: active sessions have recent lines not searchable yet "
-        "(whether project solo is affected is not known); run the search again to include them.\n"
+        "(whether project solo is affected is not known); "
+        "run the search again in about 10 seconds to include them.\n"
     )
 
 

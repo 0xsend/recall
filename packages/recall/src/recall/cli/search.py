@@ -36,6 +36,7 @@ from recall.cli.status_notices import (
 from recall.cli.utils import (
     parse_flush_incomplete_notice,
     render_flush_incomplete_notice,
+    search_again_advice,
     with_fleet_host,
 )
 from recall.core.config import AppConfig
@@ -287,8 +288,7 @@ def _scoped_recent_writes_note(
     scoped = project is not None or source is not None or session is not None
     if not scoped:
         return (
-            "note: active sessions have recent lines not searchable yet; "
-            "run the search again to include them."
+            f"note: active sessions have recent lines not searchable yet; {search_again_advice()}"
         )
     # In watch mode the daemon looks for this scope's recent writes before the
     # read and sends `flush_incomplete` for any it could not save or place, so
@@ -299,21 +299,18 @@ def _scoped_recent_writes_note(
         return (
             "note: active sessions have recent lines not searchable yet "
             f"(whether session {session} is affected is not known); "
-            f"run the search again, or run `recall show {session} --fresh`."
+            f"{search_again_advice(session=session)}"
         )
     if project is not None:
         return (
             "note: active sessions have recent lines not searchable yet "
             f"(whether project {project} is affected is not known); "
-            "run the search again to include them."
+            f"{search_again_advice()}"
         )
     assert source is not None
     if _source_has_pending_coverage(reconciliation, source) is False:
         return None
-    return (
-        f"note: {source} sessions have recent lines not searchable yet; "
-        "run the search again to include them."
-    )
+    return f"note: {source} sessions have recent lines not searchable yet; {search_again_advice()}"
 
 
 _UNSET_RECENT_WRITES = object()
@@ -365,7 +362,7 @@ def _emit_search_guidance(
         if recent_writes_note is _UNSET_RECENT_WRITES:
             note: str | None = (
                 "note: active sessions have recent lines not searchable yet; "
-                "run the search again to include them."
+                f"{search_again_advice()}"
             )
         else:
             note = recent_writes_note if isinstance(recent_writes_note, str) else None

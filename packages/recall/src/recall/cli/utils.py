@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 import typer
 
@@ -116,11 +116,25 @@ class FlushIncompleteNotice:
     on_other_pages: int = 0
 
 
+# A write to a stored session is searchable within this time (REQ-RECON-034).
+RECENT_WRITE_WINDOW_SECONDS = 10
+
+
+def search_again_advice(
+    window_seconds: int = RECENT_WRITE_WINDOW_SECONDS, *, session: str | None = None
+) -> str:
+    """Say when a repeated search finds the missing lines, and what needs no waiting."""
+    again = f"run the search again in about {window_seconds} seconds"
+    if session is not None:
+        return f"{again}, or run `recall show {session} --fresh`."
+    return f"{again} to include them."
+
+
 def format_flush_incomplete_notice(
     waiting_sessions: int,
     *,
-    window_seconds: int = 10,
-    action: str = "search",
+    window_seconds: int = RECENT_WRITE_WINDOW_SECONDS,
+    action: Literal["search", "show"] = "search",
     project: str | None = None,
     source: str | None = None,
     session: str | None = None,
@@ -136,23 +150,23 @@ def format_flush_incomplete_notice(
                 return (
                     "note: some waiting sessions were not checked "
                     f"(whether session {session} is among them is not known); "
-                    f"run the search again, or run `recall show {session} --fresh`."
+                    f"{search_again_advice(window_seconds, session=session)}"
                 )
             if project is not None:
                 return (
                     "note: some waiting sessions were not checked "
                     f"(whether project {project} is among them is not known); "
-                    "run the search again to include them."
+                    f"{search_again_advice(window_seconds)}"
                 )
             if source is not None:
                 return (
                     "note: some waiting sessions were not checked "
                     f"(whether {source} sessions are among them is not known); "
-                    "run the search again to include them."
+                    f"{search_again_advice(window_seconds)}"
                 )
             return (
                 "note: some waiting sessions were not checked and may have recent lines "
-                "not searchable yet; run the search again to include them."
+                f"not searchable yet; {search_again_advice(window_seconds)}"
             )
         extra = ", and other waiting sessions were not checked" if uninspected_waiting else ""
         if session is not None:
@@ -161,11 +175,11 @@ def format_flush_incomplete_notice(
                 return (
                     f"note: {waiting} {noun} recent lines (from the last "
                     f"{window_seconds}s) not searchable yet{extra} (session {session} is not "
-                    "indexed yet, so it may be among them); run the search again to include them."
+                    f"indexed yet, so it may be among them); {search_again_advice(window_seconds)}"
                 )
             return (
                 f"note: session {session} has recent lines (from the last {window_seconds}s) "
-                f"not searchable yet; run the search again, or run `recall show {session} --fresh`."
+                f"not searchable yet; {search_again_advice(window_seconds, session=session)}"
             )
         if project is not None:
             matched = waiting - unknown
@@ -175,7 +189,7 @@ def format_flush_incomplete_notice(
                 return (
                     f"note: {matched} {m_noun} in project {project} and {unknown} {u_noun} "
                     f"(project not yet known) have recent lines (from the last {window_seconds}s) "
-                    f"not searchable yet{extra}; run the search again to include them."
+                    f"not searchable yet{extra}; {search_again_advice(window_seconds)}"
                 )
             if unknown > 0:
                 u_noun = "new session" if unknown == 1 else "new sessions"
@@ -183,42 +197,36 @@ def format_flush_incomplete_notice(
                 return (
                     f"note: {unknown} {u_noun} (project not yet known) {verb} recent lines "
                     f"(from the last {window_seconds}s) not searchable yet{extra}; "
-                    "run the search again to include them."
+                    f"{search_again_advice(window_seconds)}"
                 )
             m_noun = "session" if waiting == 1 else "sessions"
             verb = "has" if waiting == 1 else "have"
             return (
                 f"note: {waiting} {m_noun} in project {project} {verb} recent lines "
                 f"(from the last {window_seconds}s) not searchable yet{extra}; "
-                "run the search again to include them."
+                f"{search_again_advice(window_seconds)}"
             )
         if source is not None:
             noun = "session has" if waiting == 1 else "sessions have"
             return (
                 f"note: {waiting} {source} {noun} recent lines (from the last "
                 f"{window_seconds}s) not searchable yet{extra}; "
-                "run the search again to include them."
+                f"{search_again_advice(window_seconds)}"
             )
         noun = "session has" if waiting == 1 else "sessions have"
         return (
             f"note: {waiting} {noun} recent lines (from the last {window_seconds}s) "
-            f"not searchable yet{extra}; run the search again to include them."
+            f"not searchable yet{extra}; {search_again_advice(window_seconds)}"
         )
-    if action == "show" and waiting == 0:
+    if waiting == 0:
         return (
             "note: whether this session has recent lines not saved yet could not be checked; "
             "run `recall show --fresh` to catch up."
         )
-    if action == "show":
-        noun = "session has" if waiting_sessions == 1 else "sessions have"
-        return (
-            f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
-            "not saved yet; run `recall show --fresh` to catch up."
-        )
-    noun = "session has" if waiting_sessions == 1 else "sessions have"
+    noun = "session has" if waiting == 1 else "sessions have"
     return (
-        f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
-        f"not saved yet; run {action} again to include them."
+        f"note: {waiting} {noun} recent lines (from the last {window_seconds}s) "
+        "not saved yet; run `recall show --fresh` to catch up."
     )
 
 
@@ -296,11 +304,11 @@ def parse_flush_incomplete_notice(
         return None
     if waiting == 0 and not uninspected:
         return None
-    window = payload.get("window_seconds", 10)
+    window = payload.get("window_seconds", RECENT_WRITE_WINDOW_SECONDS)
     window_int = (
         int(window)
         if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0
-        else 10
+        else RECENT_WRITE_WINDOW_SECONDS
     )
 
     def part_of_waiting(field: str) -> int:
@@ -322,7 +330,7 @@ def render_flush_incomplete_notice(
     method: str,
     payload: dict[str, Any],
     *,
-    action: str = "search",
+    action: Literal["search", "show"] = "search",
     project: str | None = None,
     source: str | None = None,
     session: str | None = None,
