@@ -786,6 +786,24 @@ def test_daemon_status_names_every_blocking_root_and_its_reason(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("count", [0, 2])
+def test_daemon_status_names_folders_that_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    status = _base_status()
+    status["reconciliation"] = {
+        **_reconciliation(),
+        "unreadable_folders": {"count": count, "first_path": "/made/up" if count else None},
+    }
+    monkeypatch.setattr("recall.cli.daemon.rpc_call_or_error", lambda *_args, **_kwargs: status)
+
+    result = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    named = "folders that cannot be read: 2 (first: /made/up)" in result.stdout
+    assert named == (count == 2)
+
+
 def test_daemon_status_requests_a_small_source_page_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

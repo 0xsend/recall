@@ -298,6 +298,13 @@ class ReconciliationCoverage(SourcePage):
     index_migration: dict[str, object]
 
 
+class UnreadableFolders(TypedDict):
+    """The folders under the session roots that the last walks could not read."""
+
+    count: int
+    first_path: str | None
+
+
 class ReconciliationStatus(ReconciliationCoverage):
     """The `reconciliation` block a running daemon's status carries.
 
@@ -305,6 +312,7 @@ class ReconciliationStatus(ReconciliationCoverage):
     fields from this type, so every key the daemon reports is projectable.
     """
 
+    unreadable_folders: UnreadableFolders
     noticed_pending: int
     coalesced_pending: int
     keyword_search_state: KeywordSearchState

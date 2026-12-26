@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import threading
@@ -186,6 +187,27 @@ def _settled(identity: tuple[int, int, int, int], listed_at_ns: int) -> bool:
     return listed_at_ns - max(identity[2:]) > _TIMESTAMP_SETTLE_NS
 
 
+def _can_be_read(directory: Path) -> bool:
+    """Whether a walk would now get past a folder that stopped it before."""
+    try:
+        _stat_directory(str(directory))
+        with os.scandir(directory) as iterator:
+            for _ in iterator:
+                pass
+        _require_search(directory)
+    except FileNotFoundError:
+        # Only a walk can say what its absence means.
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _require_search(directory: Path) -> None:
+    """Raise unless what the directory lists can also be reached."""
+    os.stat(os.path.join(directory, "."))
+
+
 class WalkRequired(Exception):
     """Only a complete walk can say what a change means."""
 
@@ -197,6 +219,9 @@ class DiscoveryScope:
     membership before captures are streamed. A failed scope can admit observed
     content but cannot prove absence. Once its walk ends a scope never changes:
     `refreshed` returns another one.
+
+    A folder that is there but cannot be read is a failure too, kept by name in
+    `unreadable`: what is under it is unknown, and everything else is not.
     """
 
     def __init__(
@@ -222,6 +247,8 @@ class DiscoveryScope:
         # Coverage needs a durable key and its own diagnostic even when no
         # canonical traversal root exists. Bounded by ROOT_LIMIT.
         self.unresolved_roots: dict[Path, str] = {}
+        # Every folder the walk could not enter, never one of `directories`.
+        self.unreadable: dict[Path, Path] = {}
         self.failures: list[str] = []
         self.failure_count = 0
         self.examined_entries = 0
@@ -248,6 +275,21 @@ class DiscoveryScope:
     @property
     def complete(self) -> bool:
         return self.failure_count == 0
+
+    @property
+    def accounted(self) -> bool:
+        """Whether folders that cannot be read are all that keeps the scope from complete."""
+        return self.failure_count == len(self.unreadable)
+
+    def unreadable_above(self, path: Path) -> Path | None:
+        """The unreadable folder that hides `path`, if one does."""
+        if not self.unreadable:
+            return None
+        return next((parent for parent in path.parents if parent in self.unreadable), None)
+
+    def _fail_folder(self, folder: Path, root: Path, detail: str | OSError) -> None:
+        self.fail(root, detail)
+        self.unreadable[folder] = root
 
     def fail(self, root: Path, detail: str | OSError | RuntimeError) -> str:
         self.failure_count += 1
@@ -317,24 +359,20 @@ class DiscoveryScope:
                 )
         return scope
 
-    def _entries(self, path: Path | str, root: Path) -> list[os.DirEntry[str]] | None:
+    def _entries(self, path: Path | str, root: Path) -> list[os.DirEntry[str]]:
         entries: list[os.DirEntry[str]] = []
-        try:
-            with os.scandir(path) as iterator:
-                for entry in iterator:
-                    if self._stopped(root):
-                        break
-                    self.examined_entries += 1
-                    if self.examined_entries > SCAN_ENTRY_LIMIT:
-                        self._limit(root, "examined_entries")
-                        break
-                    if len(entries) == DIRECTORY_ENTRY_LIMIT:
-                        self._limit(root, "directory_entries")
-                        break
-                    entries.append(entry)
-        except OSError as error:
-            self.fail(root, error)
-            return None
+        with os.scandir(path) as iterator:
+            for entry in iterator:
+                if self._stopped(root):
+                    break
+                self.examined_entries += 1
+                if self.examined_entries > SCAN_ENTRY_LIMIT:
+                    self._limit(root, "examined_entries")
+                    break
+                if len(entries) == DIRECTORY_ENTRY_LIMIT:
+                    self._limit(root, "directory_entries")
+                    break
+                entries.append(entry)
         entries.sort(key=lambda entry: entry.name)
         return entries
 
@@ -350,7 +388,7 @@ class DiscoveryScope:
         path_str: str | None = None,
         parent_name: str | None = None,
     ) -> None:
-        if self._stopped(root) or path in self.directories:
+        if self._stopped(root) or path in self.directories or path in self.unreadable:
             return
         if depth > DEPTH_LIMIT:
             self._limit(root, "traversal_depth")
@@ -366,14 +404,19 @@ class DiscoveryScope:
                 self.fail(root, error)
             return
         except OSError as error:
-            self.fail(root, error)
+            self._fail_folder(path, root, error)
             return
         if not S_ISDIR(status.st_mode):
-            self.fail(root, f"not a directory: {path}")
+            self._fail_folder(path, root, f"not a directory: {path}")
             return
         listed_at_ns = time.time_ns()
-        entries = self._entries(path, root)
-        if entries is None:
+        try:
+            entries = self._entries(path, root)
+        except FileNotFoundError as error:
+            self.fail(root, error)
+            return
+        except OSError as error:
+            self._fail_folder(path, root, error)
             return
         name_of_dir = path.name if parent_name is None else parent_name
         matches_name = self._matches_name
@@ -408,6 +451,15 @@ class DiscoveryScope:
                 to_visit.append((entry, named_like_transcript, may_enter))
             if irregular is not None and self.irregular is None:
                 self.irregular = f"{irregular}: {path / entry_name}"
+        if transcripts or to_visit:
+            try:
+                _require_search(path)
+            except FileNotFoundError as error:
+                self.fail(root, error)
+                return
+            except OSError as error:
+                self._fail_folder(path, root, error)
+                return
         identity = _identity(status)
         self._listed = None
         self._dir_checks = None
@@ -514,19 +566,23 @@ class DiscoveryScope:
         Costs one stat for each directory, and a listing for each that changed.
         Raises `WalkRequired`, or the `OSError` met, for anything but plain
         directories and plain transcripts appearing: only a walk may conclude
-        that something is gone or belongs elsewhere (REQ-RECON-001).
+        that something is gone or belongs elsewhere (REQ-RECON-001), or what is
+        in a folder that can be read again.
         """
-        assert self.complete and self.source_wide and self.irregular is None
+        assert self.accounted and self.source_wide and self.irregular is None
         for spelling, canonical in self.root_spellings:
             if spelling.expanduser().resolve() != canonical:
                 raise WalkRequired(f"configured root leads elsewhere: {spelling}")
         for root in self.roots:
-            if root not in self.directories:
+            if root not in self.directories and root not in self.unreadable:
                 try:
                     root.stat()
                 except FileNotFoundError:
                     continue
                 raise WalkRequired(f"configured root appeared: {root}")
+        for folder in self.unreadable:
+            if _can_be_read(folder):
+                raise WalkRequired(f"folder can be read again: {folder}")
         cached_checks = self._dir_checks
         if cached_checks is None:
             entries_checks = tuple(
@@ -597,10 +653,13 @@ class DiscoveryScope:
         scope.root_spellings = self.root_spellings
         scope.source_wide = True
         scope._configured = self._configured
+        scope.unreadable = dict(self.unreadable)
+        scope.failures = list(self.failures)
+        scope.failure_count = self.failure_count
         for directory, identity in changed:
             scope._read_again(directory, identity)
-        if not scope.complete:
-            raise WalkRequired(scope.failures[0])
+        if scope.failure_count != self.failure_count:
+            raise WalkRequired(next(iter(scope.failures[len(self.failures) :]), "incomplete look"))
         if scope.irregular is not None:
             raise WalkRequired(scope.irregular)
         return scope
@@ -609,9 +668,9 @@ class DiscoveryScope:
         """Replace one directory's listing and admit what is new."""
         listed_at_ns = time.time_ns()
         entries = self._entries(directory.path, directory.root)
-        if entries is None:
-            raise WalkRequired(self.failures[0])
         transcripts, subdirectories = self._names(directory.path, entries)
+        if transcripts or subdirectories:
+            _require_search(directory.path)
         gone = (directory.transcripts - transcripts) | (directory.subdirectories - subdirectories)
         if gone:
             raise WalkRequired(f"entry removed: {directory.path / min(gone)}")
@@ -663,6 +722,10 @@ class DiscoveryScope:
         canonical = transcript_identity(path)
         owner = self.owner(canonical)
         if owner is None:
+            hidden_by = self.unreadable_above(canonical)
+            if hidden_by is not None:
+                # Unknown, not absent.
+                raise PermissionError(errno.EACCES, "folder cannot be read", str(hidden_by))
             raise FileNotFoundError(f"outside configured discovery scope: {path}")
         self._validate_route(canonical, owner)
         return DiscoveredFile(canonical, owner)
@@ -715,8 +778,10 @@ class DiscoveryScope:
                 continue
             entries = self._unread.pop(directory.path, None)
             if entries is None:
-                listing = self._entries(directory.path, directory.root)
-                if listing is None:
+                try:
+                    listing = self._entries(directory.path, directory.root)
+                except OSError as error:
+                    self.fail(directory.root, error)
                     continue
                 entries = [
                     entry for entry in listing if transcript_name_matches(entry.name, self.pattern)
@@ -857,7 +922,7 @@ def minimal_roots(paths: set[Path]) -> tuple[Path, ...]:
 
 def renew_scope(scope: DiscoveryScope) -> None:
     """Serve a source-wide scope whose every directory was just checked."""
-    assert scope.source_wide and scope.complete
+    assert scope.source_wide and scope.accounted
     with _SCOPE_LOCK:
         _SCOPE_CACHE[scope.source] = (
             (scope.pattern, scope.directory_rule, scope._configured),
@@ -888,7 +953,10 @@ def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> Disco
         try:
             scope.locate(path)
         except (OSError, RuntimeError):
-            pass
+            hidden_by = scope.unreadable_above(path)
+            if hidden_by is not None and not _can_be_read(hidden_by):
+                # Another walk would stop at the same folder.
+                return scope
         else:
             return scope
     return DiscoveryScope.build(parser)

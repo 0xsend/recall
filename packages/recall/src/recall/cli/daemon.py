@@ -2122,6 +2122,13 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
         reason = reconciliation.get("error") or "daemon RPC did not report coverage"
         typer.echo(f"  reconciliation: coverage unavailable ({reason}){paused}")
 
+    unreadable = reconciliation.get("unreadable_folders")
+    if isinstance(unreadable, dict) and unreadable.get("count"):
+        typer.echo(
+            f"  folders that cannot be read: {unreadable['count']} "
+            f"(first: {unreadable['first_path']}); sessions in them are kept but not updated"
+        )
+
     parse_notice = _parse_limitation_notice(reconciliation, limit=limit, cursor=cursor)
     if parse_notice:
         typer.echo(parse_notice, err=True)

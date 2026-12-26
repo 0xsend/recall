@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISREG
@@ -22,7 +22,10 @@ from recall.core.transcripts import transcript_file
 from recall.db.source_files import HeldTranscript, RootScan, SourceCatalog
 from recall.parsers.discovery import Directory, DiscoveryParser, DiscoveryScope, WalkRequired
 from recall.services.reconciler import (
+    CapturedSource,
     InventoryParser,
+    InventoryRefusal,
+    UnreadableSidecars,
     capture_sidecars,
     sidecar_digest,
     sidecar_identities,
@@ -95,6 +98,11 @@ class SourceView:
     scans: Mapping[str, RootScan]
     database_epoch: int
     walked_at: float
+    # Present transcripts that an incomplete walk neither found nor may call
+    # absent: under a folder that cannot be read, or gone from one that can.
+    unproven: frozenset[str] = frozenset()
+    # What a capture refused, as last recorded. A look tries each again.
+    refused: Mapping[str, InventoryRefusal] = field(default_factory=dict)
     _checks: _CheckCache = field(default_factory=_CheckCache, compare=False, repr=False)
 
     @classmethod
@@ -107,29 +115,47 @@ class SourceView:
         database_epoch: int,
         walked_at: float,
         process_started_at: float,
+        scans_started: Mapping[str, float],
+        refused: Mapping[str, InventoryRefusal],
         confirmed_count: int | None = None,
     ) -> SourceView | None:
         """The view that a finished walk of a plain tree supports, if any.
 
-        None when a root's durable scan is not a complete one begun by this
-        process: the same condition readiness reports (REQ-DAEMON-079).
-        None also when the walk left a departed transcript present, because
-        every look would then ask for another walk.
+        `scans_started` says when this walk began each root's scan. None when a
+        root's durable scan is another's, or began before this process: the same
+        condition readiness reports (REQ-DAEMON-079). None also when a complete
+        walk left a departed transcript present, because every look would then
+        ask for another walk.
+
+        A walk stopped only by folders it could not read supports a view of the
+        rest. Its scan stays incomplete, and nothing it missed counts as gone.
         """
-        assert scope.complete and scope.source_wide and scope.irregular is None
+        assert scope.accounted and scope.source_wide and scope.irregular is None
         recorded = catalog.root_scans()
         scans: dict[str, RootScan] = {}
         for root in map(str, scope.roots):
             scan = recorded.get((scope.source, root))
-            if scan is None or not scan.complete or scan.started_at < process_started_at:
+            if (
+                scan is None
+                or scan.complete != scope.complete
+                or scan.started_at != scans_started[root]
+                or scan.started_at < process_started_at
+            ):
                 return None
             scans[root] = scan
+        unproven: set[str] = set()
         if confirmed_count is None or confirmed_count != catalog.present_count(scope.source, None):
             listed = scope.listed()
             for path, root in catalog.present_paths(scope.source):
-                if root in scans and path not in listed and not _exists(path):
+                if root not in scans or path in listed:
+                    continue
+                if not scope.complete:
+                    unproven.add(path)
+                elif not _exists(path):
                     return None
-        return cls(parser, scope, scans, database_epoch, walked_at)
+        return cls(
+            parser, scope, scans, database_epoch, walked_at, frozenset(unproven), dict(refused)
+        )
 
     @property
     def source(self) -> str:
@@ -168,8 +194,9 @@ class Explained:
         """Transcripts that may have been written at or after `since` (epoch seconds)."""
         since_ns = int(since * 1e9)
         due = frozenset(self.due)
+        listed = self.scope.listed()
         for path, held in self.held.items():
-            if held.mtime_ns >= since_ns and held.root in self.view.scans and path not in due:
+            if held.mtime_ns >= since_ns and path in listed and path not in due:
                 yield Path(path)
         yield from map(Path, self.due)
 
@@ -417,6 +444,8 @@ def look_at(
             )
             if error_reason is not None:
                 return Unexplained(error_reason, view)
+            seen_due = set(due)
+            due += [path for path in view.refused if path in listed and path not in seen_due]
         else:
             held_get = held.get
             for path, root in listed.items():
@@ -430,11 +459,20 @@ def look_at(
         all_in_scope = len(held) == len(listed) - len(missing)
         if not all_in_scope:
             for path in held.keys() - listed.keys():
-                if held[path].root in view.scans:
+                if held[path].root in view.scans and path not in view.unproven:
                     return Unexplained(f"transcript gone: {path}", view)
         checks.membership = (held, view.scans, tuple(missing), all_in_scope)
         checks.all_prepared = files and all_in_scope and not due
     return Explained(view, scope, held, tuple(due))
+
+
+def _same_refusal(left: InventoryRefusal | None, right: InventoryRefusal) -> bool:
+    """Whether two refusals would leave the same record in the catalog."""
+    if left is None or type(left) is not type(right) or str(left.error) != str(right.error):
+        return False
+    if isinstance(left, UnreadableSidecars) and isinstance(right, UnreadableSidecars):
+        return left.transcript == right.transcript
+    return True
 
 
 class SourceViews:
@@ -463,6 +501,41 @@ class SourceViews:
     def clear(self) -> None:
         with self._lock:
             self._views.clear()
+
+    def unrecorded(self, refusals: Iterable[InventoryRefusal]) -> tuple[InventoryRefusal, ...]:
+        """The refusals that differ from what a view holds as recorded."""
+        with self._lock:
+            return tuple(
+                item
+                for item in refusals
+                if (view := self._views.get(item.source)) is None
+                or not _same_refusal(view.refused.get(item.source_path), item)
+            )
+
+    def record(
+        self, captured: Iterable[CapturedSource], refusals: Iterable[InventoryRefusal]
+    ) -> tuple[InventoryRefusal, ...]:
+        """Take over what the catalog now records; return the refusals no view accounts for.
+
+        A view accounts for a refusal that its walk met too. Another one ends
+        the view, because only a walk may say what took a transcript's place.
+        """
+        unaccounted: list[InventoryRefusal] = []
+        with self._lock:
+            for item in captured:
+                view = self._views.get(item.source)
+                if view is not None and item.source_path in view.refused:
+                    left = {k: v for k, v in view.refused.items() if k != item.source_path}
+                    self._views[item.source] = replace(view, refused=left)
+            for item in refusals:
+                view = self._views.get(item.source)
+                if view is not None and item.source_path in view.refused:
+                    held = {**view.refused, item.source_path: item}
+                    self._views[item.source] = replace(view, refused=held)
+                else:
+                    self._views.pop(item.source, None)
+                    unaccounted.append(item)
+        return tuple(unaccounted)
 
     def advance(self, look: Explained) -> None:
         """Adopt the directories of a look whose due transcripts are all observed.

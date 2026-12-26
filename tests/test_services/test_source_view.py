@@ -13,9 +13,10 @@ from recall.core.config import AppConfig
 from recall.core.types import Source
 from recall.db.schema import ensure_schema
 from recall.db.source_files import SourceCatalog, source_key
+from recall.parsers import discovery
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services.coordinator import capture_path, persist_prepared_inventory, prepare_raw_cycle
-from recall.services.reconciler import InventoryResult
+from recall.services.reconciler import InventoryRefusal, InventoryResult
 from recall.services.source_view import (
     CatalogSnapshot,
     Explained,
@@ -56,12 +57,17 @@ class Tree:
         """Walk and catalog the source, and keep the view that the walk supports."""
         scope = None
         generation = None
+        scans_started: dict[str, float] = {}
+        refused: dict[str, InventoryRefusal] = {}
         for prepared in prepare_raw_cycle(AppConfig.load(), source=Source.CLAUDE_CODE):
             generation, _ = persist_prepared_inventory(prepared, generation, conn=self.conn)
             if isinstance(prepared.event, InventoryResult):
                 scope = prepared.event.scope
+                scans_started[prepared.event.root_path] = prepared.event.started_at
+            elif prepared.event is not None:
+                refused.update((item.source_path, item) for item in prepared.event.refused)
         assert scope is not None
-        if not scope.complete or scope.irregular is not None:
+        if not scope.accounted or scope.irregular is not None:
             return None
         before_view()
         view = SourceView.after_walk(
@@ -71,6 +77,8 @@ class Tree:
             database_epoch=0,
             walked_at=0.0,
             process_started_at=process_started_at,
+            scans_started=scans_started,
+            refused=refused,
         )
         if view is not None:
             self.views.install(view)
@@ -292,6 +300,96 @@ def test_an_absent_root_that_cannot_be_examined_asks_for_a_walk(
         assert isinstance(tree.compare(), Unexplained)
     finally:
         volume.chmod(0o700)
+
+
+@pytest.fixture
+def locked(tree: Tree) -> Iterator[Path]:
+    """A folder that held one cataloged transcript and can no longer be read."""
+    folder = tree.project / "locked"
+    _write(folder / "hidden.jsonl")
+    tree.walk()
+    folder.chmod(0)
+    yield folder
+    folder.chmod(0o700)
+
+
+needs_permissions = pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+
+
+@needs_permissions
+@pytest.mark.parametrize("mode", [0o000, 0o300, 0o600])
+def test_an_unreadable_folder_costs_one_walk_and_hides_only_itself(
+    tree: Tree, locked: Path, mode: int
+) -> None:
+    locked.chmod(mode)
+    assert isinstance(tree.compare(), Unexplained)
+    assert tree.walk() is not None
+
+    assert tree.look() == set()
+    imported = _write(tree.project / "nested" / "import.jsonl")
+    _write(tree.first, "{}\n{}\n")
+    assert tree.look() == {imported, tree.first}
+    assert tree.look() == set()
+    assert str(locked / "hidden.jsonl") in tree.catalog.present_transcripts()["claude_code"]
+
+
+@needs_permissions
+def test_a_folder_that_can_be_read_again_asks_for_a_walk(tree: Tree, locked: Path) -> None:
+    tree.walk()
+    locked.chmod(0o700)
+
+    assert isinstance(tree.compare(files=False), Unexplained)
+    view = tree.walk()
+    assert view is not None and view.scope.complete
+
+
+@needs_permissions
+def test_a_departure_beside_an_unreadable_folder_costs_one_walk(tree: Tree, locked: Path) -> None:
+    """The incomplete walk may not call it absent; the next look must not ask again."""
+    tree.walk()
+    tree.first.unlink()
+
+    assert isinstance(tree.compare(), Unexplained)
+    assert tree.walk() is not None
+    assert tree.look() == set()
+    assert str(tree.first) in tree.catalog.present_transcripts()["claude_code"]
+
+    _write(tree.first, "[]\n")
+    assert tree.look() == {tree.first}
+
+
+@needs_permissions
+def test_an_unreadable_folder_hides_nothing_from_a_live_sweep_but_what_is_in_it(
+    tree: Tree, locked: Path
+) -> None:
+    tree.walk()
+    found = tree.compare()
+    assert isinstance(found, Explained)
+    assert set(found.recent(0)) == {tree.first, tree.second}
+
+
+@needs_permissions
+def test_a_capture_under_an_unreadable_folder_does_not_walk_the_source(
+    tree: Tree, locked: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree.walk()
+    monkeypatch.setattr(discovery.DiscoveryScope, "build", lambda *_a, **_k: pytest.fail("walked"))
+
+    with pytest.raises(PermissionError):
+        tree.observe(locked / "hidden.jsonl")
+
+
+@needs_permissions
+def test_another_scan_of_a_root_with_an_unreadable_folder_leaves_no_view(
+    tree: Tree, locked: Path
+) -> None:
+    """Both scans are incomplete, so only when each began tells them apart."""
+    root = str(tree.project.parent)
+
+    assert (
+        tree.walk(before_view=lambda: tree.catalog.start_scan("claude_code", root, time.time()))
+        is None
+    )
 
 
 def test_a_scan_begun_before_the_process_supports_no_view(tree: Tree) -> None:
