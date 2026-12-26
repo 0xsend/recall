@@ -154,8 +154,41 @@ def test_search_flush_incomplete_notice_stays_on_stderr(
     result = CliRunner().invoke(app, ["search", "needle", "--format", format_name])
     assert result.exit_code == 0
     assert expected_prefix in result.stderr
+    assert "no matches for" not in result.stderr
+    assert "Widen the query" not in result.stderr
     if format_name == "json":
         assert json.loads(result.stdout) == []
+
+
+def test_search_flush_incomplete_deduplicates_recent_writes_and_omits_no_hit_advice(
+    monkeypatch,
+) -> None:
+    """When flush_incomplete is emitted, RECENT_WRITES does not emit a second note."""
+    monkeypatch.setattr(
+        search_cli,
+        "fetch_daemon_status",
+        lambda _config: {
+            "reconciliation": {
+                "keyword_search_ready": False,
+                "keyword_search_state": "recent_writes",
+            }
+        },
+    )
+
+    def call(_method, _params, *, on_notification):
+        on_notification("flush_incomplete", {"waiting_sessions": 2, "window_seconds": 10})
+        return []
+
+    monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+    result = CliRunner().invoke(app, ["search", "needle", "--format", "text"])
+    assert result.exit_code == 0
+    assert (
+        "Warning: 2 sessions have lines from the last 10 seconds that are not searchable yet; "
+        "run the search again to include them."
+    ) in result.stderr
+    assert "active sessions may be missing" not in result.stderr
+    assert "no matches for" not in result.stderr
+    assert "Widen the query" not in result.stderr
 
 
 def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):

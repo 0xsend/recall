@@ -259,6 +259,19 @@ class LiveWatchRuntime:
         """Transcripts with a reported write that no observation has reached (REQ-DAEMON-079)."""
         return len(self.queue.paths() | self.discovered.paths()) + int(self.topology.pending())
 
+    def has_noticed_paths(self) -> bool:
+        """O(1) check for any path waiting in the watch or discovery queues."""
+        return self.queue.has_pending() or self.discovered.has_pending()
+
+    def noticed_snapshot(self) -> dict[str, float]:
+        """Return canonical path -> latest notice monotonic timestamp across watch queues."""
+        merged: dict[str, float] = {}
+        for path, latest in (*self.discovered.snapshot(), *self.queue.snapshot()):
+            prev = merged.get(path)
+            if prev is None or latest > prev:
+                merged[path] = latest
+        return merged
+
     def observation_generation(self) -> tuple[int, int, int]:
         """Identify watcher mutations across a catalog snapshot read."""
         return self.queue.generation(), self.discovered.generation(), self.topology.generation()
@@ -417,6 +430,14 @@ class DebouncedIndexQueue:
     def resumed_paths(self, paths: tuple[str, ...]) -> set[str]:
         with self._lock:
             return {p for p in paths if (notice := self._events.get(p)) and notice.resumed}
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._events)
+
+    def snapshot(self) -> tuple[tuple[str, float], ...]:
+        with self._lock:
+            return tuple((path, notice.latest) for path, notice in self._events.items())
 
     def _due(self, notice: _Notice) -> float:
         return notice.latest if notice.resumed else notice.latest + self._debounce

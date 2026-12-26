@@ -1133,3 +1133,145 @@ def test_reader_flush_during_raw_selection_never_touches_coalescer_off_loop(
         assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.unwatched)))
 
     asyncio.run(scenario())
+
+
+def test_search_flushes_noticed_write_before_reading(lane: Lane) -> None:
+    """A write noticed by the watcher but not yet observed is saved before search reads."""
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+    lane.append(lane.watched, "noticed_stage_needle_771", uuid="noticed-stage-1")
+    runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+
+    async def scenario() -> None:
+        hits = await lane.server._handle_search(
+            {"query": "noticed_stage_needle_771", "mode": "keyword"},
+            None,
+        )
+        assert any("noticed_stage_needle_771" in str(hit) for hit in hits)
+        assert runtime.noticed_pending() == 0
+
+    asyncio.run(scenario())
+
+
+def test_search_flushes_observed_unheld_write_before_reading(lane: Lane) -> None:
+    """A write observed into source_files (not held in coalescer) is saved before search reads."""
+    _inject_clock(lane)
+    lane.append(lane.watched, "observed_stage_needle_772", uuid="observed-stage-1")
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            (SourcePath("claude_code", str(lane.watched)),),
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+        assert not lane.server._commit_coalesced_paths
+        hits = await lane.server._handle_search(
+            {"query": "observed_stage_needle_772", "mode": "keyword"},
+            None,
+        )
+        assert any("observed_stage_needle_772" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())
+
+
+def test_search_waits_for_in_flight_raw_turn_before_reading(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write already claimed by _serve_raw_turn is awaited before search reads."""
+    import threading
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    lane.append(lane.watched, "being_saved_stage_needle_773", uuid="being-saved-stage-1")
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            (SourcePath("claude_code", str(lane.watched)),),
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+
+        def paused_prepare(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_prepare.set)
+            assert release_prepare.wait(5.0)
+            return orig_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+
+        search_task = asyncio.create_task(
+            lane.server._handle_search(
+                {"query": "being_saved_stage_needle_773", "mode": "keyword"},
+                None,
+            )
+        )
+        await asyncio.sleep(0.05)
+        release_prepare.set()
+        worked, hits = await asyncio.gather(turn_task, search_task)
+        assert worked
+        assert any("being_saved_stage_needle_773" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())
+
+
+def test_search_project_scope_flushes_noticed_matching_project_first(
+    lane: Lane, tmp_path: Path
+) -> None:
+    """A --project search flushes a noticed write in that project and leaves other projects held."""
+    now = _inject_clock(lane)
+    alpha_repo = tmp_path / "repo-alpha"
+    beta_repo = tmp_path / "repo-beta"
+    (alpha_repo / ".git").mkdir(parents=True)
+    (beta_repo / ".git").mkdir(parents=True)
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(alpha_repo)),
+        encoding="utf-8",
+    )
+    lane.watched.write_text(
+        lane.watched.read_text(encoding="utf-8").replace("/home/dev/project", str(beta_repo)),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        await lane.server._index_sessions_now(
+            (
+                SourcePath("claude_code", str(lane.unwatched)),
+                SourcePath("claude_code", str(lane.watched)),
+            ),
+            allow_stored_read=True,
+        )
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+
+        # Alpha has a noticed-only write; beta has a newer coalesced write.
+        lane.append(lane.unwatched, "alpha_noticed_project_needle_88", uuid="alpha-noticed-1")
+        runtime.queue.mark_canonical(str(lane.unwatched.resolve()), now=100.0, resumed=True)
+        lane.append(lane.watched, "beta_held_project_newer_88", uuid="beta-held-1")
+        now[0] = 105.0
+        await _observe_coalesced(lane, lane.watched)
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {
+                "query": "alpha_noticed_project_needle_88",
+                "project": "repo-alpha",
+                "mode": "keyword",
+            },
+            client.as_connection(),
+        )
+        assert any("alpha_noticed_project_needle_88" in str(hit) for hit in hits)
+        assert client.notifications == []
+        assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.watched)))
+
+    asyncio.run(scenario())

@@ -124,6 +124,25 @@ def format_flush_incomplete_notice(
     )
 
 
+def parse_flush_incomplete_notice(
+    method: str,
+    payload: dict[str, Any],
+) -> tuple[int, int] | None:
+    """Validate a `flush_incomplete` notification; return `(waiting, window_seconds)` or None."""
+    if method != "flush_incomplete":
+        return None
+    waiting = payload.get("waiting_sessions")
+    if not isinstance(waiting, int) or isinstance(waiting, bool) or waiting <= 0:
+        return None
+    window = payload.get("window_seconds", 10)
+    window_int = (
+        int(window)
+        if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0
+        else 10
+    )
+    return waiting, window_int
+
+
 def render_flush_incomplete_notice(
     method: str,
     payload: dict[str, Any],
@@ -131,17 +150,10 @@ def render_flush_incomplete_notice(
     action: str = "search",
 ) -> None:
     """Emit a bounded-flush warning on stderr for any output format."""
-    if method != "flush_incomplete":
+    parsed = parse_flush_incomplete_notice(method, payload)
+    if parsed is None:
         return
-    waiting = payload.get("waiting_sessions")
-    if not isinstance(waiting, int) or isinstance(waiting, bool) or waiting <= 0:
-        return
-    window = payload.get("window_seconds", 10)
-    window_int = (
-        int(window)
-        if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0
-        else 10
-    )
+    waiting, window_int = parsed
     typer.echo(
         format_flush_incomplete_notice(waiting, window_seconds=window_int, action=action),
         err=True,

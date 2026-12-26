@@ -711,6 +711,10 @@ class Coalescer:
     def is_held(self, source_path: str) -> bool:
         return source_path in self._marks
 
+    def latest_at(self, source_path: str) -> float | None:
+        mark = self._marks.get(source_path)
+        return mark.latest if mark is not None else None
+
     def ready_at(self, source_path: str) -> float | None:
         mark = self._marks.get(source_path)
         if mark is None:

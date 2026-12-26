@@ -33,7 +33,11 @@ from recall.cli.status_notices import (
     pending_coverage_guidance,
     render_status_notice_for_status,
 )
-from recall.cli.utils import render_flush_incomplete_notice, with_fleet_host
+from recall.cli.utils import (
+    parse_flush_incomplete_notice,
+    render_flush_incomplete_notice,
+    with_fleet_host,
+)
 from recall.core.config import AppConfig
 from recall.core.daemon_status import KeywordSearchState
 from recall.core.fleet_page import FleetCoverage
@@ -91,21 +95,26 @@ def _normalize_search_snippets(
     return normalized
 
 
-def _render_search_progress(method: str, payload: dict[str, Any]) -> None:
-    """Keep advisory search state on stderr, including for structured callers."""
+def _render_search_progress(method: str, payload: dict[str, Any]) -> bool:
+    """Keep advisory search state on stderr, including for structured callers.
+
+    Returns True when a `flush_incomplete` notice was emitted.
+    """
     if method == "flush_incomplete":
+        if parse_flush_incomplete_notice(method, payload) is None:
+            return False
         render_flush_incomplete_notice(method, payload, action="search")
-        return
+        return True
     if method != "search_progress":
-        return
+        return False
     attempt = payload.get("attempt")
     if attempt not in (1, 2):
-        return
+        return False
     prefix = "search" if attempt == 1 else "search (attempt 2)"
     if payload.get("state") == "waiting":
         limit = payload.get("preference_limit_ms")
         if not isinstance(limit, (int, float)) or limit < 0:
-            return
+            return False
         line = (
             f"{prefix}: waiting for embedding drain "
             f"(preference up to {limit / 1000:g}s; request deadline 30s)"
@@ -116,15 +125,16 @@ def _render_search_progress(method: str, payload: dict[str, Any]) -> None:
             payload.get("reason")
         )
         if not isinstance(wait, (int, float)) or wait < 0 or reason is None:
-            return
+            return False
         line = (
             f"{prefix}: embedding preference ended after {wait / 1000:.2f}s "
             f"({reason}); joining scan admission"
         )
     else:
-        return
+        return False
     typer.echo(line, err=True)
     sys.stderr.flush()
+    return False
 
 
 def _widening_mode_hint(mode: str | None) -> str:
@@ -242,6 +252,7 @@ def _emit_search_guidance(
     limit: int,
     coverage_note: str | None = None,
     keyword_state: KeywordSearchState | None = None,
+    flush_incomplete_emitted: bool = False,
     probe: ToolProbe = NO_PROBE,
 ) -> None:
     """Emit human guidance about search matches and coverage to stderr.
@@ -254,7 +265,9 @@ def _emit_search_guidance(
     on every zero-result branch because a backlog can mean "not indexed yet".
     Known-unready keyword coverage replaces match guidance even with results:
     neither absence nor semantic-only hits establish a lexical miss then
-    (REQ-CLI-019/023). Recent writes add a note and keep the usual guidance.
+    (REQ-CLI-019/023). When recent writes may be missing (via `flush_incomplete`
+    or `RECENT_WRITES`), one note names what is missing and the next step, and
+    the general zero-hit advice is omitted.
     """
 
     def emit_guidance(note: str) -> None:
@@ -266,14 +279,21 @@ def _emit_search_guidance(
             "Retry after keyword_search_ready becomes true in recall daemon status."
         )
         return
-    if keyword_state is KeywordSearchState.RECENT_WRITES:
-        typer.echo(
+
+    recent_writes_noted = flush_incomplete_emitted
+    if not flush_incomplete_emitted and keyword_state is KeywordSearchState.RECENT_WRITES:
+        emit_guidance(
             "note: active sessions may be missing their latest messages; "
-            "recent writes are still being indexed.",
-            err=True,
+            "recent writes are still being indexed. "
+            "Run the search again, or run `recall show SESSION --fresh` for one session."
         )
+        recent_writes_noted = True
+    elif flush_incomplete_emitted and not results and coverage_note:
+        typer.echo(coverage_note, err=True)
 
     if not results:
+        if recent_writes_noted:
+            return
         if tool:
             reprobe_total = probe.total if isinstance(probe, CountedProbe) else None
             reprobe_lexical = probe.lexical if isinstance(probe, CountedProbe) else 0
@@ -482,6 +502,13 @@ def command(
 
         top_endpoint: str | None = None
         fleet_coverage: FleetCoverage | None = None
+        flush_incomplete_emitted = False
+
+        def on_search_notification(method: str, payload: dict[str, Any]) -> None:
+            nonlocal flush_incomplete_emitted
+            if _render_search_progress(method, payload):
+                flush_incomplete_emitted = True
+
         if fleet:
             if session is not None:
                 raise CliError(
@@ -540,7 +567,7 @@ def command(
             )
             try:
                 results = rpc_call_or_error(
-                    method, rpc_params, on_notification=_render_search_progress
+                    method, rpc_params, on_notification=on_search_notification
                 )
             except CliError as err:
                 if (
@@ -596,7 +623,11 @@ def command(
         host=filters.host,
         per_session=filters.per_session,
         limit=limit,
-        keyword_index_unready=keyword_state is KeywordSearchState.UNREADY,
+        keyword_index_unready=(
+            keyword_state is KeywordSearchState.UNREADY
+            or keyword_state is KeywordSearchState.RECENT_WRITES
+            or flush_incomplete_emitted
+        ),
     )
     _emit_search_guidance(
         results,
@@ -608,6 +639,7 @@ def command(
         limit=limit,
         coverage_note=coverage_note,
         keyword_state=keyword_state,
+        flush_incomplete_emitted=flush_incomplete_emitted,
         probe=probe,
     )
 
