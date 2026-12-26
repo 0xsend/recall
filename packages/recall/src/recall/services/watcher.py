@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import os
 import platform
 import threading
 import time
@@ -10,7 +11,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 from typing import Protocol, cast
 
 import duckdb
@@ -389,11 +390,14 @@ class DebouncedIndexQueue:
         self.on_mark: Callable[[], object] = _unannounced
 
     def mark(self, path: str, now: float | None = None) -> None:
-        now = now if now is not None else time.monotonic()
         # One spelling per file: the watcher reports the path the harness wrote,
         # while `index_session_now` settles the resolved one, and a mark that
         # settle cannot find would hold readiness false for good.
-        key = live_path_key(path)
+        self.mark_canonical(live_path_key(path), now=now)
+
+    def mark_canonical(self, key: str, now: float | None = None) -> None:
+        """Queue a path that has already been resolved to its canonical key."""
+        now = now if now is not None else time.monotonic()
         with self._lock:
             first = not self._events
             self._events[key] = now
@@ -525,6 +529,43 @@ class FtsRebuildDebouncer:
         return self._last_oom_at_wall + (self._next_retry_at_mono - self._last_oom_at_mono)
 
 
+_KNOWN_TRANSCRIPT_LIMIT = 4096
+
+
+@dataclass(frozen=True)
+class _KnownTranscript:
+    canonical: Path
+    canonical_str: str
+    dev: int
+    ino: int
+    ancestors: tuple[tuple[str, int, int], ...]
+    scope_gen: int
+    topology_gen: int
+
+
+def _ancestor_identities(path: Path, root: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """Snapshot (path_str, dev, ino) for every real directory from path.parent up to root."""
+    if not path.is_relative_to(root):
+        return None
+    chain: list[tuple[str, int, int]] = []
+    current = path.parent
+    while True:
+        current_str = str(current)
+        try:
+            st = os.lstat(current_str)
+        except OSError:
+            return None
+        if not S_ISDIR(st.st_mode):
+            return None
+        chain.append((current_str, st.st_dev, st.st_ino))
+        if current == root:
+            return tuple(chain)
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
 class SessionFileHandler(FileSystemEventHandler):
     """Filters filesystem events for session JSONL files and feeds a debounce queue."""
 
@@ -544,12 +585,23 @@ class SessionFileHandler(FileSystemEventHandler):
         self._reconcile_lock = reconcile_lock
         self._parsers = parsers
         self._session_paths = _SessionPathMatcher(parsers)
+        self._known: dict[str, _KnownTranscript] = {}
+        self._known_lock = threading.Lock()
+        self._topology_gen = 0
 
     def refresh_scopes(self, scopes: tuple[DiscoveryScope, ...]) -> None:
         self._session_paths.refresh_scopes(scopes)
+        with self._known_lock:
+            self._known.clear()
+
+    def invalidate_known(self) -> None:
+        with self._known_lock:
+            self._topology_gen += 1
+            self._known.clear()
 
     def remember_link(self, path: str) -> None:
         self._session_paths.remember_link(Path(path).absolute())
+        self.invalidate_known()
 
     def accepts(self, path: str) -> bool:
         return self._session_paths.matches(path)
@@ -563,12 +615,104 @@ class SessionFileHandler(FileSystemEventHandler):
     def on_created(self, event: object) -> None:
         self._handle(event)
 
+    def _lookup_known(self, path: str) -> tuple[_KnownTranscript, float] | None:
+        with self._known_lock:
+            entry = self._known.get(path)
+            if entry is None:
+                return None
+            scope_gen = self._session_paths.generation
+            topology_gen = self._topology_gen
+        if entry.scope_gen != scope_gen or entry.topology_gen != topology_gen:
+            with self._known_lock:
+                self._known.pop(path, None)
+            return None
+        try:
+            st = os.lstat(path)
+            if not S_ISREG(st.st_mode) or st.st_dev != entry.dev or st.st_ino != entry.ino:
+                raise OSError(errno.ESTALE, "transcript identity changed", path)
+            for anc_str, anc_dev, anc_ino in entry.ancestors:
+                anc_st = os.lstat(anc_str)
+                if (
+                    not S_ISDIR(anc_st.st_mode)
+                    or anc_st.st_dev != anc_dev
+                    or anc_st.st_ino != anc_ino
+                ):
+                    raise OSError(errno.ESTALE, "ancestor directory changed", anc_str)
+        except OSError:
+            with self._known_lock:
+                self._known.pop(path, None)
+            return None
+        return entry, st.st_mtime
+
+    def _remember_known(
+        self,
+        raw_path: str,
+        canonical: Path,
+        canonical_str: str,
+        owner_root: Path,
+        scope_gen: int,
+        topology_gen: int,
+    ) -> None:
+        if raw_path != canonical_str or raw_path.endswith(".zst"):
+            return
+        try:
+            st = os.lstat(raw_path)
+        except OSError:
+            return
+        if not S_ISREG(st.st_mode):
+            return
+        ancestors = _ancestor_identities(canonical, owner_root)
+        if ancestors is None:
+            return
+        entry = _KnownTranscript(
+            canonical=canonical,
+            canonical_str=canonical_str,
+            dev=st.st_dev,
+            ino=st.st_ino,
+            ancestors=ancestors,
+            scope_gen=scope_gen,
+            topology_gen=topology_gen,
+        )
+        with self._known_lock:
+            if self._topology_gen != topology_gen or self._session_paths.generation != scope_gen:
+                return
+            if raw_path not in self._known and len(self._known) >= _KNOWN_TRANSCRIPT_LIMIT:
+                self._known.pop(next(iter(self._known)))
+            self._known[raw_path] = entry
+
+    def _mark_queue(self, canonical_str: str, monotonic_now: float) -> None:
+        if isinstance(self._queue, DebouncedIndexQueue):
+            self._queue.mark_canonical(canonical_str, now=monotonic_now)
+        else:
+            self._queue.mark(canonical_str, now=monotonic_now)
+
     def _handle(self, event: object) -> None:
         if getattr(event, "is_directory", False):
             return
         path: str = getattr(event, "src_path", "")
-        if not self._session_paths.matches(path):
+        if not path:
             return
+        known = self._lookup_known(path)
+        if known is not None:
+            entry, mtime = known
+            monotonic_now = self._clock.monotonic()
+            lock = self._reconcile_lock or nullcontext()
+            with lock:
+                if self._live_set is not None:
+                    self._live_set.promote(
+                        entry.canonical,
+                        mtime,
+                        monotonic_now,
+                        bump_event=True,
+                    )
+                self._mark_queue(entry.canonical_str, monotonic_now)
+            return
+        with self._known_lock:
+            topology_gen = self._topology_gen
+        resolved = self._session_paths.resolve(path)
+        if resolved is None:
+            return
+        path_obj, owner_root, scope_gen = resolved
         monotonic_now = self._clock.monotonic()
         # REQ-DAEMON-045: a fsevent that fires against a .jsonl under an
         # already-watched parent (macOS FSEvents) or a watched file (Linux
@@ -577,7 +721,12 @@ class SessionFileHandler(FileSystemEventHandler):
         # moves forward on the monotonic clock per REQ-DAEMON-046. promote() is
         # idempotent for existing members.
         try:
-            path_obj = transcript_identity(Path(path))
+            if path_obj != Path(path):
+                path_obj = transcript_identity(Path(path))
+            else:
+                # Re-verify physical existence (handles renamed inode on Linux
+                # and Codex .jsonl.zst fallback).
+                path_obj = transcript_identity(path_obj)
             mtime = transcript_file(path_obj).stat().st_mtime
         except OSError as err:
             # Nothing at this path to index. A Linux file watch follows its
@@ -585,7 +734,8 @@ class SessionFileHandler(FileSystemEventHandler):
             # old name; the source-root watch reports the new one.
             logger.debug("fsevent stat failed path=%s reason=%s", path, err)
             return
-        path = str(path_obj)
+        canonical_str = str(path_obj)
+        self._remember_known(path, path_obj, canonical_str, owner_root, scope_gen, topology_gen)
         lock = self._reconcile_lock or nullcontext()
         with lock:
             if self._live_set is not None:
@@ -595,7 +745,7 @@ class SessionFileHandler(FileSystemEventHandler):
                     monotonic_now,
                     bump_event=True,
                 )
-            self._queue.mark(path, now=monotonic_now)
+            self._mark_queue(canonical_str, monotonic_now)
 
 
 # watchdog turns this filter into the inotify mask IN_CREATE | IN_MOVE |
@@ -650,6 +800,7 @@ class SourceRootHandler(FileSystemEventHandler):
         self.root_deleted = threading.Event()
 
     def on_deleted(self, event: FileSystemEvent) -> None:
+        self._content.invalidate_known()
         path = str(event.src_path)
         if path == self._root:
             self.root_deleted.set()
@@ -666,17 +817,20 @@ class SourceRootHandler(FileSystemEventHandler):
             link = not event.is_directory and Path(path).is_symlink()
         except OSError:
             # Inventory reports inaccessible routes; the notice must still settle.
+            self._content.invalidate_known()
             self._topology.mark()
             self._mark(path)
         else:
             if link:
                 self._content.remember_link(path)
             if event.is_directory or link:
+                self._content.invalidate_known()
                 self._topology.mark()
             else:
                 self._mark(path)
 
     def on_moved(self, event: FileSystemEvent) -> None:
+        self._content.invalidate_known()
         removed = DirDeletedEvent if event.is_directory else FileDeletedEvent
         created = DirCreatedEvent if event.is_directory else FileCreatedEvent
         self.on_deleted(removed(event.src_path))
@@ -707,11 +861,16 @@ class _SessionPathMatcher:
         # captured before the observer started or by an on-demand scope build.
         self._links: set[Path] | None = set()
         self._links_lock = threading.Lock()
+        self._generation = 0
         self.refresh_scopes(
             scopes
             if scopes is not None
             else tuple(DiscoveryScope.build(parser) for parser in parsers or ())
         )
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     def remember_link(self, path: Path) -> None:
         with self._links_lock:
@@ -730,6 +889,7 @@ class _SessionPathMatcher:
             for link in scope.links:
                 self.remember_link(link.path)
         self._scopes = scopes
+        self._generation += 1
 
     def affects_membership(self, path: str) -> bool:
         lexical = Path(path).absolute()
@@ -751,29 +911,39 @@ class _SessionPathMatcher:
         )
 
     def matches(self, path: str) -> bool:
+        return self.resolve(path) is not None
+
+    def resolve(self, path: str) -> tuple[Path, Path, int] | None:
         canonical = Path(live_path_key(path))
-        for scope in self._scopes:
-            if scope.owner(canonical) is not None:
+        scopes = self._scopes
+        generation = self._generation
+        for scope in scopes:
+            owner = scope.owner(canonical)
+            if owner is not None:
                 try:
                     scope.locate(canonical)
                 except (OSError, RuntimeError):
                     break
-                return True
+                return canonical, owner, generation
         lexical = Path(path).absolute()
         candidates = {
             scope.source
-            for scope in self._scopes
+            for scope in scopes
             if self._may_discover(scope, lexical) or self._may_discover(scope, canonical)
         }
         if candidates:
             self.refresh_scopes(
                 tuple(
                     current_scope(parser, path=canonical) if scope.source in candidates else scope
-                    for parser, scope in zip(self._parsers, self._scopes, strict=True)
+                    for parser, scope in zip(self._parsers, scopes, strict=True)
                 )
             )
-            return any(scope.owner(canonical) is not None for scope in self._scopes)
-        return False
+            generation = self._generation
+            for scope in self._scopes:
+                owner = scope.owner(canonical)
+                if owner is not None:
+                    return canonical, owner, generation
+        return None
 
 
 def _datetime_from_wall(wall_now: float) -> datetime:

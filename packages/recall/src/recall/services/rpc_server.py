@@ -94,7 +94,6 @@ from recall.core.telemetry import (
     Span,
     Stage,
     count,
-    measured,
     measured_async,
 )
 from recall.core.types import (
@@ -674,20 +673,54 @@ def _package_version() -> str | None:
         return None
 
 
-def _runtime_config_facts(path: Path) -> tuple[object, ...]:
-    """Everything the runtime refresh reads: while equal, a reload would change nothing."""
+_CONFIG_STAT_SETTLE_NS = 2_000_000_000
+
+
+def _read_config_bytes(path_str: str) -> bytes | None:
     try:
-        status = path.stat()
+        with open(path_str, "rb") as fh:
+            return fh.read()
     except FileNotFoundError:
-        file_facts = None
+        return None
+
+
+def _runtime_config_facts(path_str: str) -> tuple[tuple[object, ...], bool]:
+    """Return (facts, settled) for the runtime config file and env overrides.
+
+    When ``settled`` is True, the file's timestamps are older than the
+    coarse-clock settle window, so equal ``facts`` proves the file content has
+    not changed. When ``settled`` is False (written within the settle window or
+    stamped in the future), the caller compares raw bytes so an in-place
+    same-size edit within the same clock tick is still seen immediately.
+    """
+    try:
+        status = os.stat(path_str)
+    except FileNotFoundError:
+        file_facts: tuple[int, int, int, int, int] | None = None
+        settled = True
     else:
-        file_facts = (status.st_dev, status.st_ino, status.st_ctime_ns, status.st_size)
-    return (
-        path,
+        file_facts = (
+            status.st_dev,
+            status.st_ino,
+            status.st_mtime_ns,
+            status.st_ctime_ns,
+            status.st_size,
+        )
+        latest_ns = (
+            status.st_mtime_ns if status.st_mtime_ns >= status.st_ctime_ns else status.st_ctime_ns
+        )
+        settled = (time.time_ns() - latest_ns) >= _CONFIG_STAT_SETTLE_NS
+    env = os.environ
+    facts: tuple[object, ...] = (
+        path_str,
         file_facts,
-        os.environ.get("RECALL_CONFIG_PATH"),
-        *(os.environ.get(name) for name in _CONTEXT_ENV_VARS),
+        env.get("RECALL_CONFIG_PATH"),
+        env.get("RECALL_CONTEXT_MODE"),
+        env.get("RECALL_CONTEXT_FALLBACK"),
+        env.get("RECALL_CONTEXT_MODEL"),
+        env.get("RECALL_CONTEXT_CONCURRENCY"),
     )
+    return facts, settled
 
 
 def _config_with_context_mode(config: AppConfig, mode_value: object | None) -> AppConfig:
@@ -1123,7 +1156,10 @@ class RpcServer:
         self._embed_backend: Any = None
         self._embed_lock = threading.Lock()
         self._config_fp = config_fingerprint(self._config)
+        self._runtime_config_path: Path | None = None
+        self._runtime_config_path_str: str = ""
         self._runtime_config_facts: tuple[object, ...] | None = None
+        self._runtime_config_bytes: bytes | None = None
         self._embed_state: Any = None
         # A deferred outcome means the keyword index sync is still owed:
         # keyword repair retries it, and keyword search is not ready until then.
@@ -1510,7 +1546,6 @@ class RpcServer:
         cutoff = time.monotonic() - _DRAIN_RATE_WINDOW_SECONDS
         return float(sum(1 for served_at in self._raw_served_at if served_at >= cutoff))
 
-    @measured(Stage.RUNTIME_CHECK)
     def _load_runtime_config(self) -> AppConfig:
         """Refresh config fields that affect daemon-cycle indexing output.
 
@@ -1519,27 +1554,40 @@ class RpcServer:
         watch/embed loops must pick up `[embedding.context]` edits without
         moving the running daemon to a different database or socket.
         """
-        facts = _runtime_config_facts(self._config.config_path)
+        config_path = self._config.config_path
+        if config_path is not self._runtime_config_path:
+            self._runtime_config_path = config_path
+            self._runtime_config_path_str = str(config_path)
+        path_str = self._runtime_config_path_str
+        facts, settled = _runtime_config_facts(path_str)
         if facts == self._runtime_config_facts:
-            return self._config
-        loaded = AppConfig.load()
-        context_env_present = any(name in os.environ for name in _CONTEXT_ENV_VARS)
-        if not context_env_present and (
-            not self._config.config_path.exists() or loaded.config_path != self._config.config_path
-        ):
-            cfg = self._config
+            if settled:
+                return self._config
+            raw_bytes = _read_config_bytes(path_str)
+            if raw_bytes == self._runtime_config_bytes:
+                return self._config
         else:
-            cfg = replace(
-                self._config,
-                embedding=replace(self._config.embedding, context=loaded.embedding.context),
-            )
-        fp = config_fingerprint(cfg)
-        if fp != self._config_fp:
-            logger.info("daemon runtime config changed; reloaded embedding context")
-            self._config = cfg
-            self._config_fp = fp
-        self._runtime_config_facts = facts
-        return self._config
+            raw_bytes = _read_config_bytes(path_str) if facts[1] is not None else None
+        with Span(Stage.RUNTIME_CHECK, label="RpcServer._load_runtime_config"):
+            loaded = AppConfig.load()
+            context_env_present = any(name in os.environ for name in _CONTEXT_ENV_VARS)
+            if not context_env_present and (facts[1] is None or loaded.config_path != config_path):
+                cfg = self._config
+            else:
+                cfg = replace(
+                    self._config,
+                    embedding=replace(self._config.embedding, context=loaded.embedding.context),
+                )
+            fp = config_fingerprint(cfg)
+            if fp != self._config_fp:
+                logger.info("daemon runtime config changed; reloaded embedding context")
+                self._config = cfg
+                self._config_fp = fp
+                self._runtime_config_path = cfg.config_path
+                self._runtime_config_path_str = str(cfg.config_path)
+            self._runtime_config_facts = facts
+            self._runtime_config_bytes = raw_bytes
+            return self._config
 
     @measured_async(Stage.USAGE_HARVEST, process_cpu=True)
     async def _harvest_usage_once(
