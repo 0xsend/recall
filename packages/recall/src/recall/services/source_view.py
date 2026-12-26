@@ -14,13 +14,13 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISREG
 
 from recall.core.transcripts import transcript_file
 from recall.db.source_files import HeldTranscript, RootScan, SourceCatalog
-from recall.parsers.discovery import DiscoveryParser, DiscoveryScope, WalkRequired
+from recall.parsers.discovery import Directory, DiscoveryParser, DiscoveryScope, WalkRequired
 from recall.services.reconciler import (
     InventoryParser,
     capture_sidecars,
@@ -30,6 +30,18 @@ from recall.services.reconciler import (
 
 # What a parser that declares no sidecars for a path records for it.
 _NO_SIDECARS = sidecar_digest(())
+_EMPTY_HELD: Mapping[str, HeldTranscript] = {}
+
+# Precomputed sidecar check: (path_str, dev_or_None, ino, ctime_ns, mtime_ns, size).
+_SidecarCheck = tuple[str, int | None, int, int, int, int]
+# Per-transcript prepared sidecar check: (catalog_row, sidecars_to_stat, relied_settled_dirs).
+# Valid while the catalog row equals `catalog_row` and every folder in `relied_settled_dirs`
+# is still the same unchanged, settled `Directory` in the active scope.
+_PreparedCheck = tuple[
+    HeldTranscript,
+    tuple[_SidecarCheck, ...],
+    tuple[tuple[Path, Directory], ...],
+]
 
 
 def is_unchanged(parser: InventoryParser, held: HeldTranscript) -> bool:
@@ -57,6 +69,21 @@ def is_unchanged(parser: InventoryParser, held: HeldTranscript) -> bool:
         return False
 
 
+_Membership = tuple[Mapping[str, HeldTranscript], Mapping[str, RootScan], tuple[str, ...], bool]
+
+
+@dataclass(slots=True)
+class _CheckCache:
+    """Per-transcript prepared sidecar checks carried across scope advances."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    by_path: dict[str, _PreparedCheck] = field(default_factory=dict)
+    active_sidecars: dict[str, tuple[_SidecarCheck, ...]] = field(default_factory=dict)
+    scope: DiscoveryScope | None = None
+    membership: _Membership | None = None
+    all_prepared: bool = False
+
+
 @dataclass(frozen=True)
 class SourceView:
     """One source's directories, as a complete walk or a later look listed them."""
@@ -68,6 +95,7 @@ class SourceView:
     scans: Mapping[str, RootScan]
     database_epoch: int
     walked_at: float
+    _checks: _CheckCache = field(default_factory=_CheckCache, compare=False, repr=False)
 
     @classmethod
     def after_walk(
@@ -173,157 +201,98 @@ class InventoryLook:
         return found if isinstance(found, Explained) and found.scope.covers(parser) else None
 
 
-# Precomputed sidecar check: (path_str, dev_or_None, ino, ctime_ns, mtime_ns, size).
-_SidecarCheck = tuple[str, int | None, int, int, int, int]
-# Precomputed plain file check: (path_str, dev, ino, ctime_ns, mtime_ns, size).
-_PlainFileCheck = tuple[str, int | None, int | None, int, int, int]
-# Precomputed file check with active/external sidecars.
-_SidecarFileCheck = tuple[str, int | None, int | None, int, int, int, tuple[_SidecarCheck, ...]]
-
-
 @dataclass(frozen=True)
-class _LookPlan:
-    """Membership and file-check plan bound to one immutable scope and catalog snapshot."""
-
-    scope: DiscoveryScope
-    scans: Mapping[str, RootScan]
-    missing_from_catalog: tuple[str, ...]
-    plain_checks: tuple[_PlainFileCheck, ...] | None = None
-    sidecar_checks: tuple[_SidecarFileCheck, ...] = ()
-    sidecar_mismatches: tuple[HeldTranscript, ...] = ()
-
-
-class SourceHeld(Mapping[str, HeldTranscript]):
-    """One source's present transcripts from one database snapshot, with a scope-bound plan."""
-
-    def __init__(self, items: Mapping[str, HeldTranscript]) -> None:
-        self._items = items
-        self._lock = threading.Lock()
-        self._plan: _LookPlan | None = None
-
-    def __getitem__(self, key: str) -> HeldTranscript:
-        return self._items[key]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._items)
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def plan_for(self, scope: DiscoveryScope, scans: Mapping[str, RootScan]) -> _LookPlan | None:
-        with self._lock:
-            plan = self._plan
-        if plan is not None and plan.scope is scope and plan.scans == scans:
-            return plan
-        return None
-
-    def set_plan(self, plan: _LookPlan) -> None:
-        with self._lock:
-            self._plan = plan
-
-
 class CatalogSnapshot:
     """Catalog state read at a settled database write generation."""
 
-    def __init__(
-        self,
-        key: tuple[int, int] | None,
-        held: Mapping[str, Mapping[str, HeldTranscript]],
-        root_scans: Mapping[tuple[str, str], RootScan],
-    ) -> None:
-        self.key = key
-        self._held = {source: SourceHeld(items) for source, items in held.items()}
-        self._empty = SourceHeld({})
-        self.root_scans = root_scans
+    key: tuple[int, int] | None
+    held: Mapping[str, Mapping[str, HeldTranscript]]
+    root_scans: Mapping[tuple[str, str], RootScan]
 
-    def source_held(self, source: str) -> SourceHeld:
-        return self._held.get(source, self._empty)
+    def source_held(self, source: str) -> Mapping[str, HeldTranscript]:
+        return self.held.get(source, _EMPTY_HELD)
 
 
-def _build_file_checks(
+def _prepare_check(
     parser: InventoryParser,
-    scope: DiscoveryScope,
-    held: Mapping[str, HeldTranscript],
-    listed: Mapping[str, str],
-) -> tuple[tuple[_PlainFileCheck, ...], tuple[_SidecarFileCheck, ...], tuple[HeldTranscript, ...]]:
-    """Precompute fast stat checks for every transcript present in both scope and catalog."""
-    plain: list[_PlainFileCheck] = []
-    with_sidecars: list[_SidecarFileCheck] = []
-    mismatches: list[HeldTranscript] = []
-    directories = scope.directories
-    for path in listed:
-        item = held.get(path)
-        if item is None:
-            continue
-        if item.sidecar_signature == _NO_SIDECARS:
-            plain.append((item.path, item.dev, item.inode, item.ctime_ns, item.mtime_ns, item.size))
-            continue
-        try:
-            declared = parser.sidecar_paths(Path(item.path))
-            identities = sidecar_identities(sorted(declared))
-            digest = sidecar_digest(identities)
-        except OSError:
-            mismatches.append(item)
-            continue
-        if digest != item.sidecar_signature:
-            mismatches.append(item)
-            continue
-        sidecar_checks: list[_SidecarCheck] = []
-        for identity in identities:
-            if len(identity) == 2:
-                sp_str = identity[0]
-                # Creating a file in a settled, unlinked, same-mount scope directory
-                # moves that directory's timestamps, so `scope.refreshed()` catches
-                # appearance without re-stating. A dangling symlink already has a
-                # directory entry and its target can appear without moving parent mtime.
-                parent_dir = directories.get(Path(sp_str).parent)
-                if (
-                    parent_dir is not None
-                    and parent_dir.settled
-                    and parent_dir.entrance == parent_dir.path
-                    and parent_dir.identity[0] == item.dev
-                    and _no_directory_entry(sp_str)
-                ):
-                    continue
-                sidecar_checks.append((sp_str, None, 0, 0, 0, 0))
-            else:
-                sp_str, sdev, sino, sctime, smtime, ssize = identity
-                sidecar_checks.append((sp_str, sdev, sino, sctime, smtime, ssize))
-        if not sidecar_checks:
-            plain.append((item.path, item.dev, item.inode, item.ctime_ns, item.mtime_ns, item.size))
+    directories: Mapping[Path, Directory],
+    item: HeldTranscript,
+) -> _PreparedCheck | None:
+    """Build a reusable sidecar check for `item`, or None if its sidecars already differ."""
+    try:
+        identities = sidecar_identities(sorted(parser.sidecar_paths(Path(item.path))))
+        digest = sidecar_digest(identities)
+    except OSError:
+        return None
+    if digest != item.sidecar_signature:
+        return None
+    sidecars: list[_SidecarCheck] = []
+    relied: dict[Path, Directory] = {}
+    for identity in identities:
+        if len(identity) == 2:
+            sp_str = identity[0]
+            # Creating a file in a settled, unlinked, same-mount scope directory
+            # moves that directory's timestamps, so `scope.refreshed()` catches
+            # appearance without re-stating. A dangling symlink already has a
+            # directory entry and its target can appear without moving parent mtime.
+            parent_path = Path(sp_str).parent
+            parent_dir = directories.get(parent_path)
+            if (
+                parent_dir is not None
+                and parent_dir.settled
+                and parent_dir.entrance == parent_dir.path
+                and parent_dir.identity[0] == item.dev
+                and _no_directory_entry(sp_str)
+            ):
+                relied[parent_path] = parent_dir
+                continue
+            sidecars.append((sp_str, None, 0, 0, 0, 0))
         else:
-            with_sidecars.append(
-                (
-                    item.path,
-                    item.dev,
-                    item.inode,
-                    item.ctime_ns,
-                    item.mtime_ns,
-                    item.size,
-                    tuple(sidecar_checks),
-                )
-            )
-    return tuple(plain), tuple(with_sidecars), tuple(mismatches)
+            sidecars.append(identity)
+    return (item, tuple(sidecars), tuple(relied.items()))
 
 
-def _run_file_checks(
+def _sidecars_unchanged(sidecars: tuple[_SidecarCheck, ...]) -> bool:
+    stat = os.stat
+    for sp_str, sdev, sino, sctime, smtime, ssize in sidecars:
+        try:
+            sst = stat(sp_str)
+        except FileNotFoundError:
+            if sdev is not None:
+                return False
+        except OSError:
+            return False
+        else:
+            if (
+                sdev is None
+                or not S_ISREG(sst.st_mode)
+                or sst.st_size != ssize
+                or sst.st_mtime_ns != smtime
+                or sst.st_ctime_ns != sctime
+                or sst.st_ino != sino
+                or sst.st_dev != sdev
+            ):
+                return False
+    return True
+
+
+def _run_prepared(
     parser: InventoryParser,
     held: Mapping[str, HeldTranscript],
-    plain_checks: tuple[_PlainFileCheck, ...],
-    sidecar_checks: tuple[_SidecarFileCheck, ...],
-    mismatches: tuple[HeldTranscript, ...],
+    active_sidecars: Mapping[str, tuple[_SidecarCheck, ...]],
     due: list[str],
 ) -> None:
     stat = os.stat
-    for path_str, dev, inode, ctime_ns, mtime_ns, size in plain_checks:
+    for item in held.values():
+        _, path, _, dev, inode, ctime_ns, mtime_ns, size, _ = item
         try:
-            st = stat(path_str)
+            st = stat(path)
         except FileNotFoundError:
-            if not is_unchanged(parser, held[path_str]):
-                due.append(path_str)
+            if not is_unchanged(parser, item):
+                due.append(path)
             continue
         except OSError:
-            due.append(path_str)
+            due.append(path)
             continue
         if (
             st.st_mtime_ns != mtime_ns
@@ -332,16 +301,43 @@ def _run_file_checks(
             or st.st_ino != inode
             or st.st_dev != dev
         ):
-            due.append(path_str)
-    for path_str, dev, inode, ctime_ns, mtime_ns, size, sidecars in sidecar_checks:
+            due.append(path)
+    due_set = set(due) if due else None
+    for path, sidecars in active_sidecars.items():
+        if (due_set is None or path not in due_set) and not _sidecars_unchanged(sidecars):
+            due.append(path)
+
+
+def _scan_and_check(
+    parser: InventoryParser,
+    directories: Mapping[Path, Directory],
+    listed: Mapping[str, str],
+    held: Mapping[str, HeldTranscript],
+    checks: _CheckCache,
+    missing: list[str],
+    due: list[str],
+) -> str | None:
+    """Verify roots against `listed`, stat every file, and update per-transcript sidecar checks."""
+    stat, no_sidecars = os.stat, _NO_SIDECARS
+    held_get, by_path, active_sidecars = held.get, checks.by_path, checks.active_sidecars
+    by_path_get = by_path.get
+    for path, root in listed.items():
+        item = held_get(path)
+        if item is None:
+            missing.append(path)
+            due.append(path)
+            continue
+        _, _, item_root, dev, inode, ctime_ns, mtime_ns, size, sig = item
+        if item_root != root:
+            return f"transcript cataloged under another root: {path}"
         try:
-            st = stat(path_str)
+            st = stat(path)
         except FileNotFoundError:
-            if not is_unchanged(parser, held[path_str]):
-                due.append(path_str)
+            if not is_unchanged(parser, item):
+                due.append(path)
             continue
         except OSError:
-            due.append(path_str)
+            due.append(path)
             continue
         if (
             st.st_mtime_ns != mtime_ns
@@ -350,36 +346,26 @@ def _run_file_checks(
             or st.st_ino != inode
             or st.st_dev != dev
         ):
-            due.append(path_str)
+            due.append(path)
             continue
-        changed = False
-        for sp_str, sdev, sino, sctime, smtime, ssize in sidecars:
-            try:
-                sst = stat(sp_str)
-            except FileNotFoundError:
-                if sdev is not None:
-                    changed = True
-                    break
-            except OSError:
-                changed = True
-                break
+        if sig == no_sidecars:
+            continue
+        prepared = by_path_get(path)
+        if prepared is None or prepared[0] != item:
+            prepared = _prepare_check(parser, directories, item)
+            if prepared is None:
+                by_path.pop(path, None)
+                active_sidecars.pop(path, None)
+                due.append(path)
             else:
-                if (
-                    sdev is None
-                    or not S_ISREG(sst.st_mode)
-                    or sst.st_size != ssize
-                    or sst.st_mtime_ns != smtime
-                    or sst.st_ctime_ns != sctime
-                    or sst.st_ino != sino
-                    or sst.st_dev != sdev
-                ):
-                    changed = True
-                    break
-        if changed:
-            due.append(path_str)
-    for item in mismatches:
-        if not is_unchanged(parser, item):
-            due.append(item.path)
+                by_path[path] = prepared
+                if prepared[1]:
+                    active_sidecars[path] = prepared[1]
+                else:
+                    active_sidecars.pop(path, None)
+        elif prepared[1] and not _sidecars_unchanged(prepared[1]):
+            due.append(path)
+    return None
 
 
 def look_at(
@@ -397,51 +383,57 @@ def look_at(
         scope = view.scope.refreshed()
     except (WalkRequired, OSError, RuntimeError) as error:
         return Unexplained(str(error), view)
-    if isinstance(held, SourceHeld):
-        plan = held.plan_for(scope, view.scans)
-        if plan is not None:
+
+    checks = view._checks
+    with checks.lock:
+        if scope is not checks.scope:
+            if checks.by_path:
+                listed_now, dirs = scope.listed(), scope.directories
+                for stale in [
+                    p
+                    for p, c in checks.by_path.items()
+                    if p not in listed_now or any(dirs.get(f) is not d for f, d in c[2])
+                ]:
+                    del checks.by_path[stale]
+                    checks.active_sidecars.pop(stale, None)
+            checks.scope, checks.membership, checks.all_prepared = scope, None, False
+
+        membership = checks.membership
+        if membership is not None and membership[0] is held and membership[1] == view.scans:
+            missing_tuple, all_in_scope = membership[2], membership[3]
             if not files:
-                return Explained(view, scope, held, plan.missing_from_catalog)
-            plain_checks = plan.plain_checks
-            sidecar_checks = plan.sidecar_checks
-            mismatches = plan.sidecar_mismatches
-            if plain_checks is None:
-                plain_checks, sidecar_checks, mismatches = _build_file_checks(
-                    view.parser, scope, held, scope.listed()
-                )
-                plan = replace(
-                    plan,
-                    plain_checks=plain_checks,
-                    sidecar_checks=sidecar_checks,
-                    sidecar_mismatches=mismatches,
-                )
-                held.set_plan(plan)
-            due = list(plan.missing_from_catalog)
-            _run_file_checks(view.parser, held, plain_checks, sidecar_checks, mismatches, due)
-            return Explained(view, scope, held, tuple(due))
-    listed = scope.listed()
-    for path, item in held.items():
-        if item.root in view.scans and path not in listed:
-            return Unexplained(f"transcript gone: {path}", view)
-    missing_from_catalog: list[str] = []
-    for path, root in listed.items():
-        item = held.get(path)
-        if item is None:
-            missing_from_catalog.append(path)
-        elif item.root != root:
-            # Only a walk may give a transcript to another root.
-            return Unexplained(f"transcript cataloged under another root: {path}", view)
-    if isinstance(held, SourceHeld):
-        plan = _LookPlan(scope, view.scans, tuple(missing_from_catalog))
-        held.set_plan(plan)
-        if not files:
-            return Explained(view, scope, held, plan.missing_from_catalog)
-    due = list(missing_from_catalog)
-    if files:
-        for path in listed:
-            item = held.get(path)
-            if item is not None and not is_unchanged(view.parser, item):
-                due.append(path)
+                return Explained(view, scope, held, missing_tuple)
+            if all_in_scope and checks.all_prepared:
+                due = list(missing_tuple)
+                _run_prepared(view.parser, held, checks.active_sidecars, due)
+                return Explained(view, scope, held, tuple(due))
+
+        listed = scope.listed()
+        missing: list[str] = []
+        due = []
+        if files:
+            error_reason = _scan_and_check(
+                view.parser, scope.directories, listed, held, checks, missing, due
+            )
+            if error_reason is not None:
+                return Unexplained(error_reason, view)
+        else:
+            held_get = held.get
+            for path, root in listed.items():
+                item = held_get(path)
+                if item is None:
+                    missing.append(path)
+                elif item[2] != root:
+                    # Only a walk may give a transcript to another root.
+                    return Unexplained(f"transcript cataloged under another root: {path}", view)
+            due = missing
+        all_in_scope = len(held) == len(listed) - len(missing)
+        if not all_in_scope:
+            for path in held.keys() - listed.keys():
+                if held[path].root in view.scans:
+                    return Unexplained(f"transcript gone: {path}", view)
+        checks.membership = (held, view.scans, tuple(missing), all_in_scope)
+        checks.all_prepared = files and all_in_scope and not due
     return Explained(view, scope, held, tuple(due))
 
 

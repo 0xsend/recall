@@ -402,36 +402,75 @@ def test_cached_snapshot_catches_file_and_sidecar_changes_in_settled_dirs(
 
 
 def test_dangling_symlink_sidecar_is_never_elided_from_file_checks(
-    tree: Tree,
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A dangling symlink sidecar has a dir entry; its target can appear without moving mtime."""
-    from recall.services.source_view import _build_file_checks, _run_file_checks
+    from recall.parsers import discovery
+    from recall.services.source_view import _prepare_check, _sidecars_unchanged
 
+    monkeypatch.setattr(discovery, "_TIMESTAMP_SETTLE_NS", -1)
     agent = _write(tree.project / "session" / "subagents" / "agent-b.jsonl")
     outside = tree.home / "outside-target.json"
     sidecar = agent.with_name("agent-b.meta.json")
-    for d in (tree.project, tree.project / "session", tree.project / "session" / "subagents"):
-        os.utime(d, OLD)
     assert tree.walk() is not None
     view = tree.view
     assert view is not None
+    assert view.scope.directories[agent.parent].settled
 
     # Create a dangling symlink sidecar; look_at itself rejects any symlink in scope.
     sidecar.symlink_to(outside)
     assert isinstance(tree.compare(files=True), Unexplained)
 
-    # Even if `_build_file_checks` runs directly against a settled scope, the dangling
-    # symlink is kept in `sidecar_checks` and its target appearing is caught.
+    # Even if `_prepare_check` runs directly against a settled scope, the dangling
+    # symlink is kept in `sidecars` and its target appearing is caught.
     held = tree.catalog.present_transcripts()[tree.parser.source.value]
-    plain, with_sidecars, mismatches = _build_file_checks(
-        view.parser, view.scope, held, view.scope.listed()
-    )
-    assert any(entry[0] == str(agent) for entry in with_sidecars)
-    due_before: list[str] = []
-    _run_file_checks(view.parser, held, plain, with_sidecars, mismatches, due_before)
-    assert due_before == []
+    prepared = _prepare_check(view.parser, view.scope.directories, held[str(agent)])
+    assert prepared is not None
+    assert len(prepared[1]) == 1
+    assert prepared[2] == ()
+    assert _sidecars_unchanged(prepared[1])
 
     outside.write_text('{"agentType": "linked"}', encoding="utf-8")
-    due_after: list[str] = []
-    _run_file_checks(view.parser, held, plain, with_sidecars, mismatches, due_after)
-    assert str(agent) in due_after
+    assert not _sidecars_unchanged(prepared[1])
+
+
+def test_prepared_checks_reuse_unchanged_rows_and_invalidate_changed_rows_and_folders(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prepared checks belong to their transcript and survive snapshot and scope changes."""
+    from recall.parsers import discovery
+
+    monkeypatch.setattr(discovery, "_TIMESTAMP_SETTLE_NS", -1)
+    agent_a = _write(tree.project / "sess-a" / "subagents" / "agent-a.jsonl")
+    agent_b = _write(tree.project / "sess-b" / "subagents" / "agent-b.jsonl")
+    assert tree.walk() is not None
+    view = tree.view
+    assert view is not None
+
+    # Prime prepared checks for both subagents.
+    snap1 = CatalogSnapshot((0, 0), tree.catalog.present_transcripts(), tree.catalog.root_scans())
+    res1 = look_at(view, snap1.source_held(tree.parser.source.value), files=True)
+    assert isinstance(res1, Explained) and res1.due == ()
+    check_a_1 = view._checks.by_path[str(agent_a)]
+    check_b_1 = view._checks.by_path[str(agent_b)]
+    assert check_a_1[1] == () and len(check_a_1[2]) == 1
+    assert check_b_1[1] == () and len(check_b_1[2]) == 1
+
+    # 1. Changing agent_a's row under a new snapshot rebuilds only agent_a; agent_b is reused.
+    _write(agent_a, "{}\n{}\n")
+    tree.observe(agent_a)
+    snap2 = CatalogSnapshot((0, 2), tree.catalog.present_transcripts(), tree.catalog.root_scans())
+    res2 = look_at(view, snap2.source_held(tree.parser.source.value), files=True)
+    assert isinstance(res2, Explained) and res2.due == ()
+    assert view._checks.by_path[str(agent_a)] is not check_a_1
+    assert view._checks.by_path[str(agent_b)] is check_b_1
+
+    # 2. A new file in agent_a's folder invalidates agent_a under the new scope; agent_b stays.
+    check_a_2 = view._checks.by_path[str(agent_a)]
+    sidecar_a = agent_a.with_name("agent-a.meta.json")
+    sidecar_a.write_text('{"agentType": "fresh"}', encoding="utf-8")
+    res3 = look_at(view, snap2.source_held(tree.parser.source.value), files=True)
+    assert isinstance(res3, Explained) and str(agent_a) in res3.due
+    assert str(agent_a) not in view._checks.by_path
+    assert view._checks.by_path[str(agent_b)] is check_b_1
+    assert check_a_2 is not view._checks.by_path.get(str(agent_a))
