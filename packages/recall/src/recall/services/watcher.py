@@ -374,6 +374,12 @@ def resolve_daemon_mode(mode: DaemonMode) -> DaemonMode:
     return mode
 
 
+@dataclass(frozen=True, slots=True)
+class _Notice:
+    latest: float
+    resumed: bool
+
+
 class DebouncedIndexQueue:
     """Paths with writes the daemon was told about and has not observed since.
 
@@ -384,7 +390,7 @@ class DebouncedIndexQueue:
 
     def __init__(self, debounce: float = 5.0) -> None:
         self._debounce = debounce
-        self._events: dict[str, float] = {}
+        self._events: dict[str, _Notice] = {}
         self._lock = threading.Lock()
         self._generation = 0
         self.on_mark: Callable[[], object] = _unannounced
@@ -395,30 +401,36 @@ class DebouncedIndexQueue:
         # settle cannot find would hold readiness false for good.
         self.mark_canonical(live_path_key(path), now=now)
 
-    def mark_canonical(self, key: str, now: float | None = None) -> None:
+    def mark_canonical(self, key: str, now: float | None = None, *, resumed: bool = False) -> None:
         """Queue a path that has already been resolved to its canonical key."""
         now = now if now is not None else time.monotonic()
         with self._lock:
-            first = not self._events
-            self._events[key] = now
+            wake = not self._events or resumed
+            previous = self._events.get(key)
+            # The active poll uses catalog mtime. A stream of writes must not
+            # postpone the observation that brings a quiet path into that poll.
+            self._events[key] = _Notice(now, resumed or (previous is not None and previous.resumed))
             self._generation += 1
-        if first:
+        if wake:
             self.on_mark()
 
-    def next_ready_at(self) -> float | None:
-        """When the first queued path will have been quiet long enough, if any is queued."""
+    def resumed_paths(self, paths: tuple[str, ...]) -> set[str]:
         with self._lock:
-            return min(self._events.values()) + self._debounce if self._events else None
+            return {p for p in paths if (notice := self._events.get(p)) and notice.resumed}
+
+    def _due(self, notice: _Notice) -> float:
+        return notice.latest if notice.resumed else notice.latest + self._debounce
+
+    def next_ready_at(self) -> float | None:
+        """Earliest observation deadline among queued paths."""
+        with self._lock:
+            return min(map(self._due, self._events.values()), default=None)
 
     def ready(self, now: float | None = None) -> list[str]:
-        """Paths whose writes have been quiet for the debounce; they stay queued."""
+        """Paths due for observation stay queued until settled."""
         now = now if now is not None else time.monotonic()
         with self._lock:
-            return sorted(
-                path
-                for path, last_event in self._events.items()
-                if now - last_event >= self._debounce
-            )
+            return sorted(path for path, notice in self._events.items() if now >= self._due(notice))
 
     def settle(self, key: str, observed_from: float) -> bool:
         """Settle the admitted key when an observation starting at `observed_from` covers it.
@@ -430,7 +442,7 @@ class DebouncedIndexQueue:
         """
         with self._lock:
             last_event = self._events.get(key)
-            if last_event is None or last_event > observed_from:
+            if last_event is None or last_event.latest > observed_from:
                 return False
             del self._events[key]
             self._generation += 1
@@ -680,11 +692,13 @@ class SessionFileHandler(FileSystemEventHandler):
                 self._known.pop(next(iter(self._known)))
             self._known[raw_path] = entry
 
-    def _mark_queue(self, canonical_str: str, monotonic_now: float) -> None:
-        if isinstance(self._queue, DebouncedIndexQueue):
-            self._queue.mark_canonical(canonical_str, now=monotonic_now)
-        else:
-            self._queue.mark(canonical_str, now=monotonic_now)
+    def _record_write(self, path: Path, key: str, mtime: float, now: float) -> None:
+        with self._reconcile_lock or nullcontext():
+            resumed = self._live_set is not None and self._live_set.record_write(path, mtime, now)
+            if isinstance(self._queue, DebouncedIndexQueue):
+                self._queue.mark_canonical(key, now=now, resumed=resumed)
+            else:
+                self._queue.mark(key, now=now)
 
     def _handle(self, event: object) -> None:
         if getattr(event, "is_directory", False):
@@ -696,16 +710,7 @@ class SessionFileHandler(FileSystemEventHandler):
         if known is not None:
             entry, mtime = known
             monotonic_now = self._clock.monotonic()
-            lock = self._reconcile_lock or nullcontext()
-            with lock:
-                if self._live_set is not None:
-                    self._live_set.promote(
-                        entry.canonical,
-                        mtime,
-                        monotonic_now,
-                        bump_event=True,
-                    )
-                self._mark_queue(entry.canonical_str, monotonic_now)
+            self._record_write(entry.canonical, entry.canonical_str, mtime, monotonic_now)
             return
         with self._known_lock:
             topology_gen = self._topology_gen
@@ -736,16 +741,7 @@ class SessionFileHandler(FileSystemEventHandler):
             return
         canonical_str = str(path_obj)
         self._remember_known(path, path_obj, canonical_str, owner_root, scope_gen, topology_gen)
-        lock = self._reconcile_lock or nullcontext()
-        with lock:
-            if self._live_set is not None:
-                self._live_set.promote(
-                    path_obj,
-                    mtime,
-                    monotonic_now,
-                    bump_event=True,
-                )
-            self._mark_queue(canonical_str, monotonic_now)
+        self._record_write(path_obj, canonical_str, mtime, monotonic_now)
 
 
 # watchdog turns this filter into the inotify mask IN_CREATE | IN_MOVE |

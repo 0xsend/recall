@@ -4770,7 +4770,12 @@ class RpcServer:
         return bypass
 
     def _coalesce_mark(
-        self, path: SourcePath, *, config: AppConfig, fingerprint: object = None
+        self,
+        path: SourcePath,
+        *,
+        config: AppConfig,
+        fingerprint: object = None,
+        immediate: bool = False,
     ) -> bool:
         """Hold an already-captured source until its quiet/max window elapses."""
         self._sync_coalescer_config(config)
@@ -4779,10 +4784,12 @@ class RpcServer:
         key = source_key(path.source, path.path)
         if key in self._coalesce_bypass_keys() or self._session_indexed.has_subscribers(path.path):
             return False
-        if not self._commit_coalescer.mark(key, fingerprint=fingerprint):
+        if not self._commit_coalescer.mark(key, fingerprint=fingerprint, immediate=immediate):
             return False
         if self._commit_coalescer.is_held(key):
             self._commit_coalesced_paths[key] = path
+            if immediate:
+                return False
             due = self._commit_coalescer.ready_at(key)
             if due is not None and (
                 self._coalesce_scheduled_at is None or due < self._coalesce_scheduled_at
@@ -7605,6 +7612,7 @@ class RpcServer:
             if self._shutdown_event.is_set():
                 return observed_any
             observed_from = runtime.clock.monotonic()
+            resumed = runtime.queue.resumed_paths(paths)
             observations = await self._await_shared_conn_work(
                 self._jobs.start(
                     JobLane.WRITER,
@@ -7622,6 +7630,7 @@ class RpcServer:
                 key = source_key(item.source, item.source_path)
                 if (
                     self._commit_coalescer.enabled
+                    and item.source_path not in resumed
                     and self._commit_coalescer.is_held(key)
                     and not self._commit_coalescer.ready(key)
                     and key not in bypass
@@ -7689,11 +7698,15 @@ class RpcServer:
                     wake_needed = False
                     for sp in pending_paths:
                         if sp in captured_set and self._coalesce_mark(
-                            sp, config=config, fingerprint=sig_by_path.get(sp)
+                            sp,
+                            config=config,
+                            fingerprint=sig_by_path.get(sp),
+                            immediate=sp.path in resumed,
                         ):
                             continue
                         wake_needed = True
                     if wake_needed:
+                        self._empty_raw_schedule = None
                         self._raw_wakeup.set()
             elif epoch != self._database_epoch:
                 return observed_any
@@ -7821,10 +7834,8 @@ class RpcServer:
                     await self._wait_for_edge(self._watch_wakeup, timeout=None)
                     continue
                 if ready_in > 0:
-                    # A later mark only postpones its path, so no edge can make
-                    # anything ready before this.
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(self._shutdown_event.wait(), timeout=ready_in)
+                    # A resumed transcript is due ahead of debounced writes.
+                    await self._wait_for_edge(self._watch_wakeup, timeout=ready_in)
                     continue
                 # Observation never waits for service: otherwise a burst's first
                 # pending source prevents later notices from reaching the scheduler.

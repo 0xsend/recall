@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -13,6 +14,7 @@ from recall.core.source_path import SourcePath
 from recall.db.source_files import SourceCatalog, source_key
 from recall.services.reconciler import Coalescer
 from recall.services.rpc_server import ClientConnection
+from recall.services.watcher import build_live_watch_runtime
 
 
 @pytest.fixture
@@ -426,6 +428,54 @@ def test_flush_orders_most_recently_written_first() -> None:
     coalescer.mark("newest", fingerprint=(3, 30))
     assert coalescer.ordered_keys() == ("newest", "middle", "older")
     assert coalescer.flush() == ("newest", "middle", "older")
+
+
+@pytest.mark.parametrize("cached_idle", [False, True])
+def test_resumed_writer_commits_before_the_next_look(lane: Lane, cached_idle: bool) -> None:
+    """A write each second leaves no debounce gap. No discovery or inventory runs."""
+    now = _inject_clock(lane)
+
+    class Clock:
+        def monotonic(self) -> float:
+            return now[0]
+
+        def wall(self) -> float:
+            return lane.now.timestamp() + now[0] - 100
+
+    runtime = build_live_watch_runtime(config=lane.server._config, clock=Clock())
+    path = str(lane.watched)
+
+    async def scenario() -> None:
+        if cached_idle:
+            assert not await lane.server._serve_raw_turn()
+            assert lane.server._empty_raw_schedule is not None
+        lane.server._raw_wakeup.clear()
+        for second in range(3):
+            now[0] = 100.0 + second
+            text = f"resumed-{second}"
+            lane.append(lane.watched, text, uuid=text)
+            runtime.handler.on_modified(SimpleNamespace(src_path=path))
+        due = tuple(runtime.queue.ready(now[0]))
+        assert due == (path,)
+        await lane.server._observe_watch_paths(runtime, due)
+        assert lane.server._raw_wakeup.is_set()
+        # The active poll can arrive before selection, especially in a burst.
+        now[0] += 1
+        lane.append(lane.watched, "resumed-3", uuid="resumed-3")
+        await _observe_coalesced(lane, lane.watched)
+        assert await lane.server._serve_raw_turn()
+        assert await lane.server._run_readonly(
+            lambda conn: conn.execute(
+                "SELECT count(*) FROM message_state WHERE content LIKE 'resumed-%'"
+            ).fetchone()
+        ) == (4,)
+
+        now[0] += 1
+        lane.append(lane.watched, "later", uuid="later")
+        runtime.handler.on_modified(SimpleNamespace(src_path=path))
+        assert runtime.next_ready_in() == lane.server._config.daemon.debounce
+
+    asyncio.run(scenario())
 
 
 def test_watch_skips_redundant_db_writes_while_coalesced_and_commits_all_lines(
