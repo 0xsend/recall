@@ -909,12 +909,40 @@ class SourceCatalog:
             list(keys),
         )
 
-    def present_transcripts(self) -> dict[str, dict[str, HeldTranscript]]:
+    def root_identities(self, source: str, root_path: str) -> dict[str, tuple[object, ...]]:
+        """Read observation identities for one walked root without joining sessions."""
+        rows = self._conn.execute(
+            """SELECT source_path, dev, inode, ctime_ns, mtime_ns, size,
+                      sidecar_mtime_ns, sidecar_signature
+               FROM source_files
+               WHERE source = ? AND root_path = ? AND NOT missing""",
+            [source, root_path],
+        ).fetchall()
+        return {str(row[0]): tuple(row[1:8]) for row in rows}
+
+    def present_paths(self, source: str) -> list[tuple[str, str]]:
+        """Every present `(source_path, root_path)` for one source."""
+        rows = self._conn.execute(
+            "SELECT source_path, root_path FROM source_files WHERE source = ? AND NOT missing",
+            [source],
+        ).fetchall()
+        return [(str(path), str(root)) for path, root in rows]
+
+    def present_transcripts(
+        self, *, source: str | None = None
+    ) -> dict[str, dict[str, HeldTranscript]]:
         """Every present transcript under any root, by source and path."""
         held: dict[str, dict[str, HeldTranscript]] = {}
-        for row in self._conn.execute(
-            f"SELECT {HELD_COLUMNS} FROM source_files WHERE NOT missing"
-        ).fetchall():
+        if source is None:
+            rows = self._conn.execute(
+                f"SELECT {HELD_COLUMNS} FROM source_files WHERE NOT missing"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                f"SELECT {HELD_COLUMNS} FROM source_files WHERE source = ? AND NOT missing",
+                [source],
+            ).fetchall()
+        for row in rows:
             item = HeldTranscript._make(row)
             held.setdefault(item.source, {})[item.path] = item
         return held
@@ -934,21 +962,31 @@ class SourceCatalog:
         """Own one transaction so the returned generation belongs to this scan."""
         self._conn.execute("BEGIN")
         try:
-            self._conn.execute(
-                """INSERT INTO reconciliation_roots (
-                   source, root_path, scan_started_at, scan_complete, scan_generation)
-               VALUES (?, ?, ?, FALSE, 1)
-               ON CONFLICT (source, root_path) DO UPDATE SET
-                   scan_started_at = excluded.scan_started_at,
-                   scan_complete = FALSE,
-                   scan_generation = reconciliation_roots.scan_generation + 1""",
-                [source, root_path, started_at],
-            )
             row = self._conn.execute(
-                "SELECT scan_generation FROM reconciliation_roots "
-                "WHERE source = ? AND root_path = ?",
-                [source, root_path],
+                """UPDATE reconciliation_roots
+                   SET scan_started_at = ?,
+                       scan_complete = FALSE,
+                       scan_generation = scan_generation + 1
+                   WHERE source = ? AND root_path = ?
+                   RETURNING scan_generation""",
+                [started_at, source, root_path],
             ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """INSERT INTO reconciliation_roots (
+                           source, root_path, scan_started_at, scan_complete, scan_generation)
+                       VALUES (?, ?, ?, FALSE, 1)
+                       ON CONFLICT (source, root_path) DO UPDATE SET
+                           scan_started_at = excluded.scan_started_at,
+                           scan_complete = FALSE,
+                           scan_generation = reconciliation_roots.scan_generation + 1""",
+                    [source, root_path, started_at],
+                )
+                row = self._conn.execute(
+                    "SELECT scan_generation FROM reconciliation_roots "
+                    "WHERE source = ? AND root_path = ?",
+                    [source, root_path],
+                ).fetchone()
             assert row is not None
             generation = cast(int, row[0])
             self._conn.execute("COMMIT")
@@ -1196,6 +1234,28 @@ class SourceCatalog:
         failure_count: int | None = None,
         complete: bool = True,
     ) -> None:
+        resolved_failures = len(failures) if failure_count is None else failure_count
+        serialized_failures = json.dumps(failures)
+        count = execute_count(
+            self._conn,
+            """UPDATE reconciliation_roots
+               SET scan_started_at = ?, scan_finished_at = ?,
+                   discovered_count = ?, failure_count = ?,
+                   failures = ?, scan_complete = ?
+               WHERE source = ? AND root_path = ?""",
+            [
+                started_at,
+                finished_at,
+                discovered_count,
+                resolved_failures,
+                serialized_failures,
+                complete,
+                source,
+                root_path,
+            ],
+        )
+        if count > 0:
+            return
         self._conn.execute(
             """INSERT INTO reconciliation_roots (
                    source, root_path, scan_started_at, scan_finished_at,
@@ -1213,8 +1273,8 @@ class SourceCatalog:
                 started_at,
                 finished_at,
                 discovered_count,
-                len(failures) if failure_count is None else failure_count,
-                json.dumps(failures),
+                resolved_failures,
+                serialized_failures,
                 complete,
             ],
         )

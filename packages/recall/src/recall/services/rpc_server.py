@@ -135,7 +135,7 @@ from recall.services.run_completion import (
 from recall.services.search_request import SearchRequest, search_request
 from recall.services.session_ids import UnknownSessionError
 from recall.services.snapshot_cohorts import SnapshotCapacityError, SnapshotCohorts
-from recall.services.source_view import InventoryLook, SourceViews
+from recall.services.source_view import CatalogSnapshot, InventoryLook, SourceViews
 
 logger = logging.getLogger("recall.rpc_server")
 
@@ -245,7 +245,7 @@ MethodHandler = Callable[[dict[str, Any], "ClientConnection | None"], Awaitable[
 if TYPE_CHECKING:
     from recall.core.daemon_status import ReconciliationStatus
     from recall.db.fts_sidecar_stage import Publication
-    from recall.db.source_files import HeldTranscript, SourceFile
+    from recall.db.source_files import HeldTranscript, RootScan, SourceFile
     from recall.parsers import SessionParser
     from recall.parsers.discovery import DiscoveryScope
     from recall.services.coordinator import (
@@ -1066,6 +1066,7 @@ class RpcServer:
         self._inventory_error: str | None = None
         self._inventory_complete = False
         self._source_views = SourceViews()
+        self._catalog_snapshot: CatalogSnapshot | None = None
         # Why each source that is walked every period supports no view, as logged.
         self._viewless: dict[str, str] = {}
         self._latest_look: InventoryLook | None = None
@@ -6282,9 +6283,35 @@ class RpcServer:
                 wait.cancel()
             await asyncio.gather(*waits, return_exceptions=True)
 
+    async def _catalog_snapshot_for_look(self, epoch: int) -> CatalogSnapshot:
+        """Read present transcripts and scan records, reusing them while no DB write ran."""
+        from recall.db.source_files import SourceCatalog
+
+        before = self._database.snapshot_token()
+        cached = self._catalog_snapshot
+        if before is not None and cached is not None and cached.key == (epoch, before):
+            return cached
+
+        def read_catalog(
+            conn: duckdb.DuckDBPyConnection,
+        ) -> tuple[dict[str, dict[str, HeldTranscript]], dict[tuple[str, str], RootScan]]:
+            catalog = SourceCatalog(conn, clock=time.time)
+            return catalog.present_transcripts(), catalog.root_scans()
+
+        held, root_scans = await self._run_readonly(read_catalog)
+        after = self._database.snapshot_token()
+        key = (
+            (epoch, before)
+            if before is not None and before == after and epoch == self._database_epoch
+            else None
+        )
+        snapshot = CatalogSnapshot(key, held, root_scans)
+        if key is not None:
+            self._catalog_snapshot = snapshot
+        return snapshot
+
     async def _look(self, cfg: AppConfig, *, files: bool) -> InventoryLook:
         """Compare every source that has a view with the catalog and the filesystem."""
-        from recall.db.source_files import SourceCatalog
         from recall.parsers import all_parsers
         from recall.services.source_view import look_at
 
@@ -6295,15 +6322,13 @@ class RpcServer:
             parser.source.value: self._source_views.get(parser, database_epoch=epoch)
             for parser in all_parsers(cfg.sources)
         }
-        held = await self._run_readonly(
-            lambda conn: SourceCatalog(conn, clock=time.time).present_transcripts()
-        )
+        snapshot = await self._catalog_snapshot_for_look(epoch)
         sources = await self._await_shared_conn_work(
             self._jobs.start(
                 JobLane.WRITER,
                 "inventory look",
                 lambda: {
-                    source: look_at(view, held.get(source, {}), files=files)
+                    source: look_at(view, snapshot.source_held(source), files=files)
                     for source, view in views.items()
                 },
             ),
@@ -6398,15 +6423,12 @@ class RpcServer:
         that supports no view is walked `interval` after its last walk ended, or
         when the watcher reported a directory change.
         """
-        from recall.db.source_files import SourceCatalog
         from recall.parsers import all_parsers
         from recall.parsers.discovery import renew_scope
         from recall.services.source_view import Explained
 
         epoch = look.database_epoch
-        scans = await self._run_readonly(
-            lambda conn: SourceCatalog(conn, clock=time.time).root_scans()
-        )
+        scans = (await self._catalog_snapshot_for_look(epoch)).root_scans
         parsers = all_parsers(cfg.sources)
         for source in walk_due_at.keys() - {parser.source.value for parser in parsers}:
             del walk_due_at[source]
@@ -6492,7 +6514,7 @@ class RpcServer:
         self, cfg: AppConfig, parser: SessionParser, *, epoch: int
     ) -> str | None:
         """Walk one source completely; return why it supports no view, None when it does."""
-        from recall.db.source_files import PresentSource, SourceCatalog
+        from recall.db.source_files import SourceCatalog
         from recall.services.coordinator import prepare_raw_cycle
         from recall.services.reconciler import InventoryBatch, unobserved
         from recall.services.source_view import SourceView
@@ -6505,7 +6527,7 @@ class RpcServer:
         # The walked root's catalog, read once per walk: filtering batches
         # against it keeps an unchanged root away from the writer, and one
         # read costs less than a per-batch lookup across the table.
-        present: dict[str, PresentSource] = {}
+        present: dict[str, tuple[object, ...]] = {}
         while not self._shutdown_event.is_set():
             event = await self._await_shared_conn_work(
                 self._jobs.start(JobLane.WRITER, "rpc:next", bind(next, events, None)),
@@ -6562,9 +6584,9 @@ class RpcServer:
                 source = event.parser.source.value
                 root_path = str(event.root)
                 present = await self._run_readonly(
-                    lambda conn, source=source, root=root_path: (
-                        SourceCatalog(conn, clock=time.time).root_census(source, root).entries
-                    )
+                    lambda conn, source=source, root=root_path: SourceCatalog(
+                        conn, clock=time.time
+                    ).root_identities(source, root)
                 )
         if unsupported is not None:
             return unsupported
@@ -6573,11 +6595,17 @@ class RpcServer:
         if scope.irregular is not None:
             return scope.irregular
         walked_scope, walked_at = scope, time.monotonic()
+        after_finish_token = self._database.snapshot_token()
+        confirmed_for_view = confirmed_count if len(walked_scope.links) == 0 else None
 
         @self._database.unit("retain_view")
         def retain_view(conn: duckdb.DuckDBPyConnection) -> str | None:
             if epoch != self._database_epoch:
                 return "database replaced"
+            uncontested = (
+                after_finish_token is not None
+                and self._database.write_generation == after_finish_token + 1
+            )
             view = SourceView.after_walk(
                 parser,
                 walked_scope,
@@ -6585,6 +6613,7 @@ class RpcServer:
                 database_epoch=epoch,
                 walked_at=walked_at,
                 process_started_at=self._process_started_at,
+                confirmed_count=confirmed_for_view if uncontested else None,
             )
             if view is None:
                 return "the catalog holds a departed transcript, or an older scan"

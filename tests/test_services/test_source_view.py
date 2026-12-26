@@ -17,6 +17,7 @@ from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services.coordinator import capture_path, persist_prepared_inventory, prepare_raw_cycle
 from recall.services.reconciler import InventoryResult
 from recall.services.source_view import (
+    CatalogSnapshot,
     Explained,
     SourceLook,
     SourceView,
@@ -344,3 +345,93 @@ def test_a_view_is_not_changed_by_what_happens_after_it_was_read(walked: Tree) -
 
     assert walked.view is not before
     assert before.scope.directories == directories
+
+
+def test_cached_snapshot_catches_file_and_sidecar_changes_in_settled_dirs(
+    tree: Tree,
+) -> None:
+    """Fast stat plan on CatalogSnapshot catches file edits and sidecar appearance/edits/removal."""
+    agent = _write(tree.project / "session" / "subagents" / "agent-a.jsonl")
+    # Settle directory timestamps (> 2 s in the past) so the absent sidecar is elided from stat.
+    for d in (tree.project, tree.project / "session", tree.project / "session" / "subagents"):
+        os.utime(d, OLD)
+    assert tree.walk() is not None
+    view = tree.view
+    assert view is not None
+
+    snap = CatalogSnapshot((0, 0), tree.catalog.present_transcripts(), tree.catalog.root_scans())
+    held = snap.source_held(tree.parser.source.value)
+    # Prime plan with files=False then files=True.
+    assert isinstance(look_at(view, held, files=False), Explained)
+    first = look_at(view, held, files=True)
+    assert isinstance(first, Explained) and first.due == ()
+    # Second steady-state look reuses plan and still finds nothing due.
+    second = look_at(view, held, files=True)
+    assert isinstance(second, Explained) and second.due == ()
+
+    # 1. File content change is caught immediately by plain_checks.
+    _write(agent, "{}\n{}\n")
+    edited = look_at(view, held, files=True)
+    assert isinstance(edited, Explained) and str(agent) in edited.due
+    tree.observe(agent)
+
+    # 2. Absent sidecar appearing in a settled scope directory moves parent mtime -> caught.
+    sidecar = agent.with_name("agent-a.meta.json")
+    sidecar.write_text('{"agentType": "a"}', encoding="utf-8")
+    snap2 = CatalogSnapshot((0, 2), tree.catalog.present_transcripts(), tree.catalog.root_scans())
+    appeared = look_at(view, snap2.source_held(tree.parser.source.value), files=True)
+    assert isinstance(appeared, Explained) and str(agent) in appeared.due
+    tree.observe(agent)
+
+    # 3. Existing sidecar modified in place and then deleted -> both caught by sidecar_checks.
+    assert tree.walk() is not None
+    view2 = tree.view
+    assert view2 is not None
+    snap3 = CatalogSnapshot((0, 4), tree.catalog.present_transcripts(), tree.catalog.root_scans())
+    held3 = snap3.source_held(tree.parser.source.value)
+    quiet = look_at(view2, held3, files=True)
+    assert isinstance(quiet, Explained) and quiet.due == ()
+
+    sidecar.write_text('{"agentType": "b-longer"}', encoding="utf-8")
+    modified = look_at(view2, held3, files=True)
+    assert isinstance(modified, Explained) and str(agent) in modified.due
+
+    sidecar.unlink()
+    removed = look_at(view2, held3, files=True)
+    assert isinstance(removed, Explained) and str(agent) in removed.due
+
+
+def test_dangling_symlink_sidecar_is_never_elided_from_file_checks(
+    tree: Tree,
+) -> None:
+    """A dangling symlink sidecar has a dir entry; its target can appear without moving mtime."""
+    from recall.services.source_view import _build_file_checks, _run_file_checks
+
+    agent = _write(tree.project / "session" / "subagents" / "agent-b.jsonl")
+    outside = tree.home / "outside-target.json"
+    sidecar = agent.with_name("agent-b.meta.json")
+    for d in (tree.project, tree.project / "session", tree.project / "session" / "subagents"):
+        os.utime(d, OLD)
+    assert tree.walk() is not None
+    view = tree.view
+    assert view is not None
+
+    # Create a dangling symlink sidecar; look_at itself rejects any symlink in scope.
+    sidecar.symlink_to(outside)
+    assert isinstance(tree.compare(files=True), Unexplained)
+
+    # Even if `_build_file_checks` runs directly against a settled scope, the dangling
+    # symlink is kept in `sidecar_checks` and its target appearing is caught.
+    held = tree.catalog.present_transcripts()[tree.parser.source.value]
+    plain, with_sidecars, mismatches = _build_file_checks(
+        view.parser, view.scope, held, view.scope.listed()
+    )
+    assert any(entry[0] == str(agent) for entry in with_sidecars)
+    due_before: list[str] = []
+    _run_file_checks(view.parser, held, plain, with_sidecars, mismatches, due_before)
+    assert due_before == []
+
+    outside.write_text('{"agentType": "linked"}', encoding="utf-8")
+    due_after: list[str] = []
+    _run_file_checks(view.parser, held, plain, with_sidecars, mismatches, due_after)
+    assert str(agent) in due_after
