@@ -161,7 +161,8 @@ def test_text_output_names_the_turn_and_the_running_tool(
     assert "active" in result.stdout
     assert "turn=working" in result.stdout
     assert "tool=Bash" in result.stdout
-    assert "lag=2.0KiB (1m behind)" in result.stdout
+    assert "lag=2.0KiB" in result.stdout
+    assert "behind" not in result.stdout
 
 
 def test_text_output_says_so_when_nothing_is_live(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,7 +479,7 @@ def test_text_live_names_unreadable_transcript(
         )
 
 
-@pytest.mark.parametrize("current, label", [(False, "lag=2.0KiB (1m behind)"), (True, "fresh")])
+@pytest.mark.parametrize("current, label", [(False, "lag=2.0KiB"), (True, "fresh")])
 def test_text_live_readable_transcript_keeps_output(
     monkeypatch: pytest.MonkeyPatch, current: bool, label: str
 ) -> None:
@@ -498,14 +499,14 @@ def test_text_live_readable_transcript_keeps_output(
 @pytest.mark.parametrize(
     ("freshness", "expected"),
     [
-        ({"current": False, "lag_bytes": 606, "lag_seconds": 4.2}, "lag=606B (4s behind)"),
-        ({"current": False, "lag_bytes": 606, "lag_seconds": 0.3}, "lag=606B (<1s behind)"),
-        ({"current": False, "lag_bytes": 2048, "lag_seconds": None}, "lag=2.0KiB (time unknown)"),
-        ({"current": False, "lag_bytes": None, "lag_seconds": 125.0}, "lag=? (2m behind)"),
-        ({"current": False, "lag_bytes": None, "lag_seconds": None}, "lag=? (time unknown)"),
+        ({"current": False, "lag_bytes": 606, "lag_seconds": 4.2}, "lag=606B"),
+        ({"current": False, "lag_bytes": 606, "lag_seconds": 0.3}, "lag=606B"),
+        ({"current": False, "lag_bytes": 2048, "lag_seconds": None}, "lag=2.0KiB"),
+        ({"current": False, "lag_bytes": None, "lag_seconds": 125.0}, "lag=?"),
+        ({"current": False, "lag_bytes": None, "lag_seconds": None}, "lag=?"),
     ],
 )
-def test_text_live_formats_lag_units_and_age(
+def test_text_live_formats_lag_bytes(
     monkeypatch: pytest.MonkeyPatch, freshness: dict[str, Any], expected: str
 ) -> None:
     row = _row()
@@ -573,11 +574,11 @@ def _behind(seconds: float | None, **row: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("seconds", "waiting", "expected"),
     [
-        ([17.0], 1, "1 session shown (up to 17s behind) has"),
-        ([17.0, 4.0, None], 3, "3 sessions shown (up to 17s behind, time unknown for 1) have"),
-        ([None, None], 2, "2 sessions shown (time unknown) have"),
+        ([17.0], 1, "1 session shown has"),
+        ([17.0, 4.0, None], 3, "3 sessions shown have"),
+        ([None, None], 2, "2 sessions shown have"),
         # The daemon counted sessions this complete page does not list as behind.
-        ([4.0], 3, "1 session shown (up to 4s behind) has"),
+        ([4.0], 3, "1 session shown has"),
     ],
 )
 def test_live_note_on_a_complete_page_speaks_only_of_its_rows(
@@ -599,6 +600,108 @@ def test_live_note_names_other_pages_the_daemon_found(monkeypatch: pytest.Monkey
     assert _note_for(
         monkeypatch, [_behind(4.0, id="a")], {"waiting_sessions": 4, "on_other_pages": 3}
     ) == (
-        "note: 1 session shown (up to 4s behind) and 3 on other pages have lines not saved yet; "
+        "note: 1 session shown and 3 on other pages have lines not saved yet; "
         "`recall live --fresh` catches up one page at a time.\n"
     )
+
+
+def test_quiet_session_that_writes_one_line_shows_bytes_only_and_no_time_in_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _stale(
+        id="quiet1",
+        freshness={"current": False, "lag_bytes": 542, "lag_seconds": 3600.0},
+    )
+
+    def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
+        assert on_notification is not None
+        on_notification("flush_incomplete", {"waiting_sessions": 1, "window_seconds": 10})
+        return _envelope([row], watching=True)
+
+    monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
+    text_res = CliRunner().invoke(app, ["live", "--format", "text"])
+    assert text_res.exit_code == 0, text_res.output
+    assert text_res.stdout.strip().endswith("lag=542B")
+    assert "behind" not in text_res.stdout
+    assert "1h" not in text_res.stdout
+    assert text_res.stderr == (
+        "note: 1 session shown has lines not saved yet; run `recall live --fresh` to catch up.\n"
+    )
+
+    json_res = CliRunner().invoke(app, ["live", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    assert json.loads(json_res.stdout)["sessions"][0]["freshness"]["lag_seconds"] == 3600.0
+
+
+@pytest.mark.parametrize(
+    ("args", "notice", "expected_cmd", "other_pages"),
+    [
+        ([], {"waiting_sessions": 1}, "recall live --fresh", False),
+        (["--limit", "50"], {"waiting_sessions": 1}, "recall live --fresh", False),
+        (
+            ["--project", "/path/with space/my repo", "--limit", "10"],
+            {"waiting_sessions": 1},
+            "recall live --project '/path/with space/my repo' --limit 10 --fresh",
+            False,
+        ),
+        (
+            [
+                "--all",
+                "--source",
+                "claude-code",
+                "--project",
+                "/my repo",
+                "--session",
+                "sess'1",
+                "--host",
+                "box 1",
+                "--limit",
+                "5",
+                "--cursor",
+                "cur;2",
+            ],
+            {"waiting_sessions": 1},
+            (
+                "recall live --all --source claude-code --project '/my repo' "
+                "--session 'sess'\"'\"'1' --host 'box 1' --limit 5 --cursor 'cur;2' --fresh"
+            ),
+            False,
+        ),
+        (
+            ["--project", "alpha", "--limit", "2", "--cursor", "tok"],
+            {"waiting_sessions": 4, "on_other_pages": 3},
+            "recall live --project alpha --limit 2 --cursor tok --fresh",
+            True,
+        ),
+        (
+            ["--params", '{"project": "/my repo", "limit": 15, "all": true}'],
+            {"waiting_sessions": 1},
+            "recall live --all --project '/my repo' --limit 15 --fresh",
+            False,
+        ),
+    ],
+)
+def test_live_note_carries_every_row_selecting_option_with_quoting(
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    notice: dict[str, Any],
+    expected_cmd: str,
+    other_pages: bool,
+) -> None:
+    def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
+        assert on_notification is not None
+        on_notification("flush_incomplete", {"window_seconds": 10, **notice})
+        return _envelope([_behind(4.0, id="a")], watching=True)
+
+    monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
+    result = CliRunner().invoke(app, ["live", *args, "--format", "text"])
+    assert result.exit_code == 0, result.output
+    if other_pages:
+        assert result.stderr == (
+            "note: 1 session shown and 3 on other pages have lines not saved yet; "
+            f"`{expected_cmd}` catches up one page at a time.\n"
+        )
+    else:
+        assert result.stderr == (
+            f"note: 1 session shown has lines not saved yet; run `{expected_cmd}` to catch up.\n"
+        )

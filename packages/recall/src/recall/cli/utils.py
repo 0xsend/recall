@@ -231,53 +231,23 @@ def format_flush_incomplete_notice(
     )
 
 
-def seconds_behind(freshness: dict[str, Any]) -> float | None:
-    """How much older the stored copy of a transcript is than its file, when known."""
-    seconds = freshness.get("lag_seconds")
-    if not isinstance(seconds, int | float) or isinstance(seconds, bool) or seconds < 0:
-        return None
-    return float(seconds)
-
-
-def format_seconds_behind(seconds: float) -> str:
-    if seconds < 1.0:
-        return "<1s"
-    if seconds < 60.0:
-        return f"{seconds:.0f}s"
-    if seconds < 3600.0:
-        return f"{seconds / 60.0:.0f}m"
-    if seconds < 86400.0:
-        return f"{seconds / 3600.0:.0f}h"
-    return f"{seconds / 86400.0:.0f}d"
-
-
 def live_flush_incomplete_note(
-    notice: FlushIncompleteNotice, behind_rows: list[dict[str, Any]]
+    notice: FlushIncompleteNotice,
+    behind_count: int,
+    *,
+    refresh_command: str = "recall live --fresh",
 ) -> str | None:
-    """Say which sessions `recall live` lists without their newest lines.
+    """Say how many sessions `recall live` lists without their newest lines.
 
-    The daemon counted them on the page it returned. The times are those its rows
-    print; `behind_rows` are the rows of that page that are not current, and one
-    whose file cannot be read prints that instead of a time.
+    The daemon counted them on the page it returned; `behind_count` is the count
+    of rows on that page that are not current.
     """
     elsewhere = notice.on_other_pages
-    shown = min(notice.waiting_sessions - elsewhere, len(behind_rows))
+    shown = max(0, min(notice.waiting_sessions - elsewhere, behind_count))
     subjects: list[str] = []
     if shown > 0:
-        times = [
-            seconds_behind(row.get("freshness") or {})
-            for row in behind_rows
-            if source_unreadable_note(row) is None
-        ]
-        known = [seconds for seconds in times if seconds is not None]
-        unknown = len(times) - len(known)
-        details: list[str] = []
-        if known:
-            details.append(f"up to {format_seconds_behind(max(known))} behind")
-        if unknown:
-            details.append(f"time unknown for {unknown}" if known else "time unknown")
         noun = "session" if shown == 1 else "sessions"
-        subjects.append(f"{shown} {noun} shown" + (f" ({', '.join(details)})" if details else ""))
+        subjects.append(f"{shown} {noun} shown")
     if elsewhere > 0:
         noun = "" if subjects else " session" if elsewhere == 1 else " sessions"
         subjects.append(f"{elsewhere}{noun} on other pages")
@@ -285,9 +255,9 @@ def live_flush_incomplete_note(
         return None
     verb = "has" if shown + elsewhere == 1 else "have"
     advice = (
-        "run `recall live --fresh` to catch up"
+        f"run `{refresh_command}` to catch up"
         if elsewhere == 0
-        else "`recall live --fresh` catches up one page at a time"
+        else f"`{refresh_command}` catches up one page at a time"
     )
     return f"note: {' and '.join(subjects)} {verb} lines not saved yet; {advice}."
 

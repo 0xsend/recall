@@ -300,7 +300,7 @@ inspect them. Matching a known source does not require the first parse.
 **Example output:**
 ```
 [2026-09-08 12:00] active abc123 (claude_code) /path/to/repo turn=working tool=Bash fresh
-[2026-09-08 11:40] idle def456 (codex) /path/to/other turn=awaiting_input lag=2.0KiB (17s behind)
+[2026-09-08 11:40] idle def456 (codex) /path/to/other turn=awaiting_input lag=2.0KiB
 ```
 
 ### recall live mark
