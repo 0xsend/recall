@@ -187,14 +187,29 @@ def _settled(identity: tuple[int, int, int, int], listed_at_ns: int) -> bool:
     return listed_at_ns - max(identity[2:]) > _TIMESTAMP_SETTLE_NS
 
 
-def _can_be_read(directory: Path) -> bool:
-    """Whether a walk would now get past a folder that stopped it before."""
+def _can_be_read(directory: Path, *, cancelled: Callable[[], bool] | None = None) -> bool:
+    """Whether a walk would now get past a folder that stopped it before.
+
+    Checks search permission before opening the directory and reads at most one
+    entry; full bounded enumeration stays in the walk that this asks for.
+    """
+
+    def is_cancelled() -> bool:
+        return (cancelled is not None and cancelled()) or _CANCELLED.get()()
+
+    if is_cancelled():
+        return False
     try:
-        _stat_directory(str(directory))
-        with os.scandir(directory) as iterator:
-            for _ in iterator:
-                pass
+        status = _stat_directory(str(directory))
+        if not S_ISDIR(status.st_mode):
+            return False
         _require_search(directory)
+        if is_cancelled():
+            return False
+        with os.scandir(directory) as iterator:
+            if is_cancelled():
+                return False
+            next(iterator, None)
     except FileNotFoundError:
         # Only a walk can say what its absence means.
         return True
@@ -581,7 +596,7 @@ class DiscoveryScope:
                     continue
                 raise WalkRequired(f"configured root appeared: {root}")
         for folder in self.unreadable:
-            if _can_be_read(folder):
+            if _can_be_read(folder, cancelled=self._cancelled):
                 raise WalkRequired(f"folder can be read again: {folder}")
         cached_checks = self._dir_checks
         if cached_checks is None:

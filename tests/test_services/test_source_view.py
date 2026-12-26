@@ -343,6 +343,94 @@ def test_a_folder_that_can_be_read_again_asks_for_a_walk(tree: Tree, locked: Pat
     assert view is not None and view.scope.complete
 
 
+def test_unreadable_probe_checks_search_before_listing_and_bounds_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Probing an unreadable folder checks traversal first, bounds reads, and honors cancel."""
+    from recall.core.transcripts import DIRECTORY_ENTRY_LIMIT
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+
+    # 1. Listable but not enterable: search check rejects before scandir is opened.
+    scandir_calls = 0
+
+    def forbid_scandir(_path: object) -> object:
+        nonlocal scandir_calls
+        scandir_calls += 1
+        raise AssertionError("scandir should not run when folder cannot be entered")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            discovery,
+            "_require_search",
+            lambda _path: (_ for _ in ()).throw(PermissionError("no search")),
+        )
+        patch.setattr(os, "scandir", forbid_scandir)
+        assert discovery._can_be_read(folder) is False
+        assert scandir_calls == 0
+
+    # 2. Enterable and readable with more entries than DIRECTORY_ENTRY_LIMIT:
+    # the probe must not drain the iterator past the walker's limit.
+    yielded = 0
+
+    class FakeScandir:
+        def __enter__(self) -> Iterator[object]:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def __iter__(self) -> Iterator[object]:
+            return self
+
+        def __next__(self) -> object:
+            nonlocal yielded
+            if yielded >= DIRECTORY_ENTRY_LIMIT + 2:
+                raise StopIteration
+            yielded += 1
+            return object()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", lambda _path: FakeScandir())
+        assert discovery._can_be_read(folder) is True
+        assert yielded < DIRECTORY_ENTRY_LIMIT
+
+    # 3. Cancellation stops the probe without opening scandir.
+    scandir_calls = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", forbid_scandir)
+        with discovery.discovery_cancellation(lambda: True):
+            assert discovery._can_be_read(folder) is False
+        assert scandir_calls == 0
+
+    # 4. Missing folder still asks for a walk; a file is unreadable.
+    assert discovery._can_be_read(tmp_path / "gone") is True
+    regular_file = _write(tmp_path / "plain.jsonl")
+    assert discovery._can_be_read(regular_file) is False
+
+
+@needs_permissions
+def test_listable_unenterable_folder_does_not_open_scandir_on_look(
+    tree: Tree, locked: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked.chmod(0o600)
+    assert tree.walk() is not None
+
+    real_scandir = os.scandir
+    probed: list[Path] = []
+
+    def tracking_scandir(path: str | os.PathLike[str]):
+        target = Path(os.fspath(path))
+        if target == locked:
+            probed.append(target)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", tracking_scandir)
+    assert tree.look() == set()
+    assert probed == []
+
+
 @needs_permissions
 def test_a_departure_beside_an_unreadable_folder_costs_one_walk(tree: Tree, locked: Path) -> None:
     """The incomplete walk may not call it absent; the next look must not ask again."""

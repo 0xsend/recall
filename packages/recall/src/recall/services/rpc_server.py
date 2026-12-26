@@ -3796,7 +3796,7 @@ class RpcServer:
             keyword_search_state = KeywordSearchState.READY
         else:
             keyword_search_state = KeywordSearchState.RECENT_WRITES
-        unreadable = sorted(chain.from_iterable(self._unreadable_folders.values()))
+        unreadable = sorted(set(chain.from_iterable(self._unreadable_folders.values())))
         reconciliation: ReconciliationStatus = {
             **coverage,
             "unreadable_folders": {

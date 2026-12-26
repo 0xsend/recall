@@ -250,6 +250,72 @@ def test_an_unreadable_folder_is_named_and_does_not_keep_the_daemon_walking(
     with_inventory(server, scenario)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_shared_unreadable_folder_is_counted_once_across_sources(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two sources hitting the same locked folder count it once and keep separate ownership."""
+    shared = Path.home() / "shared"
+    locked = shared / "locked"
+    write(locked / "hidden.jsonl")
+    other_root = Path.home() / "other-codex"
+    other_root.mkdir()
+    configure(
+        server,
+        monkeypatch,
+        replace(
+            server._config,
+            sources={
+                "claude_code": SourceConfig(roots=(shared,)),
+                "codex": SourceConfig(roots=(shared,)),
+            },
+        ),
+    )
+
+    async def scenario() -> None:
+        await eventually(lambda: scan_is_ready(server))
+        locked.chmod(0)
+        try:
+            await eventually(
+                lambda: asyncio.sleep(
+                    0,
+                    result=(
+                        len(server._unreadable_folders.get("claude_code", ())) == 1
+                        and len(server._unreadable_folders.get("codex", ())) == 1
+                    ),
+                )
+            )
+            assert await unreadable_folders(server) == {
+                "count": 1,
+                "first_path": str(locked.resolve()),
+            }
+            # Moving one source away clears only that source's record; the other still reports it.
+            configure(
+                server,
+                monkeypatch,
+                replace(
+                    server._config,
+                    sources={
+                        "claude_code": SourceConfig(roots=(shared,)),
+                        "codex": SourceConfig(roots=(other_root,)),
+                    },
+                ),
+            )
+            await eventually(
+                lambda: asyncio.sleep(
+                    0, result=len(server._unreadable_folders.get("codex", ())) == 0
+                )
+            )
+            assert await unreadable_folders(server) == {
+                "count": 1,
+                "first_path": str(locked.resolve()),
+            }
+        finally:
+            locked.chmod(0o700)
+
+    with_inventory(server, scenario)
+
+
 def test_a_refused_entry_is_tried_again_without_walks(
     server: RpcServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
