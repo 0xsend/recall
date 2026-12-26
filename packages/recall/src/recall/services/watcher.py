@@ -259,35 +259,57 @@ class LiveWatchRuntime:
         """Transcripts with a reported write that no observation has reached (REQ-DAEMON-079)."""
         return len(self.queue.paths() | self.discovered.paths()) + int(self.topology.pending())
 
-    def has_noticed_paths(self) -> bool:
-        """O(1) check for any path waiting in the watch or discovery queues."""
-        return self.queue.has_pending() or self.discovered.has_pending()
+    def has_noticed_paths(self, *, include_discovered: bool = True) -> bool:
+        """O(1) check for any path waiting in the watch (and optionally discovery) queues."""
+        return self.queue.has_pending() or (include_discovered and self.discovered.has_pending())
 
-    def noticed_snapshot(self) -> dict[str, float]:
+    def noticed_at(self, key: str, *, include_discovered: bool = True) -> float | None:
+        """O(1) lookup of the latest notice monotonic timestamp for one canonical path."""
+        q = self.queue.latest_at(key)
+        d = self.discovered.latest_at(key) if include_discovered else None
+        if q is None:
+            return d
+        if d is None:
+            return q
+        return max(q, d)
+
+    def noticed_snapshot(
+        self, *, limit: int | None = None, include_discovered: bool = True
+    ) -> dict[str, float]:
         """Return canonical path -> latest notice monotonic timestamp across watch queues."""
         merged: dict[str, float] = {}
-        for path, latest in (*self.discovered.snapshot(), *self.queue.snapshot()):
+        sources = (
+            (*self.discovered.snapshot(limit=limit), *self.queue.snapshot(limit=limit))
+            if include_discovered
+            else self.queue.snapshot(limit=limit)
+        )
+        for path, latest in sources:
             prev = merged.get(path)
             if prev is None or latest > prev:
                 merged[path] = latest
+        if limit is not None and len(merged) > limit:
+            top = sorted(merged.items(), key=lambda pair: pair[1], reverse=True)[:limit]
+            return dict(top)
         return merged
 
     def observation_generation(self) -> tuple[int, int, int]:
         """Identify watcher mutations across a catalog snapshot read."""
         return self.queue.generation(), self.discovered.generation(), self.topology.generation()
 
-    def settle(self, key: str, observed_from: float, *, failure: str | None = None) -> None:
+    def settle(self, key: str, observed_from: float, *, failure: str | None = None) -> bool:
         """Clear only the marks covered by this catalog observation.
 
+        Returns True when a noticed mark was settled.
         Durable pending work owns successful captures. Exhausted capture retries
         become visible limitations instead of pinning readiness indefinitely.
         """
         discovered_settled = self.discovered.settle(key, observed_from)
         queued_settled = self.queue.settle(key, observed_from)
+        settled = discovered_settled or queued_settled
         if failure is None:
             self._observation_failures.pop(key, None)
-        elif not (discovered_settled or queued_settled):
-            return
+        elif not settled:
+            return False
         elif key in self._observation_failures or (
             len(self._observation_failures) < _WATCH_CAPTURE_ERROR_LIMIT
         ):
@@ -295,6 +317,7 @@ class LiveWatchRuntime:
         else:
             # Unsampled paths cannot be proved recovered from later successes.
             self._observation_failures_truncated = True
+        return settled
 
     def observation_error(self) -> str | None:
         failures = [f"{path}: {detail}" for path, detail in self._observation_failures.items()]
@@ -419,7 +442,7 @@ class DebouncedIndexQueue:
         now = now if now is not None else time.monotonic()
         with self._lock:
             wake = not self._events or resumed
-            previous = self._events.get(key)
+            previous = self._events.pop(key, None)
             # The active poll uses catalog mtime. A stream of writes must not
             # postpone the observation that brings a quiet path into that poll.
             self._events[key] = _Notice(now, resumed or (previous is not None and previous.resumed))
@@ -435,9 +458,23 @@ class DebouncedIndexQueue:
         with self._lock:
             return bool(self._events)
 
-    def snapshot(self) -> tuple[tuple[str, float], ...]:
+    def latest_at(self, key: str) -> float | None:
         with self._lock:
-            return tuple((path, notice.latest) for path, notice in self._events.items())
+            notice = self._events.get(key)
+            return None if notice is None else notice.latest
+
+    def snapshot(self, *, limit: int | None = None) -> tuple[tuple[str, float], ...]:
+        with self._lock:
+            if limit is None:
+                return tuple((path, notice.latest) for path, notice in self._events.items())
+            if limit <= 0:
+                return ()
+            items: list[tuple[str, float]] = []
+            for path, notice in reversed(self._events.items()):
+                items.append((path, notice.latest))
+                if len(items) >= limit:
+                    break
+            return tuple(items)
 
     def _due(self, notice: _Notice) -> float:
         return notice.latest if notice.resumed else notice.latest + self._debounce
