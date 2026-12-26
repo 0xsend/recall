@@ -383,3 +383,101 @@ def test_large_tool_batches_preserve_fields_fact_ownership_and_atomic_rollback()
             with lease.transaction("test:large_tool_batches_fresh") as tx:
                 insert_tool_calls(tx, [fresh[0]])
         assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone() == (515,)
+
+
+def test_stop_marker_bound_recovers_after_out_of_band_insert(tmp_path: Path) -> None:
+    """An out-of-band insert past the cached high-water forgets the bound so retry succeeds."""
+    with duckdb.connect(str(tmp_path / "markers.duckdb")) as conn:
+        ensure_schema(conn)
+        upsert_stop_markers(conn, "s", [StopMarker(idx=1, reason="tool_use", ends_turn=False)])
+        # Another cursor inserts at idx=2 behind the connection's high-water cache.
+        other = conn.cursor()
+        try:
+            other.execute("INSERT INTO session_stop_markers VALUES ('s', 2, 'external', FALSE)")
+        finally:
+            other.close()
+        with pytest.raises(duckdb.ConstraintException):
+            conn.execute("BEGIN")
+            try:
+                upsert_stop_markers(
+                    conn, "s", [StopMarker(idx=2, reason="end_turn", ends_turn=True)]
+                )
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        # The failed write forgot the bound, so the retry reads and updates idx=2 cleanly.
+        conn.execute("BEGIN")
+        upsert_stop_markers(conn, "s", [StopMarker(idx=2, reason="end_turn", ends_turn=True)])
+        conn.execute("COMMIT")
+        assert conn.execute(
+            "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+            "WHERE session_id = 's' ORDER BY message_idx"
+        ).fetchall() == [(1, "tool_use", False), (2, "end_turn", True)]
+
+
+def test_stop_marker_bound_survives_rollback_and_retry(tmp_path: Path) -> None:
+    """Rolling back a stop-marker write leaves retries at the same and higher indices exact."""
+    from recall.db.fts_sidecar_stage import KeywordTurn
+
+    with duckdb.connect(str(tmp_path / "rollback.duckdb")) as conn:
+        ensure_schema(conn)
+        upsert_stop_markers(conn, "s", [StopMarker(idx=0, reason="start", ends_turn=False)])
+        turn = KeywordTurn(None, None)
+        with pytest.raises(RuntimeError, match="abort"), turn.transaction(conn):
+            upsert_stop_markers(conn, "s", [StopMarker(idx=1, reason="rolled", ends_turn=True)])
+            raise RuntimeError("abort")
+        assert conn.execute(
+            "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+            "WHERE session_id = 's' ORDER BY message_idx"
+        ).fetchall() == [(0, "start", False)]
+        with turn.transaction(conn):
+            upsert_stop_markers(
+                conn,
+                "s",
+                [
+                    StopMarker(idx=1, reason="retried", ends_turn=False),
+                    StopMarker(idx=2, reason="done", ends_turn=True),
+                ],
+            )
+        assert conn.execute(
+            "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+            "WHERE session_id = 's' ORDER BY message_idx"
+        ).fetchall() == [
+            (0, "start", False),
+            (1, "retried", False),
+            (2, "done", True),
+        ]
+
+
+def test_stop_marker_bound_survives_delete_and_reindex(tmp_path: Path) -> None:
+    """Deleting a session and re-indexing it writes the replacement markers accurately."""
+    from recall.db.queries import delete_session
+
+    with duckdb.connect(str(tmp_path / "reindex.duckdb")) as conn:
+        ensure_schema(conn)
+        upsert_stop_markers(
+            conn,
+            "s",
+            [
+                StopMarker(idx=0, reason="first", ends_turn=False),
+                StopMarker(idx=3, reason="old_tail", ends_turn=True),
+            ],
+        )
+        with (
+            StandaloneLifetime().lease(conn) as lease,
+            lease.transaction("test:delete_session") as tx,
+        ):
+            delete_session(tx, "s")
+        assert conn.execute("SELECT COUNT(*) FROM session_stop_markers").fetchone() == (0,)
+        upsert_stop_markers(
+            conn,
+            "s",
+            [
+                StopMarker(idx=0, reason="reindexed", ends_turn=False),
+                StopMarker(idx=1, reason="new_tail", ends_turn=True),
+            ],
+        )
+        assert conn.execute(
+            "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+            "WHERE session_id = 's' ORDER BY message_idx"
+        ).fetchall() == [(0, "reindexed", False), (1, "new_tail", True)]

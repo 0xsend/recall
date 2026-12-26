@@ -4,11 +4,14 @@ import json
 import logging
 import os
 import re
+from collections import Counter, OrderedDict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import batched
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
+from weakref import WeakKeyDictionary
 
 import duckdb
 
@@ -25,7 +28,9 @@ from recall.db.connection import (
 from recall.db.lease import TransactionCapability
 from recall.db.mutations import execute_count
 from recall.db.pending_embeds import (
+    _pending_by_session_for_ids,
     delete_session_pending_embeds,
+    record_pending_embed_deltas,
     track_pending_embeds,
 )
 
@@ -40,6 +45,10 @@ _sidecar_rebuild_skip_logged = False
 
 # Bound on one IN-list when resolving harness ids for a single parse chunk.
 _ID_LOOKUP_CHUNK = 500
+
+# Small write batches execute direct parameterized VALUES statements to avoid
+# per-commit PyArrow table construction and DuckDB view registration overhead.
+_SMALL_INSERT_MAX = 16
 
 # Newest `tool_use_ids` rows searched before the whole table. On 3.2M rows the tail
 # costs about 1 ms of CPU and the whole table about 80 ms.
@@ -317,6 +326,7 @@ def delete_session(transaction: TransactionCapability, session_id: str) -> None:
         )
         conn.execute("DELETE FROM tool_use_ids WHERE session_id = ?", [session_id])
         conn.execute("DELETE FROM session_stop_markers WHERE session_id = ?", [session_id])
+        _forget_stop_marker_high_water(conn, session_id)
         conn.execute("DELETE FROM tool_calls WHERE session_id = ?", [session_id])
         conn.execute(
             f"DELETE FROM message_state WHERE message_id IN ({msg_subquery})",
@@ -503,7 +513,7 @@ def _bound_identifiers(
         yield
 
 
-def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str]) -> None:
+def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str]) -> Counter[str]:
     """Drop any rows already standing on the ids about to be written.
 
     The prior-row inner join cannot see a message without its state, or state
@@ -514,7 +524,9 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
     before insertion and those real-database repair cases still pass.
 
     New messages have no such rows, so one keyed read finds the tables that do:
-    an empty delete still scans its table.
+    an empty delete still scans its table. Returns the pre-delete unembedded
+    message counts per session so callers can maintain `session_pending_embeds`
+    without re-probing `messages` and `message_embeddings`.
     """
     owned = {
         table: id_set_predicate(key, message_ids)
@@ -533,9 +545,33 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
         [value for _, parameters in owned.values() for value in parameters],
     ).fetchall()
     occupied = {row[0] for row in rows}
+    before_pending: Counter[str] = Counter()
+    if "messages" in occupied:
+        before_pending = _pending_by_session_for_ids(
+            conn, "messages", "message_embeddings", "message_id", message_ids
+        )
     for table, (predicate, parameters) in owned.items():
         if table in occupied:
             conn.execute(f"DELETE FROM {table} WHERE {predicate}", parameters)
+    return before_pending
+
+
+def _insert_values_rows(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    columns: Sequence[str],
+    rows: Sequence[Sequence[object]],
+) -> None:
+    """Insert a small row batch via direct multi-row VALUES without Arrow registration."""
+    if not rows:
+        return
+    row_placeholder = "(" + ", ".join("?" for _ in columns) + ")"
+    values_clause = ", ".join(row_placeholder for _ in rows)
+    params = [value for row in rows for value in row]
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES {values_clause}",
+        params,
+    )
 
 
 def insert_messages(
@@ -547,17 +583,63 @@ def insert_messages(
     context_by_message: Mapping[str, tuple[str, str]] | None = None,
 ) -> None:
     """Replace message rows, optionally with a complete per-message context map."""
-    import pyarrow as pa
-
     materialized = list(messages)
     if not materialized:
         return
 
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
+    def work(conn: duckdb.DuckDBPyConnection) -> Counter[str]:
         # Clear all owned identities before inserting: a replacement may move an
         # existing (session_id, idx) onto an id in a different batch.
+        before_pending: Counter[str] = Counter()
         for batch in batched(materialized, 256):
-            _clear_message_rows(conn, [message.id for message in batch])
+            before_pending += _clear_message_rows(conn, [message.id for message in batch])
+        if len(materialized) <= _SMALL_INSERT_MAX:
+            msg_rows: list[tuple[object, ...]] = []
+            state_rows: list[tuple[object, ...]] = []
+            for message in materialized:
+                text, mode = (
+                    context_by_message[message.id]
+                    if context_by_message is not None
+                    else (context_text, context_mode)
+                )
+                stamp = message.timestamp
+                msg_rows.append((message.id, message.session_id, message.idx, message.agent_id))
+                state_rows.append(
+                    (
+                        message.id,
+                        message.role.value,
+                        message.content,
+                        message.thinking,
+                        to_naive_utc(stamp) if stamp is not None else None,
+                        message.has_thinking,
+                        text,
+                        mode,
+                        derive_fts_text(text or "", message.content),
+                        derive_fts_text(text or "", message.thinking),
+                    )
+                )
+            _insert_values_rows(conn, "messages", ("id", "session_id", "idx", "agent_id"), msg_rows)
+            _insert_values_rows(
+                conn,
+                "message_state",
+                (
+                    "message_id",
+                    "role",
+                    "content",
+                    "thinking",
+                    "timestamp",
+                    "has_thinking",
+                    "context_text",
+                    "context_mode",
+                    "fts_content",
+                    "fts_thinking",
+                ),
+                state_rows,
+            )
+            return before_pending
+
+        import pyarrow as pa
+
         schema = pa.schema(
             [
                 ("id", pa.string()),
@@ -624,19 +706,77 @@ def insert_messages(
                     FROM _recall_message_inserts
                     """
                 )
+        return before_pending
 
-    with track_pending_embeds(transaction, message_ids=(m.id for m in materialized)):
-        transaction.call("queries:insert_messages", work)
+    before_pending = transaction.call("queries:insert_messages", work)
+    # `_clear_message_rows` deleted any prior `message_embeddings` for these ids,
+    # so every newly inserted message is currently unembedded.
+    after_pending = Counter(message.session_id for message in materialized)
+    deltas = {
+        sid: after_pending.get(sid, 0) - before_pending.get(sid, 0)
+        for sid in set(after_pending) | set(before_pending)
+    }
+    record_pending_embed_deltas(transaction, message_deltas=deltas)
 
 
 def insert_tool_calls(transaction: TransactionCapability, tool_calls: Iterable[ToolCall]) -> None:
-    import pyarrow as pa
-
     materialized = list(tool_calls)
     if not materialized:
         return
 
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
+    tool_columns = (
+        "id",
+        "session_id",
+        "message_id",
+        "idx",
+        "tool_name",
+        "tool_input",
+        "bash_command",
+        "bash_base",
+        "bash_sub",
+        "is_compound",
+        "agent_id",
+        "subagent_type",
+        "subagent_description",
+        "subagent_model",
+        "skill_name",
+    )
+
+    def work(conn: duckdb.DuckDBPyConnection) -> set[str]:
+        embedded: set[str] = set()
+        if len(materialized) <= _SMALL_INSERT_MAX:
+            rows = [
+                (
+                    tool.id,
+                    tool.session_id,
+                    tool.message_id,
+                    tool.idx,
+                    tool.tool_name,
+                    json.dumps(tool.tool_input) if tool.tool_input is not None else None,
+                    tool.bash_command,
+                    tool.bash_base,
+                    tool.bash_sub,
+                    tool.is_compound,
+                    tool.agent_id,
+                    tool.subagent_type,
+                    tool.subagent_description,
+                    tool.subagent_model,
+                    tool.skill_name,
+                )
+                for tool in materialized
+            ]
+            _insert_values_rows(conn, "tool_calls", tool_columns, rows)
+            pred, params = id_set_predicate("tool_call_id", [tool.id for tool in materialized])
+            embedded.update(
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT tool_call_id FROM tool_call_embeddings WHERE {pred}", params
+                ).fetchall()
+            )
+            return embedded
+
+        import pyarrow as pa
+
         schema = pa.schema(
             [
                 ("id", pa.string()),
@@ -698,9 +838,21 @@ def insert_tool_calls(transaction: TransactionCapability, tool_calls: Iterable[T
                     FROM _recall_tool_inserts
                     """
                 )
+            pred, params = id_set_predicate("tool_call_id", [tool.id for tool in batch])
+            embedded.update(
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT tool_call_id FROM tool_call_embeddings WHERE {pred}", params
+                ).fetchall()
+            )
+        return embedded
 
-    with track_pending_embeds(transaction, tool_call_ids=(tc.id for tc in materialized)):
-        transaction.call("queries:insert_tool_calls", work)
+    # Primary-key insertion proves none of these ids existed in `tool_calls`
+    # before, so the delta is every newly inserted call without an existing
+    # embedding row.
+    embedded = transaction.call("queries:insert_tool_calls", work)
+    deltas = Counter(tool.session_id for tool in materialized if tool.id not in embedded)
+    record_pending_embed_deltas(transaction, tool_call_deltas=deltas)
 
 
 def _insert_arrow_rows(
@@ -751,16 +903,23 @@ def _insert_absent_rows(
                 f"SELECT {key} FROM {table} WHERE {predicate}", parameters
             ).fetchall()
         }
-        _insert_arrow_rows(
-            conn,
-            [row for identifier, row in presented.items() if identifier not in stored],
-            schema,
-            f"INSERT INTO {table} ({columns}) SELECT {columns} FROM _recall_insert_rows",
-        )
+        absent = [row for identifier, row in presented.items() if identifier not in stored]
+        if len(absent) <= _SMALL_INSERT_MAX:
+            _insert_values_rows(conn, table, schema.names, absent)
+        else:
+            _insert_arrow_rows(
+                conn,
+                absent,
+                schema,
+                f"INSERT INTO {table} ({columns}) SELECT {columns} FROM _recall_insert_rows",
+            )
 
 
 def insert_tool_use_ids(
-    conn: duckdb.DuckDBPyConnection, rows: Iterable[tuple[str, str, str]]
+    conn: duckdb.DuckDBPyConnection,
+    rows: Iterable[tuple[str, str, str]],
+    *,
+    assume_absent: bool = False,
 ) -> None:
     """Map recall tool_call ids to their harness tool_use ids (REQ-LIVE-006).
 
@@ -770,6 +929,32 @@ def insert_tool_use_ids(
     positional tool_call id for a different harness call — is retired by
     `delete_tool_call_tail_facts` before this runs, never updated in place.
     """
+    if assume_absent:
+        materialized = list(rows)
+        if not materialized:
+            return
+        if len(materialized) <= _SMALL_INSERT_MAX:
+            _insert_values_rows(
+                conn, "tool_use_ids", ("tool_call_id", "session_id", "tool_use_id"), materialized
+            )
+            return
+        import pyarrow as pa
+
+        _insert_arrow_rows(
+            conn,
+            materialized,
+            pa.schema(
+                [
+                    ("tool_call_id", pa.string()),
+                    ("session_id", pa.string()),
+                    ("tool_use_id", pa.string()),
+                ]
+            ),
+            "INSERT INTO tool_use_ids (tool_call_id, session_id, tool_use_id) "
+            "SELECT tool_call_id, session_id, tool_use_id FROM _recall_insert_rows",
+        )
+        return
+
     import pyarrow as pa
 
     _insert_absent_rows(
@@ -858,6 +1043,68 @@ def retire_stop_markers(
     )
 
 
+# Per-connection monotonic upper bound on persisted `session_stop_markers.message_idx`.
+# DuckDB scans the composite primary key on SELECT, so tracking a proven high-water
+# mark per active session lets append-only commits insert markers beyond it without
+# scanning the table. Rollbacks and deletes only leave fewer rows, keeping the bound
+# sound (`idx > high_water` implies no row exists).
+_STOP_MARKER_CACHE_MAX = 4096
+_stop_marker_high_water: WeakKeyDictionary[duckdb.DuckDBPyConnection, OrderedDict[str, int]] = (
+    WeakKeyDictionary()
+)
+_stop_marker_lock = Lock()
+
+
+def _get_stop_marker_high_water(conn: duckdb.DuckDBPyConnection, session_id: str) -> int | None:
+    with _stop_marker_lock:
+        try:
+            cache = _stop_marker_high_water.get(conn)
+        except TypeError:
+            return None
+        if cache is None or session_id not in cache:
+            return None
+        cache.move_to_end(session_id)
+        return cache[session_id]
+
+
+def _record_stop_marker_high_water(
+    conn: duckdb.DuckDBPyConnection, session_id: str, high_water: int
+) -> None:
+    with _stop_marker_lock:
+        try:
+            cache = _stop_marker_high_water.get(conn)
+            if cache is None:
+                cache = OrderedDict()
+                _stop_marker_high_water[conn] = cache
+        except TypeError:
+            return
+        previous = cache.get(session_id)
+        if previous is None or high_water > previous:
+            cache[session_id] = high_water
+        cache.move_to_end(session_id)
+        while len(cache) > _STOP_MARKER_CACHE_MAX:
+            cache.popitem(last=False)
+
+
+def _forget_stop_marker_high_water(conn: duckdb.DuckDBPyConnection, session_id: str) -> None:
+    with _stop_marker_lock:
+        try:
+            cache = _stop_marker_high_water.get(conn)
+        except TypeError:
+            return
+        if cache is not None:
+            cache.pop(session_id, None)
+
+
+def clear_stop_marker_high_water(conn: duckdb.DuckDBPyConnection) -> None:
+    """Drop all cached stop-marker bounds for `conn` (e.g., after a transaction rollback)."""
+    with _stop_marker_lock:
+        try:
+            _stop_marker_high_water.pop(conn, None)
+        except TypeError:
+            return
+
+
 def upsert_stop_markers(
     conn: duckdb.DuckDBPyConnection, session_id: str, markers: Iterable[StopMarker]
 ) -> None:
@@ -871,45 +1118,83 @@ def upsert_stop_markers(
     final = {marker.idx: (marker.reason, marker.ends_turn) for marker in markers}
     if not final:
         return
-    stored = {
-        idx: (reason, ends_turn)
-        for idx, reason, ends_turn in conn.execute(
+    lo = min(final)
+    hi = max(final)
+    high_water = _get_stop_marker_high_water(conn, session_id)
+    if high_water is None:
+        # First write for this session on this connection: read every marker at
+        # or above `lo` in one pass so we know both what overlaps `final` and
+        # the exact upper bound above which no marker exists.
+        rows = conn.execute(
             "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
-            "WHERE session_id = ? AND message_idx BETWEEN ? AND ?",
-            [session_id, min(final), max(final)],
+            "WHERE session_id = ? AND message_idx >= ?",
+            [session_id, lo],
         ).fetchall()
-    }
-    import pyarrow as pa
+        stored = {idx: (reason, ends_turn) for idx, reason, ends_turn in rows if idx in final}
+        high_water = max((int(idx) for idx, _, _ in rows), default=lo - 1)
+    elif lo <= high_water:
+        check_hi = min(hi, high_water)
+        stored = {
+            idx: (reason, ends_turn)
+            for idx, reason, ends_turn in conn.execute(
+                "SELECT message_idx, reason, ends_turn FROM session_stop_markers "
+                "WHERE session_id = ? AND message_idx BETWEEN ? AND ?",
+                [session_id, lo, check_hi],
+            ).fetchall()
+        }
+    else:
+        stored = {}
+    to_insert = [(session_id, idx, *fact) for idx, fact in final.items() if idx not in stored]
+    to_update = [
+        (session_id, idx, *fact)
+        for idx, fact in final.items()
+        if idx in stored and stored[idx] != fact
+    ]
+    try:
+        if len(to_insert) <= _SMALL_INSERT_MAX:
+            _insert_values_rows(
+                conn,
+                "session_stop_markers",
+                ("session_id", "message_idx", "reason", "ends_turn"),
+                to_insert,
+            )
+            to_insert = []
+        if to_insert or to_update:
+            import pyarrow as pa
 
-    schema = pa.schema(
-        [
-            ("session_id", pa.string()),
-            ("message_idx", pa.int64()),
-            ("reason", pa.string()),
-            ("ends_turn", pa.bool_()),
-        ]
-    )
-    _insert_arrow_rows(
-        conn,
-        [(session_id, idx, *fact) for idx, fact in final.items() if idx not in stored],
-        schema,
-        "INSERT INTO session_stop_markers (session_id, message_idx, reason, ends_turn) "
-        "SELECT session_id, message_idx, reason, ends_turn FROM _recall_insert_rows",
-    )
-    _insert_arrow_rows(
-        conn,
-        [
-            (session_id, idx, *fact)
-            for idx, fact in final.items()
-            if idx in stored and stored[idx] != fact
-        ],
-        schema,
-        "UPDATE session_stop_markers AS marker "
-        "SET reason = latest.reason, ends_turn = latest.ends_turn "
-        "FROM _recall_insert_rows AS latest "
-        "WHERE marker.session_id = latest.session_id "
-        "AND marker.message_idx = latest.message_idx",
-    )
+            schema = pa.schema(
+                [
+                    ("session_id", pa.string()),
+                    ("message_idx", pa.int64()),
+                    ("reason", pa.string()),
+                    ("ends_turn", pa.bool_()),
+                ]
+            )
+            if to_insert:
+                _insert_arrow_rows(
+                    conn,
+                    to_insert,
+                    schema,
+                    "INSERT INTO session_stop_markers (session_id, message_idx, reason, ends_turn) "
+                    "SELECT session_id, message_idx, reason, ends_turn FROM _recall_insert_rows",
+                )
+            if to_update:
+                _insert_arrow_rows(
+                    conn,
+                    to_update,
+                    schema,
+                    "UPDATE session_stop_markers AS marker "
+                    "SET reason = latest.reason, ends_turn = latest.ends_turn "
+                    "FROM _recall_insert_rows AS latest "
+                    "WHERE marker.session_id = latest.session_id "
+                    "AND marker.message_idx = latest.message_idx",
+                )
+    except BaseException:
+        # Forget this session's bound so any retry after a PK conflict or
+        # aborted write re-reads `session_stop_markers` from DuckDB.
+        _forget_stop_marker_high_water(conn, session_id)
+        raise
+    _record_stop_marker_high_water(conn, session_id, max(high_water, hi))
 
 
 def resolve_tool_call_ids(

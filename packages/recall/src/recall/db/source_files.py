@@ -50,6 +50,13 @@ _SOURCE_FILE_COLUMNS = (
     "CAST(diagnostics AS VARCHAR), dev, inode, ctime_ns, mtime_ns, size, "
     "sidecar_mtime_ns, sidecar_signature, normalization_checkpoint, session_id"
 )
+_SOURCE_FILE_COLUMNS_SLIM = (
+    "source_path, source, root_path, desired_generation, committed_generation, "
+    "first_pending_at, retry_count, next_retry_at, last_serviced_seq, missing, "
+    "committed_offset, committed_prefix_sha256, content_epoch, last_error, "
+    "NULL, dev, inode, ctime_ns, mtime_ns, size, "
+    "sidecar_mtime_ns, sidecar_signature, NULL, session_id"
+)
 
 # A source owed reconciliation now. Lane reads and claims share this text, so a
 # source a lane offers is exactly a source `claimable` can return.
@@ -570,19 +577,36 @@ class SourceCatalog:
 
     def bind_session(self, source: str, source_path: str, session_id: str) -> None:
         """Attach the source to the session committed by an ingestion transaction."""
-        self._conn.execute(
-            "UPDATE source_files SET session_id = ?"
-            " WHERE source_key = ? AND session_id IS DISTINCT FROM ?",
-            [session_id, source_key(source, source_path), session_id],
-        )
-
-    def get(self, source: str, source_path: str) -> SourceFile | None:
+        key = source_key(source, source_path)
         row = self._conn.execute(
-            f"""SELECT {_SOURCE_FILE_COLUMNS}
+            "SELECT session_id FROM source_files WHERE source_key = ?", [key]
+        ).fetchone()
+        if row is not None and row[0] != session_id:
+            self._conn.execute(
+                "UPDATE source_files SET session_id = ? WHERE source_key = ?",
+                [session_id, key],
+            )
+
+    def get(
+        self, source: str, source_path: str, *, include_payload: bool = True
+    ) -> SourceFile | None:
+        columns = _SOURCE_FILE_COLUMNS if include_payload else _SOURCE_FILE_COLUMNS_SLIM
+        row = self._conn.execute(
+            f"""SELECT {columns}
                FROM source_files WHERE source_key = ?""",
             [source_key(source, source_path)],
         ).fetchone()
         return self._file(row) if row is not None else None
+
+    def outcome(self, source: str, source_path: str) -> tuple[int, str | None] | None:
+        """Read committed generation and error for one source without wide columns."""
+        row = self._conn.execute(
+            "SELECT committed_generation, last_error FROM source_files WHERE source_key = ?",
+            [source_key(source, source_path)],
+        ).fetchone()
+        if row is None:
+            return None
+        return int(row[0]), (str(row[1]) if row[1] is not None else None)
 
     def progress(self, keys: Sequence[tuple[str, str]]) -> dict[tuple[str, str], SourceProgress]:
         """Read at most 256 exact identities without their normalization payloads."""
@@ -625,41 +649,60 @@ class SourceCatalog:
             raise ValueError("acknowledgment requires a complete non-negative offset and SHA-256")
         if checkpoint is not None and len(checkpoint) > NORMALIZATION_CHECKPOINT_BYTES_MAX:
             raise ValueError("acknowledgment checkpoint exceeds the durable size bound")
+        key = source_key(source, source_path)
+        row = self._conn.execute(
+            """SELECT desired_generation, committed_generation, committed_offset, last_error,
+                      size, first_pending_at, normalization_checkpoint IS NOT NULL
+               FROM source_files WHERE source_key = ?""",
+            [key],
+        ).fetchone()
+        if row is None:
+            return False
+        (
+            desired_gen,
+            committed_gen,
+            committed_off,
+            last_error,
+            size,
+            first_pending_at,
+            has_checkpoint,
+        ) = row
+        if not (
+            desired_gen >= generation
+            and committed_gen <= generation
+            and (committed_gen < generation or committed_off < offset or last_error is not None)
+        ):
+            return False
+        stored_checkpoint = checkpoint if (full_parse or has_checkpoint) else None
+        next_pending_at = (
+            None
+            if desired_gen == generation and size == offset
+            else (first_pending_at if first_pending_at is not None else self._clock())
+        )
         count = execute_count(
             self._conn,
             """UPDATE source_files SET committed_generation = ?, committed_offset = ?,
-                   committed_prefix_sha256 = ?,
-                   normalization_checkpoint = CASE
-                       WHEN ? OR normalization_checkpoint IS NOT NULL THEN ? ELSE NULL END,
+                   committed_prefix_sha256 = ?, normalization_checkpoint = ?,
                    retry_count = 0, next_retry_at = 0,
                    last_error = NULL, diagnostics = NULL,
-                   content_epoch = content_epoch + CASE WHEN ? THEN 1 ELSE 0 END,
+                   content_epoch = content_epoch + ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files),
-                   first_pending_at = CASE WHEN desired_generation = ? AND size = ? THEN NULL
-                                           ELSE COALESCE(first_pending_at, ?) END
-               WHERE source_key = ? AND desired_generation >= ? AND committed_generation <= ?
-                 AND (committed_generation < ? OR committed_offset < ? OR last_error IS NOT NULL)
+                   first_pending_at = ?
+               WHERE source_key = ?
             """,
             [
                 generation,
                 offset,
                 prefix,
-                full_parse,
-                checkpoint,
-                semantic_rewrite,
-                generation,
-                offset,
-                self._clock(),
-                source_key(source, source_path),
-                generation,
-                generation,
-                generation,
-                offset,
+                stored_checkpoint,
+                1 if semantic_rewrite else 0,
+                next_pending_at,
+                key,
             ],
         )
-        assert count <= 1
-        return count == 1
+        assert count == 1
+        return True
 
     def fail(
         self,

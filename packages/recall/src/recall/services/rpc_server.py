@@ -4176,7 +4176,6 @@ class RpcServer:
                 commit_prepared_raw_sources_on,
                 is_paused,
             )
-            from recall.services.index_migration import migration_running
             from recall.services.run_completion import begin_run_on
 
             if is_paused(config):
@@ -4198,7 +4197,7 @@ class RpcServer:
                 searchable_changed=lambda result: result.searchable_changed,
             )
             self._record_keyword_publication(result.publication, config)
-            if lease.call("index_migration_running", migration_running):
+            if result.migration_running:
                 lease.call(
                     "index_migration_complete",
                     lambda conn: self._finish_index_migration(conn, config),

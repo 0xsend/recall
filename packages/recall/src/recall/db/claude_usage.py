@@ -18,7 +18,7 @@ from recall.core.models import (
     NormalizationCheckpoint,
     ParseResult,
 )
-from recall.db.queries import _insert_arrow_rows
+from recall.db.queries import _SMALL_INSERT_MAX, _insert_arrow_rows, _insert_values_rows
 
 _COLUMNS = (
     "input_tokens",
@@ -57,6 +57,13 @@ def delete_scope(conn: duckdb.DuckDBPyConnection, session_id: str) -> None:
 
 
 def _insert_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple]) -> None:
+    if not rows:
+        return
+    if len(rows) <= _SMALL_INSERT_MAX:
+        _insert_values_rows(
+            conn, "claude_response_usage", ("response_key", "scope_token", *_COLUMNS), rows
+        )
+        return
     import pyarrow as pa
 
     schema = pa.schema(
