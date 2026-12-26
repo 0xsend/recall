@@ -24,7 +24,12 @@ from recall.db.fts_sidecar_stage import Publication
 from recall.db.lease import CompletionPermit, CompletionRelease, DbLease, TransactionCapability
 from recall.db.mutations import execute_count
 from recall.db.repair import RepairRow, load_repair_row, save_repair_row
-from recall.db.source_keywords import KeywordMembership, PendingKeywords, SourceSelection
+from recall.db.source_keywords import (
+    SOURCE_SCOPE_LIMIT,
+    KeywordMembership,
+    PendingKeywords,
+    SourceSelection,
+)
 from recall.services.repair_events import EventStorageError, serialized_events
 from recall.services.runtime_state import _ensure_runtime_state_row, record_run_attempt
 
@@ -121,9 +126,12 @@ class SourceBatch:
     paths: tuple[SourcePath, ...]
 
     def __post_init__(self) -> None:
-        if not 1 <= len(self.paths) <= 2 or len(set(self.paths)) != len(self.paths):
+        if not 1 <= len(self.paths) <= SOURCE_SCOPE_LIMIT or len(set(self.paths)) != len(
+            self.paths
+        ):
             raise ValueError(
-                "a captured source batch contains one or two distinct source identities"
+                f"a captured source batch contains 1..{SOURCE_SCOPE_LIMIT} "
+                "distinct source identities"
             )
 
     def inspect_in(self, transaction: TransactionCapability) -> tuple[KeywordMembership, ...]:
@@ -504,6 +512,28 @@ def _apply_completion_in(
                 context.model,
             ]
         )
+    if record.counts is not None:
+        counts = record.counts
+        assignments.extend(
+            [
+                "last_index_total = ?",
+                "last_index_indexed = ?",
+                "last_index_skipped = ?",
+                "last_index_failed = ?",
+                "last_index_changed = ?",
+                "last_index_total_seconds = ?",
+            ]
+        )
+        values.extend(
+            [
+                counts.total,
+                counts.indexed,
+                counts.skipped,
+                counts.failed,
+                counts.changed,
+                counts.total_seconds,
+            ]
+        )
     history_sql = "UPDATE runtime_state SET " + ", ".join(assignments) + " WHERE singleton = TRUE"
 
     def update_history(conn: duckdb.DuckDBPyConnection) -> None:
@@ -513,24 +543,6 @@ def _apply_completion_in(
 
     transaction.call("completion:history", update_history)
     barrier("after_completion_history")
-    if record.counts is not None:
-        counts = record.counts
-        transaction.call(
-            "completion:counts",
-            lambda conn: conn.execute(
-                "UPDATE runtime_state SET last_index_total=?, last_index_indexed=?, "
-                "last_index_skipped=?, last_index_failed=?, last_index_changed=?, "
-                "last_index_total_seconds=? WHERE singleton = TRUE",
-                [
-                    counts.total,
-                    counts.indexed,
-                    counts.skipped,
-                    counts.failed,
-                    counts.changed,
-                    counts.total_seconds,
-                ],
-            ).fetchone(),
-        )
     barrier("after_completion_counts")
     if isinstance(completion, Qualified):
         assert repair_row.phase in {"idle", "verified"}, "unfinished recovery cannot complete a run"

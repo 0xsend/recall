@@ -16,7 +16,7 @@ import logging
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from itertools import batched
 from pathlib import Path
@@ -248,6 +248,33 @@ class Publication:
             ).fetchall()
 
 
+class SidecarPublicationSession:
+    """Reuse one SQLite publication connection across sessions of a single writer turn.
+
+    Opened lazily on the first publication, never creates the file, never holds
+    a SQLite transaction between publishes, discards the handle on any error,
+    and closes unconditionally when the turn ends (REQ-FTS-SIDECAR-018).
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._conn: sqlite3.Connection | None = None
+
+    def open(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = open_sidecar_for_publication(self._path, check_same_thread=False)
+        return self._conn
+
+    def discard(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            with suppress(sqlite3.Error):
+                conn.close()
+
+    def close(self) -> None:
+        self.discard()
+
+
 class KeywordTurn:
     """Keyword changes of one writer turn, published once after its commits."""
 
@@ -339,15 +366,28 @@ class KeywordTurn:
         self._rows.update(stage.rows)
         self._intents.update(stage.intents)
 
-    def publish(self, *, attempt: bool) -> Publication:
+    def publish(
+        self,
+        *,
+        attempt: bool,
+        sidecar_session: SidecarPublicationSession | None = None,
+    ) -> Publication:
         """Apply the joined rows after the turn's last COMMIT; never raises for SQLite.
 
         The turn is empty afterwards. A deferred or skipped publication leaves
         its intents to keyword repair.
         """
-        return self.publish_on(StandaloneLifetime(), attempt=attempt)
+        return self.publish_on(
+            StandaloneLifetime(), attempt=attempt, sidecar_session=sidecar_session
+        )
 
-    def publish_on(self, observer: FailureObserver, *, attempt: bool) -> Publication:
+    def publish_on(
+        self,
+        observer: FailureObserver,
+        *,
+        attempt: bool,
+        sidecar_session: SidecarPublicationSession | None = None,
+    ) -> Publication:
         assert not self._transaction_open, "publication follows the turn's last COMMIT"
         rows, intents = self._rows, self._intents
         self._rows, self._intents = {}, Counter()
@@ -363,7 +403,8 @@ class KeywordTurn:
         commits = 0
         with Span(Stage.KEYWORD_PUBLISH):
             try:
-                with closing(open_sidecar_for_publication(self._path)) as conn:
+                if sidecar_session is not None:
+                    conn = sidecar_session.open()
                     deadline = PublicationDeadline()
                     for batch in batches:
                         if deadline.exhausted:
@@ -375,7 +416,24 @@ class KeywordTurn:
                         commits += 1
                         telemetry.count(telemetry.Counter.KEYWORD_PUBLISH_COMMITS, 1)
                         applied.update((key, intents[key]) for key, _row in batch)
+                else:
+                    with closing(open_sidecar_for_publication(self._path)) as conn:
+                        deadline = PublicationDeadline()
+                        for batch in batches:
+                            if deadline.exhausted:
+                                raise fts_sidecar.PublicationDeadlineExceededError(
+                                    "keyword publication lock wait exhausted before its next batch"
+                                )
+                            with fts_sidecar.publish_sidecar(
+                                conn, deadline=deadline
+                            ) as publication:
+                                _apply(publication, batch, self._fields)
+                            commits += 1
+                            telemetry.count(telemetry.Counter.KEYWORD_PUBLISH_COMMITS, 1)
+                            applied.update((key, intents[key]) for key, _row in batch)
             except (sqlite3.Error, FtsSidecarUnavailableError) as err:
+                if sidecar_session is not None:
+                    sidecar_session.discard()
                 if observer.observe(err, "keyword:publish"):
                     raise
                 telemetry.count(telemetry.Counter.KEYWORD_PUBLISH_DEFERRALS, 1)
@@ -519,5 +577,10 @@ class OwnedKeywordTurn:
         with self._turn.transaction_on(self._lease, on_failure=on_failure) as stage:
             yield stage
 
-    def publish(self, *, attempt: bool) -> Publication:
-        return self._turn.publish_on(self._lease, attempt=attempt)
+    def publish(
+        self,
+        *,
+        attempt: bool,
+        sidecar_session: SidecarPublicationSession | None = None,
+    ) -> Publication:
+        return self._turn.publish_on(self._lease, attempt=attempt, sidecar_session=sidecar_session)

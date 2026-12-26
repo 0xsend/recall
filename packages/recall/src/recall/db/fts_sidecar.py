@@ -359,7 +359,9 @@ def ensure_sidecar(config: AppConfig) -> None:
     open_sidecar(sidecar_path(config.data_dir)).close()
 
 
-def open_sidecar_for_publication(path: Path) -> sqlite3.Connection:
+def open_sidecar_for_publication(
+    path: Path, *, check_same_thread: bool = True
+) -> sqlite3.Connection:
     """Open an existing keyword index for one bounded publication.
 
     The connection never creates the file, takes no transaction of its own and
@@ -368,7 +370,12 @@ def open_sidecar_for_publication(path: Path) -> sqlite3.Connection:
     A missing file raises `sqlite3.OperationalError`.
     """
     probe_sqlite_fts5_support()
-    return _native.sqlite_connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
+    return _native.sqlite_connect(
+        path.resolve().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=0,
+        check_same_thread=check_same_thread,
+    )
 
 
 def open_sidecar_readonly(path: Path) -> sqlite3.Connection:

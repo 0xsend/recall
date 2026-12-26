@@ -36,7 +36,7 @@ from recall.core.telemetry import Stage, measured
 from recall.core.transcripts import require_transcript_path, transcript_file, transcript_identity
 from recall.core.types import UNATTRIBUTED_HOST, Source, default_session_host
 from recall.db import claude_usage
-from recall.db.fts_sidecar_stage import OwnedKeywordTurn, Publication
+from recall.db.fts_sidecar_stage import OwnedKeywordTurn, Publication, SidecarPublicationSession
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.source_files import (
     HELD_COLUMNS,
@@ -1166,6 +1166,9 @@ def commit_prepared_raw_sources_on(
     request: RawIndexRequest | None = None,
     run_record: RawRunRecord | None = None,
     attempt_publication: bool = True,
+    migrating: bool | None = None,
+    sidecar_session: SidecarPublicationSession | None = None,
+    retire_publication: bool = True,
 ) -> RawCommitResult:
     return lease.call(
         "commit_prepared_raw_sources",
@@ -1177,6 +1180,9 @@ def commit_prepared_raw_sources_on(
             request=request,
             run_record=run_record,
             attempt_publication=attempt_publication,
+            migrating=migrating,
+            sidecar_session=sidecar_session,
+            retire_publication=retire_publication,
         ),
     )
 
@@ -1190,6 +1196,9 @@ def _commit_prepared_raw_sources(
     request: RawIndexRequest | None = None,
     run_record: RawRunRecord | None = None,
     attempt_publication: bool = True,
+    migrating: bool | None = None,
+    sidecar_session: SidecarPublicationSession | None = None,
+    retire_publication: bool = True,
 ) -> RawCommitResult:
     """Produce the finite capture, then acknowledge its one completion separately."""
     if is_paused(config):
@@ -1224,6 +1233,8 @@ def _commit_prepared_raw_sources(
             request=request,
             scope=scope,
             attempt_publication=attempt_publication,
+            migrating=migrating,
+            sidecar_session=sidecar_session,
         )
     except asyncio.CancelledError as origin:
         if scope is not None:
@@ -1240,55 +1251,19 @@ def _commit_prepared_raw_sources(
     duration = time.monotonic() - started
     receipts: tuple[GenerationReceipt, ...] = ()
     if run_record is not None:
-        assert scope is not None
-        for source in sources:
-            if isinstance(source, UnsettledSource):
-                scope.incomplete(source.reason)
-        if config.fts.backend == "duckdb" and config.fts.fields and searchable_changed:
-            scope.incomplete("the captured scope still needs its DuckDB keyword rebuild")
-        failed = sum(source.error is not None for source in sources)
-        record = RunRecord(
-            run_record.attempt.run_kind,
-            run_record.attempt.attempted_at,
-            IndexRunCounts(
-                total=len(prepared),
-                indexed=committed,
-                changed=committed,
-                skipped=max(0, len(prepared) - committed - failed),
-                failed=failed,
-                total_seconds=duration,
-            ),
-            RunContext(),
-        )
-        acknowledged = record_completion_on(
+        receipts = complete_raw_turn_on(
             lease,
-            run_record.attempt.permit,
-            scope.prepare(record, publication),
-            data_dir=config.data_dir,
+            config=config,
+            prepared=prepared,
+            sources=sources,
+            changed=committed,
+            searchable_changed=searchable_changed,
+            duration=duration,
+            publication=publication,
+            run_record=run_record,
+            scope_already_declared=True,
         )
-        memberships = {membership.path: membership for membership in acknowledged.memberships}
-        member_receipts: list[GenerationReceipt] = []
-        for capture, source in zip(prepared, sources, strict=True):
-            path = SourcePath(capture.item.source, capture.item.source_path)
-            membership = memberships[path]
-            reason = None
-            if capture.error is not None or capture.result is None:
-                reason = capture.error or "source capture is missing"
-            elif not capture.result.reached_end or any(
-                diagnostic.kind != "unsupported_record" for diagnostic in capture.result.diagnostics
-            ):
-                reason = "a selected parser capture is incomplete"
-            elif isinstance(source, UnsettledSource):
-                reason = source.reason
-            elif isinstance(membership, PendingKeywords):
-                reason = membership.reason
-            member_receipts.append(
-                SettledGeneration(path, capture.item.desired_generation)
-                if reason is None
-                else UnsettledGeneration(path, capture.item.desired_generation, reason)
-            )
-        receipts = tuple(member_receipts)
-    elif publication.applied:
+    elif retire_publication and publication.applied:
         with lease.transaction("source_commit:retirement") as transaction:
             publication.retire_on(transaction)
     return RawCommitResult(
@@ -1299,6 +1274,89 @@ def _commit_prepared_raw_sources(
         publication=publication,
         migration_running=result.migration_running,
     )
+
+
+def complete_raw_turn_on(
+    lease: DbLease,
+    *,
+    config: AppConfig,
+    prepared: tuple[PreparedRawSource, ...],
+    sources: tuple[RawSourceOutcome, ...],
+    changed: int,
+    searchable_changed: bool,
+    duration: float,
+    publication: Publication,
+    run_record: RawRunRecord,
+    scope_already_declared: bool = False,
+) -> tuple[GenerationReceipt, ...]:
+    """Acknowledge one raw turn's completion and retire its published keyword intents once."""
+    scope = run_record.scope
+    if not scope_already_declared and prepared:
+        scope.declare_sources(
+            SourceBatch(
+                tuple(
+                    SourcePath(capture.item.source, capture.item.source_path)
+                    for capture in prepared
+                )
+            )
+        )
+        scope.inventory_completed()
+        for capture in prepared:
+            if capture.error is not None or capture.result is None:
+                scope.incomplete(capture.error or "source capture is missing")
+            elif not capture.result.reached_end or any(
+                diagnostic.kind != "unsupported_record" for diagnostic in capture.result.diagnostics
+            ):
+                scope.incomplete("a selected parser capture is incomplete")
+    elif not scope_already_declared:
+        scope.inventory_completed()
+    for source in sources:
+        if isinstance(source, UnsettledSource):
+            scope.incomplete(source.reason)
+    if config.fts.backend == "duckdb" and config.fts.fields and searchable_changed:
+        scope.incomplete("the captured scope still needs its DuckDB keyword rebuild")
+    failed = sum(source.error is not None for source in sources)
+    record = RunRecord(
+        run_record.attempt.run_kind,
+        run_record.attempt.attempted_at,
+        IndexRunCounts(
+            total=len(prepared),
+            indexed=changed,
+            changed=changed,
+            skipped=max(0, len(prepared) - changed - failed),
+            failed=failed,
+            total_seconds=duration,
+        ),
+        RunContext(),
+    )
+    acknowledged = record_completion_on(
+        lease,
+        run_record.attempt.permit,
+        scope.prepare(record, publication),
+        data_dir=config.data_dir,
+    )
+    memberships = {membership.path: membership for membership in acknowledged.memberships}
+    member_receipts: list[GenerationReceipt] = []
+    for capture, source in zip(prepared, sources, strict=True):
+        path = SourcePath(capture.item.source, capture.item.source_path)
+        membership = memberships[path]
+        reason = None
+        if capture.error is not None or capture.result is None:
+            reason = capture.error or "source capture is missing"
+        elif not capture.result.reached_end or any(
+            diagnostic.kind != "unsupported_record" for diagnostic in capture.result.diagnostics
+        ):
+            reason = "a selected parser capture is incomplete"
+        elif isinstance(source, UnsettledSource):
+            reason = source.reason
+        elif isinstance(membership, PendingKeywords):
+            reason = membership.reason
+        member_receipts.append(
+            SettledGeneration(path, capture.item.desired_generation)
+            if reason is None
+            else UnsettledGeneration(path, capture.item.desired_generation, reason)
+        )
+    return tuple(member_receipts)
 
 
 def _report_raw_failure(
@@ -1330,6 +1388,8 @@ def _commit_raw_content(
     request: RawIndexRequest | None,
     scope: RunScope | None,
     attempt_publication: bool,
+    migrating: bool | None = None,
+    sidecar_session: SidecarPublicationSession | None = None,
 ) -> RawCommitResult:
     turn = OwnedKeywordTurn.for_config(lease, config)
     from recall.db.source_files import source_key as catalog_key
@@ -1340,7 +1400,8 @@ def _commit_raw_content(
     )
 
     # A migration starts and completes in writer turns of its own, never inside this one.
-    migrating = migration_running(conn)
+    if migrating is None:
+        migrating = migration_running(conn)
     if migrating:
         require_original_backup(conn, config)
     catalog = SourceCatalog(conn, clock=time.time)
@@ -1523,7 +1584,7 @@ def _commit_raw_content(
                     [catalog_key(item.source, item.source_path)],
                 )
             catalog.fail(item.source, item.source_path, str(err), details)
-    publication = turn.publish(attempt=attempt_publication)
+    publication = turn.publish(attempt=attempt_publication, sidecar_session=sidecar_session)
     sources = tuple(_raw_source_outcome(catalog, capture.item) for capture in prepared)
     return RawCommitResult(
         changed=committed,

@@ -493,6 +493,17 @@ class _LiveResponse(Mapping[str, Any]):
         return self
 
 
+@dataclass
+class _RawTurnContext:
+    """Turn-scoped state shared across per-session commits of one raw turn."""
+
+    attempt: RunAttempt
+    migrating: bool
+    migration_gen: int
+    sidecar_session: Any | None
+    retire_immediately: bool = False
+
+
 class _DatabaseReplaced(RpcError):
     """A captured snapshot belongs to a database epoch that is no longer current."""
 
@@ -1050,6 +1061,8 @@ class RpcServer:
         self._raw_turn_lock = asyncio.Lock()
         self._raw_claims: dict[str, _RawReservation] = {}
         self._raw_batch_claims: dict[str, SourcePath] = {}
+        self._raw_turn_contexts: dict[RunScope, _RawTurnContext] = {}
+        self._migration_generation = 0
         self._raw_reserved_bytes = 0
         self._raw_historical_reserved_bytes = 0
         self._raw_oversized_reserved_bytes = 0
@@ -4183,6 +4196,56 @@ class RpcServer:
         *,
         scope: RunScope | None = None,
     ) -> RawCommitResult:
+        turn_ctx = self._raw_turn_contexts.get(scope) if scope is not None else None
+        if turn_ctx is not None:
+
+            def commit_in_turn(lease: DbLease):
+                from recall.services.coordinator import (
+                    RawCommitResult,
+                    commit_prepared_raw_sources_on,
+                    is_paused,
+                )
+
+                if is_paused(config):
+                    return RawCommitResult()
+                migrating_hint = (
+                    turn_ctx.migrating
+                    if self._migration_generation == turn_ctx.migration_gen
+                    else None
+                )
+                started = time.monotonic()
+                result = self._track_duckdb_keyword_write(
+                    config,
+                    lambda: commit_prepared_raw_sources_on(
+                        lease,
+                        prepared,
+                        config,
+                        request=request,
+                        run_record=None,
+                        attempt_publication=self._keyword_gate.is_due,
+                        migrating=migrating_hint,
+                        sidecar_session=turn_ctx.sidecar_session,
+                        retire_publication=turn_ctx.retire_immediately,
+                    ),
+                    searchable_changed=lambda result: result.searchable_changed,
+                )
+                turn_ctx.migrating = result.migration_running
+                turn_ctx.migration_gen = self._migration_generation
+                self._record_keyword_publication(result.publication, config)
+                duration = time.monotonic() - started
+                if self._watch_metrics is not None:
+                    for source in result.sources:
+                        self._watch_metrics.record_index(
+                            source.item.source_path,
+                            source.item.source,
+                            success=source.error is None,
+                            duration=duration,
+                            error=source.error,
+                        )
+                return result
+
+            return self._database.run("raw_sources_commit", commit_in_turn)
+
         scope = scope if scope is not None else RunScope()
 
         def commit(lease: DbLease):
@@ -4257,6 +4320,7 @@ class RpcServer:
         *,
         inventory: tuple[SessionParser, DiscoveryScope] | None = None,
     ) -> IndexMigrationStatus:
+        self._migration_generation += 1
         from recall.services.daemon import FtsSidecarStartupResult
         from recall.services.index_migration import maybe_complete_migration
 
@@ -5210,34 +5274,51 @@ class RpcServer:
                     self._raw_rescan_at = time.monotonic() + _RAW_IDLE_RESCAN_SECONDS
                     return False
 
-                def select(conn: duckdb.DuckDBPyConnection) -> tuple[ScheduledSource, ...]:
-                    self._raw_scheduler.last_next_retry_at = None
-                    self._raw_scheduler.last_has_more_due = False
-                    found = select_raw_sources(
-                        parsers,
-                        conn=conn,
-                        scheduler=self._raw_scheduler,
-                        active_paths=active,
-                        limit=_RAW_TURN_MAX_SOURCES,
-                        max_bytes=_RAW_TURN_MAX_BYTES,
-                        active_since_ns=int(
-                            (time.time() - config.daemon.live_idle_threshold) * 1e9
-                        ),
-                        requested_paths=requested,
-                        excluded_keys=claimed,
-                        can_admit=lambda item, priority: self._raw_candidate_admitted(
-                            item.source,
-                            is_active=item.is_active,
-                            priority=priority,
-                        ),
-                    )
-                    self._raw_retry_at = self._raw_scheduler.last_next_retry_at
-                    if not found and not self._raw_scheduler.last_has_more_due:
-                        self._raw_rescan_at = time.monotonic() + _RAW_IDLE_RESCAN_SECONDS
-                    return found
+                def select_and_begin(
+                    lease: DbLease,
+                ) -> tuple[tuple[ScheduledSource, ...], RunAttempt | None, bool]:
+                    from recall.core.types import RunKind
+                    from recall.services.index_migration import migration_running
+                    from recall.services.run_completion import begin_run_on
 
-                selected = await self._writer_call(
-                    lambda: self._database.call("database_work", select),
+                    def _select(conn: duckdb.DuckDBPyConnection) -> tuple[ScheduledSource, ...]:
+                        self._raw_scheduler.last_next_retry_at = None
+                        self._raw_scheduler.last_has_more_due = False
+                        found = select_raw_sources(
+                            parsers,
+                            conn=conn,
+                            scheduler=self._raw_scheduler,
+                            active_paths=active,
+                            limit=_RAW_TURN_MAX_SOURCES,
+                            max_bytes=_RAW_TURN_MAX_BYTES,
+                            active_since_ns=int(
+                                (time.time() - config.daemon.live_idle_threshold) * 1e9
+                            ),
+                            requested_paths=requested,
+                            excluded_keys=claimed,
+                            can_admit=lambda item, priority: self._raw_candidate_admitted(
+                                item.source,
+                                is_active=item.is_active,
+                                priority=priority,
+                            ),
+                        )
+                        self._raw_retry_at = self._raw_scheduler.last_next_retry_at
+                        if not found and not self._raw_scheduler.last_has_more_due:
+                            self._raw_rescan_at = time.monotonic() + _RAW_IDLE_RESCAN_SECONDS
+                        return found
+
+                    found = lease.call("database_work", _select)
+                    if not found:
+                        return found, None, False
+                    run_kind = (
+                        RunKind.DAEMON_WATCH if self._runtime_watch else RunKind.DAEMON_SCHEDULED
+                    )
+                    attempt = begin_run_on(lease, run_kind)
+                    migrating = lease.call("index_migration:running", migration_running)
+                    return found, attempt, migrating
+
+                selected, turn_attempt, turn_migrating = await self._writer_call(
+                    lambda: self._database.run("raw_scheduling", select_and_begin),
                     "raw scheduling",
                     affects_enrichment=False,
                     checkpoint_wakeup=False,
@@ -5256,6 +5337,7 @@ class RpcServer:
                                 self._raw_retry_at,
                             )
                     return False
+                assert turn_attempt is not None
                 self._empty_raw_schedule = None
                 queue: deque[ScheduledSource] = deque(selected)
                 wake_after_turn = self._raw_scheduler.last_has_more_due or bool(self._raw_claims)
@@ -5278,6 +5360,48 @@ class RpcServer:
                     self._raw_batch_claims[q_key] = SourcePath(
                         queued.source.source, queued.source.source_path
                     )
+
+            from collections import Counter as _Counter
+
+            from recall.db.fts_sidecar import sidecar_path
+            from recall.db.fts_sidecar_stage import (
+                KeywordKey,
+                Publication,
+                SidecarPublicationSession,
+            )
+            from recall.services.coordinator import (
+                RawRunRecord,
+                RawSourceOutcome,
+                SettledGeneration,
+                UnsettledGeneration,
+                UnsettledSource,
+                _report_raw_failure,
+                complete_raw_turn_on,
+            )
+
+            turn_scope = RunScope()
+            turn_sidecar = (
+                SidecarPublicationSession(sidecar_path(config.data_dir))
+                if config.fts.backend == "sqlite_sidecar"
+                else None
+            )
+            turn_ctx = _RawTurnContext(
+                attempt=turn_attempt,
+                migrating=turn_migrating,
+                migration_gen=self._migration_generation,
+                sidecar_session=turn_sidecar,
+            )
+            self._raw_turn_contexts[turn_scope] = turn_ctx
+            turn_started = time.monotonic()
+            turn_prepared: list[PreparedRawSource] = []
+            turn_sources: list[RawSourceOutcome] = []
+            turn_changed = 0
+            turn_searchable_changed = False
+            turn_applied: _Counter[KeywordKey] = _Counter()
+            turn_pub_commits = 0
+            turn_pub_outcome: Literal["published", "deferred", "skipped", "nothing"] = "nothing"
+            turn_pub_error: KeywordIndexFailure | None = None
+            turn_completed = False
             try:
                 while True:
                     assert current_key is not None
@@ -5306,18 +5430,18 @@ class RpcServer:
                         ),
                         "raw preparation",
                     )
-                    scope = RunScope()
+                    retire_now = item_path in self._fresh_jobs
+                    turn_ctx.retire_immediately = retire_now
 
                     def _commit_one(
                         prepared=prepared,
                         item_config=item_config,
                         request=request,
-                        scope=scope,
                     ):
                         return self._writer_call(
                             lambda: (
                                 self._commit_raw_sources(
-                                    prepared, item_config, request, scope=scope
+                                    prepared, item_config, request, scope=turn_scope
                                 )
                                 if epoch == self._database_epoch
                                 else RawCommitResult()
@@ -5325,13 +5449,51 @@ class RpcServer:
                             "raw commit",
                         )
 
-                    worker = self._jobs.spawn("raw commit", _commit_one)
-                    result = await self._await_run_completion(worker, scope, "raw commit")
-                    if epoch == self._database_epoch:
-                        for receipt in result.receipts:
-                            window = self._fresh_receipts.get(receipt.path)
+                    result = await _commit_one()
+                    if epoch == self._database_epoch and result.sources:
+                        turn_prepared.extend(prepared)
+                        turn_sources.extend(result.sources)
+                        turn_changed += result.changed
+                        turn_searchable_changed = (
+                            turn_searchable_changed or result.searchable_changed
+                        )
+                        pub = result.publication
+                        turn_pub_commits += pub.commits
+                        if not retire_now and pub.applied:
+                            turn_applied.update(pub.applied)
+                        if pub.outcome == "deferred":
+                            turn_pub_outcome = "deferred"
+                            if turn_pub_error is None:
+                                turn_pub_error = pub.error
+                        elif pub.outcome == "skipped" and turn_pub_outcome != "deferred":
+                            turn_pub_outcome = "skipped"
+                        elif pub.outcome == "published" and turn_pub_outcome == "nothing":
+                            turn_pub_outcome = "published"
+                        if retire_now:
+                            window = self._fresh_receipts.get(item_path)
                             if window is not None and window.database_epoch == epoch:
-                                window.record(receipt)
+                                cap = prepared[0]
+                                src = result.sources[0]
+                                reason = None
+                                if cap.error is not None or cap.result is None:
+                                    reason = cap.error or "source capture is missing"
+                                elif not cap.result.reached_end or any(
+                                    d.kind != "unsupported_record" for d in cap.result.diagnostics
+                                ):
+                                    reason = "a selected parser capture is incomplete"
+                                elif isinstance(src, UnsettledSource):
+                                    reason = src.reason
+                                elif pub.outcome in {"deferred", "skipped"}:
+                                    reason = (
+                                        "keyword publication for the selected scope is unresolved"
+                                    )
+                                window.record(
+                                    SettledGeneration(item_path, cap.item.desired_generation)
+                                    if reason is None
+                                    else UnsettledGeneration(
+                                        item_path, cap.item.desired_generation, reason
+                                    )
+                                )
                         await self._publish_session_indexed(item.source_path, source=item.source)
                     self._note_raw_turn_served()
 
@@ -5391,11 +5553,85 @@ class RpcServer:
                             current_scheduled.source,
                             historical=not current_scheduled.is_active,
                         )
+
+                if epoch == self._database_epoch:
+                    combined_pub = Publication(
+                        turn_pub_outcome,
+                        dict(turn_applied),
+                        turn_pub_commits,
+                        turn_pub_error,
+                    )
+                    turn_duration = time.monotonic() - turn_started
+                    run_record = RawRunRecord(turn_attempt, turn_scope)
+
+                    def _complete_turn() -> tuple[GenerationReceipt, ...]:
+                        def _finish(lease: DbLease) -> tuple[GenerationReceipt, ...]:
+                            if epoch != self._database_epoch:
+                                return ()
+                            self._acknowledge_run_keywords(turn_scope)
+                            receipts = complete_raw_turn_on(
+                                lease,
+                                config=config,
+                                prepared=tuple(turn_prepared),
+                                sources=tuple(turn_sources),
+                                changed=turn_changed,
+                                searchable_changed=turn_searchable_changed,
+                                duration=turn_duration,
+                                publication=combined_pub,
+                                run_record=run_record,
+                            )
+                            if turn_ctx.migrating:
+                                lease.call(
+                                    "index_migration_complete",
+                                    lambda conn: self._finish_index_migration(conn, config),
+                                )
+                            return receipts
+
+                        return self._database.run("raw_turn_complete", _finish)
+
+                    worker = self._jobs.spawn(
+                        "raw turn complete",
+                        lambda: self._writer_call(
+                            _complete_turn,
+                            "raw turn complete",
+                            affects_enrichment=False,
+                            checkpoint_wakeup=False,
+                        ),
+                    )
+                    receipts = await self._await_run_completion(
+                        worker, turn_scope, "raw turn complete"
+                    )
+                    turn_completed = True
+                    if epoch == self._database_epoch:
+                        for receipt in receipts:
+                            window = self._fresh_receipts.get(receipt.path)
+                            if window is not None and window.database_epoch == epoch:
+                                window.record(receipt)
                 return True
-            except BaseException:
+            except BaseException as origin:
                 wake_after_turn = True
+                if not turn_completed and epoch == self._database_epoch:
+                    if isinstance(origin, asyncio.CancelledError):
+                        turn_scope.cancel("cancelled: raw producer was interrupted")
+                    run_record = RawRunRecord(turn_attempt, turn_scope)
+                    failure = origin
+                    with suppress(BaseException):
+                        await self._writer_call(
+                            lambda failure=failure, run_record=run_record: self._database.run(
+                                "raw_turn_failure",
+                                lambda lease: _report_raw_failure(
+                                    lease, config, run_record, failure
+                                ),
+                            ),
+                            "raw turn failure",
+                            affects_enrichment=False,
+                            checkpoint_wakeup=False,
+                        )
                 raise
             finally:
+                self._raw_turn_contexts.pop(turn_scope, None)
+                if turn_sidecar is not None:
+                    turn_sidecar.close()
                 # Executor cancellation is drained before this point, so the
                 # reservation includes prepared-but-uncommitted payloads too.
                 if current_key is not None:
@@ -7528,6 +7764,7 @@ class RpcServer:
                     current = migration_status(conn)
                     if current.phase != "idle" and current.storage_target is not None:
                         begin_storage_migration(conn, cfg, observer=self._jobs)
+                        self._migration_generation += 1
                         return True
                     return False
 
@@ -7538,6 +7775,7 @@ class RpcServer:
                     nonlocal reopened
                     if not is_paused(cfg) and is_eligible(conn):
                         begin_migration(conn, cfg, observer=self._jobs)
+                        self._migration_generation += 1
                         reopened = reopen_outdated_parks(conn, time.time())
                         return True
                     return False
@@ -7572,6 +7810,7 @@ class RpcServer:
                         "storage maintenance plan changed before execution; inspect again"
                     )
             begin_storage_migration(conn, cfg, observer=self._jobs)
+            self._migration_generation += 1
 
         def operation() -> None:
             try:
