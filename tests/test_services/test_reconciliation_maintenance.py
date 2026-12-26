@@ -9,13 +9,14 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
 from lane_harness import Lane, build_lane
 from recall.core.config import SourceConfig
 from recall.db import open_sidecar, sidecar_path
-from recall.db.source_files import SourceCatalog, SourceSignature
+from recall.db.source_files import DueWork, SourceCatalog, SourceSignature
 
 
 @pytest.fixture
@@ -295,7 +296,7 @@ def test_active_observation_pages_cover_large_rosters_and_exclude_foreign_roots(
             ),
         )
         assert len(page.targets) <= 128
-        seen.extend((target.source, target.source_path) for target in page.targets)
+        seen.extend((target.source, target.path) for target in page.targets)
         cursor = page.next_cursor
     assert cursor is None
     assert len(seen) == len(set(seen)) == 300
@@ -303,23 +304,14 @@ def test_active_observation_pages_cover_large_rosters_and_exclude_foreign_roots(
 
 
 def test_active_capture_reports_unreadable_paths_and_keeps_other_observations(lane: Lane) -> None:
-    from recall.services.coordinator import (
-        ActiveObservationPage,
-        ActiveObservationTarget,
-        capture_active_observations,
-    )
+    from recall.core.source_path import SourcePath
+    from recall.services.coordinator import capture_known_sources
 
-    signature = SourceSignature(1, 2, 3, 4, 5)
-    page = ActiveObservationPage(
-        (
-            ActiveObservationTarget("claude_code", str(lane.watched), signature),
-            ActiveObservationTarget(
-                "claude_code", str(lane.watched.parent / "missing.jsonl"), signature
-            ),
-        ),
-        None,
+    targets = (
+        SourcePath("claude_code", str(lane.watched)),
+        SourcePath("claude_code", str(lane.watched.parent / "missing.jsonl")),
     )
-    batch, failures = capture_active_observations(lane.server._config, page)
+    batch, failures = capture_known_sources(lane.server._config, targets)
     assert [item.source_path for item in batch.files] == [str(lane.watched.resolve())]
     missing_path = lane.watched.parent / "missing.jsonl"
     assert failures == (
@@ -330,16 +322,14 @@ def test_active_capture_reports_unreadable_paths_and_keeps_other_observations(la
 
 def count_scheduling_turns(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record when each raw scheduling turn queries the catalog."""
-    from recall.services import coordinator
-
     turns: list[float] = []
-    select = coordinator.select_raw_sources
+    due_work = SourceCatalog.due_work
 
-    def counted(*args, **kwargs):
+    def counted(catalog: SourceCatalog, **scope: Any) -> DueWork:
         turns.append(time.monotonic())
-        return select(*args, **kwargs)
+        return due_work(catalog, **scope)
 
-    monkeypatch.setattr(coordinator, "select_raw_sources", counted)
+    monkeypatch.setattr(SourceCatalog, "due_work", counted)
     return turns
 
 

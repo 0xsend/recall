@@ -1,0 +1,453 @@
+"""The daemon's looks find what a walk would, as soon as a walk every period did."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import suppress
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from lane_harness import build_lane
+from recall.core.config import AppConfig, SourceConfig
+from recall.core.source_path import SourcePath
+from recall.db.source_files import HeldTranscript, SourceCatalog, SourceFile, source_key
+from recall.parsers import SessionParser, all_parsers
+from recall.services import coordinator, rpc_server, source_view
+from recall.services.live_session_set import LiveSessionSet
+from recall.services.rpc_server import RpcServer
+from recall.services.source_view import SourceLook, SourceView
+from watchdog.observers.api import BaseObserver
+
+LOOK_SECONDS = 0.3
+
+
+@pytest.fixture
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RpcServer]:
+    server = build_lane(tmp_path, monkeypatch).server
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", LOOK_SECONDS)
+    # Every file event is lost, so only a look or a walk can find a change.
+    monkeypatch.setattr(BaseObserver, "dispatch_events", lambda _self, events: events.get())
+    yield server
+    asyncio.run(server.stop())
+
+
+def configure(server: RpcServer, monkeypatch: pytest.MonkeyPatch, config: AppConfig) -> None:
+    server._config = config
+    monkeypatch.setattr(server, "_load_runtime_config", lambda: config)
+
+
+def projects() -> Path:
+    return Path.home() / ".claude" / "projects"
+
+
+def write(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}\n", encoding="utf-8")
+    os.utime(path, (1, 1))
+    return path
+
+
+async def eventually(condition: Callable[[], Awaitable[bool]], *, seconds: float = 10) -> None:
+    async with asyncio.timeout(seconds):
+        while not await condition():
+            await asyncio.sleep(0.02)
+
+
+def with_inventory(server: RpcServer, scenario: Callable[[], Awaitable[None]]) -> None:
+    async def run() -> None:
+        inventory = asyncio.create_task(server._run_inventory_loop())
+        try:
+            await eventually(lambda: asyncio.sleep(0, result=server._inventory_complete))
+            await scenario()
+        finally:
+            server._shutdown_event.set()
+            inventory.cancel()
+            with suppress(asyncio.CancelledError):
+                await inventory
+
+    asyncio.run(run())
+
+
+async def catalogued(server: RpcServer, path: Path) -> SourceFile | None:
+    source_path = str(path.resolve())
+    return await server._run_readonly(
+        lambda conn: SourceCatalog(conn, clock=time.time).get("claude_code", source_path)
+    )
+
+
+async def scan_is_ready(server: RpcServer) -> bool:
+    status = (await server._handle_daemon_status({}, None))["reconciliation"]
+    return status["catalog_scan_complete"] and all(
+        root["scan_current_process"] for root in status["coverage"]
+    )
+
+
+@pytest.mark.parametrize("cause", ["another scan was cut short", "the clock stepped back"])
+def test_a_root_whose_scan_does_not_count_is_scanned_again(server: RpcServer, cause: str) -> None:
+    """Readiness must not wait for the hourly walk (REQ-DAEMON-079)."""
+    write(projects() / "a" / "a.jsonl")
+    if cause == "the clock stepped back":
+        server._process_started_at = time.time() + 1.5
+
+    async def scenario() -> None:
+        if cause == "another scan was cut short":
+            await eventually(lambda: scan_is_ready(server))
+            await server._writer_call(
+                lambda: server._database.call(
+                    "fixture",
+                    lambda conn: SourceCatalog(conn, clock=time.time).start_scan(
+                        "claude_code", str(projects().resolve()), time.time()
+                    ),
+                ),
+                "scan that never finishes",
+            )
+        assert not await scan_is_ready(server)
+        await eventually(lambda: scan_is_ready(server))
+
+    with_inventory(server, scenario)
+
+
+def test_what_appears_behind_a_link_is_found(server: RpcServer) -> None:
+    """No directory of the tree changes when a link's target does (REQ-RECON-031)."""
+    outside = Path.home() / "outside"
+    outside.mkdir()
+    (outside / "target").write_text("", encoding="utf-8")
+    write(projects() / "a" / "a.jsonl")
+    (projects() / "a" / "pointer").symlink_to(outside / "target")
+
+    async def scenario() -> None:
+        (outside / "target").unlink()
+        behind = write(outside / "target" / "behind.jsonl")
+
+        async def found() -> bool:
+            return await catalogued(server, behind) is not None
+
+        await eventually(found)
+
+    with_inventory(server, scenario)
+
+
+def test_a_source_that_cannot_be_read_does_not_stop_the_others(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volume = Path.home() / "volume"
+    volume.mkdir()
+    configure(
+        server,
+        monkeypatch,
+        replace(server._config, sources={"codex": SourceConfig(roots=(volume / "sessions",))}),
+    )
+
+    async def scenario() -> None:
+        assert await scan_is_ready(server)
+        volume.chmod(0)
+        try:
+
+            async def reported() -> bool:
+                assert server._inventory_error is None
+                return not await scan_is_ready(server)
+
+            await eventually(reported)
+            imported = write(projects() / "b" / "b.jsonl")
+
+            async def found() -> bool:
+                assert server._inventory_error is None
+                return await catalogued(server, imported) is not None
+
+            await eventually(found)
+        finally:
+            volume.chmod(0o700)
+
+    with_inventory(server, scenario)
+
+
+def test_a_transcript_replaced_by_a_directory_is_left_to_walks(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replaced = write(projects() / "a" / "a.jsonl")
+    walked: list[object] = []
+    prepare = coordinator.prepare_raw_cycle
+
+    def counted(*args, **kwargs):
+        walked.append(kwargs["source"])
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "prepare_raw_cycle", counted)
+
+    async def scenario() -> None:
+        first = len(walked)
+        replaced.unlink()
+        replaced.mkdir()
+
+        async def refused() -> bool:
+            row = await catalogued(server, replaced)
+            return row is not None and row.last_error is not None and len(walked) > first
+
+        await eventually(refused)
+
+    with_inventory(server, scenario)
+
+
+def watching(
+    server: RpcServer,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: Callable[[LiveSessionSet], Awaitable[None]],
+) -> None:
+    """Run inventory and discovery together, events lost and observation debounced away."""
+    configure(
+        server,
+        monkeypatch,
+        replace(
+            server._config,
+            daemon=replace(server._config.daemon, live_discovery_interval=1, debounce=600),
+        ),
+    )
+
+    async def run() -> None:
+        runtime = await server._construct_watch_runtime()
+        drain = server._start_watch_mode(runtime)
+        try:
+            await scenario(runtime.live_set)
+        finally:
+            drain.cancel()
+            with suppress(asyncio.CancelledError):
+                await drain
+            await server._stop_watch_mode(runtime)
+
+    with_inventory(server, run)
+
+
+def test_a_session_no_event_named_is_promoted_within_the_discovery_interval(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-DAEMON-045: the sweep sees the disk, not what the inventory last recorded."""
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 30)
+
+    async def scenario(live: LiveSessionSet) -> None:
+        await asyncio.sleep(1.5)
+        session = write(projects() / "a" / "session.jsonl")
+        os.utime(session)
+
+        async def promoted() -> bool:
+            return str(session.resolve()) in live.paths()
+
+        # One interval, plus the sweep itself on a busy machine.
+        await eventually(promoted, seconds=3)
+
+    watching(server, monkeypatch, scenario)
+
+
+def test_the_inventory_and_the_discovery_sweep_share_their_looks(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each reads every directory and transcript, so two sets would double the idle cost."""
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 1)
+    looks: list[float] = []
+    look = server._look
+
+    async def counted(cfg: AppConfig, *, files: bool):
+        if files:
+            looks.append(time.monotonic())
+        return await look(cfg, files=files)
+
+    monkeypatch.setattr(server, "_look", counted)
+
+    async def scenario(_live: LiveSessionSet) -> None:
+        await asyncio.sleep(2)
+        looks.clear()
+        await asyncio.sleep(4.5)
+        assert 2 <= len(looks) <= 5
+
+    watching(server, monkeypatch, scenario)
+
+
+def test_a_look_beside_a_walk_does_not_cost_another_walk(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a large tree a walk takes seconds, long enough for the sweep's look to start in it."""
+    write(projects() / "a" / "a.jsonl")
+    walks: list[str] = []
+    walk = server._walk_source
+
+    async def walk_beside_a_look(cfg: AppConfig, parser: SessionParser, *, epoch: int):
+        walks.append(parser.source.value)
+        await server._look_after(server._latest_look)
+        return await walk(cfg, parser, epoch=epoch)
+
+    monkeypatch.setattr(server, "_walk_source", walk_beside_a_look)
+
+    async def scenario() -> None:
+        await asyncio.sleep(5 * LOOK_SECONDS)
+        assert sorted(walks) == sorted(set(walks))
+
+    with_inventory(server, scenario)
+
+
+@pytest.mark.parametrize("departure", ["deleted", "renamed"])
+@pytest.mark.parametrize("cataloged_by", ["an event", "an index request"])
+def test_a_transcript_cataloged_between_looks_can_leave_before_the_next(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch, cataloged_by: str, departure: str
+) -> None:
+    """The look must miss what the catalog holds, not only what the last look listed."""
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 2)
+    write(projects() / "a" / "a.jsonl")
+
+    async def scenario() -> None:
+        brief = write(projects() / "a" / "brief.jsonl")
+        if cataloged_by == "an event":
+            runtime = await server._construct_watch_runtime()
+            await server._observe_watch_paths(runtime, (str(brief.resolve()),))
+        else:
+            requested = SourcePath("claude_code", str(brief.resolve()))
+            await server._observe_requested_sources((requested,), server._config, None)
+        row = await catalogued(server, brief)
+        assert row is not None and not row.missing
+        if departure == "deleted":
+            brief.unlink()
+        else:
+            brief.rename(brief.with_name("renamed.jsonl"))
+
+        async def retired() -> bool:
+            row = await catalogued(server, brief)
+            return row is not None and row.missing
+
+        await eventually(retired, seconds=8)
+
+    with_inventory(server, scenario)
+
+
+def test_a_directory_reported_during_a_look_is_kept_when_that_look_ends(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The sweep's look can be older than the report the inventory wakes for."""
+    monkeypatch.setattr(rpc_server, "_INVENTORY_RESCAN_SECONDS_MAX", 30)
+    write(projects() / "a" / "a.jsonl")
+    began, release = threading.Event(), threading.Event()
+    look_at = source_view.look_at
+
+    def held_open(
+        view: SourceView | None, held: Mapping[str, HeldTranscript], *, files: bool = True
+    ) -> SourceLook:
+        found = look_at(view, held, files=files)
+        if files and view is not None and view.source == "claude_code":
+            began.set()
+            assert release.wait(10)
+        return found
+
+    async def scenario() -> None:
+        runtime = await server._construct_watch_runtime()
+        server._watch_runtime = runtime
+        monkeypatch.setattr(source_view, "look_at", held_open)
+        sweep = asyncio.create_task(server._look_after(server._latest_look))
+        await asyncio.to_thread(began.wait, 10)
+        reported = write(projects() / "b" / "reported.jsonl")
+        runtime.topology.mark()
+        server._inventory_wakeup.set()
+        # Long enough for a look at directories alone, were it not to wait its turn.
+        await asyncio.sleep(1.5)
+        release.set()
+        await sweep
+
+        async def settled() -> bool:
+            return await catalogued(server, reported) is not None and not runtime.topology.pending()
+
+        await eventually(settled)
+        await asyncio.sleep(1.5)
+        parser = next(p for p in all_parsers({}) if p.source.value == "claude_code")
+        view = server._source_views.get(parser, database_epoch=server._database_epoch)
+        assert view is not None and reported.parent.resolve() in view.scope.directories
+        assert server._inventory_error is None
+        assert "reconciliation inventory failed" not in caplog.text
+
+    with_inventory(server, scenario)
+
+
+@pytest.mark.parametrize("hidden_by", ["checkpoint contention", "a root out of scope", "a claim"])
+def test_work_that_cannot_be_served_does_not_postpone_a_retry(
+    server: RpcServer, hidden_by: str
+) -> None:
+    """An active session's retry is due in 2 s; older work is due and refused (REQ-RECON-003)."""
+    root = projects()
+    blocked, active = write(root / "h" / "blocked.jsonl"), write(root / "h" / "active.jsonl")
+    retry_at = time.time() + 2
+
+    def pending(path: Path, *, at: float, mtime_ns: int, under: str) -> None:
+        def seed(conn) -> None:
+            conn.execute(
+                "UPDATE source_files SET last_error = 'x', next_retry_at = ?, mtime_ns = ?,"
+                " root_path = ? WHERE source_path = ?",
+                [at, mtime_ns, under, str(path.resolve())],
+            )
+
+        server._database.call("fixture", seed)
+
+    def settle_all(conn) -> None:
+        conn.execute(
+            "UPDATE source_files SET committed_generation = desired_generation,"
+            " committed_offset = size, last_error = NULL"
+        )
+
+    async def scenario() -> None:
+        catalogue = asyncio.create_task(server._run_inventory_loop())
+        await eventually(lambda: asyncio.sleep(0, result=server._inventory_complete))
+        catalogue.cancel()
+        with suppress(asyncio.CancelledError):
+            await catalogue
+        server._database.call("fixture", settle_all)
+        here = str(root.resolve())
+        out_of_scope = hidden_by == "a root out of scope"
+        pending(blocked, at=0, mtime_ns=1, under="/elsewhere" if out_of_scope else here)
+        pending(active, at=retry_at, mtime_ns=time.time_ns(), under=here)
+        if hidden_by == "checkpoint contention":
+            server._checkpoint_contention_retries = 1
+        elif hidden_by == "a claim":
+            key = source_key("claude_code", str(blocked.resolve()))
+            row = await catalogued(server, blocked)
+            assert row is not None
+            server._raw_claims[key] = server._reserve_raw_preparation(row, historical=True)
+
+        assert not await server._serve_raw_turn()
+
+        assert server._raw_retry_at == pytest.approx(retry_at)
+
+    asyncio.run(scenario())
+
+
+def test_a_retry_that_fell_due_while_the_host_slept_is_served(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timers stop in a sleep and the wall clock does not."""
+    monkeypatch.setattr(rpc_server, "_RAW_CLOCK_CHECK_SECONDS", 0.2)
+    path = projects() / "proj" / "live.jsonl"
+    wall = time.time
+
+    def fail_for_long(conn) -> None:
+        SourceCatalog(conn, clock=lambda: wall() + 200).fail(
+            "claude_code", str(path.resolve()), "transient"
+        )
+
+    async def retried() -> bool:
+        row = await catalogued(server, path)
+        return row is not None and row.last_error is None
+
+    async def scenario() -> None:
+        poll = asyncio.create_task(server._run_reconciliation_poll_loop())
+        try:
+            await eventually(lambda: asyncio.sleep(0, result=server._inventory_complete))
+            await eventually(retried)
+            server._database.call("fixture", fail_for_long)
+            server._raw_wakeup.set()
+            await eventually(lambda: asyncio.sleep(0, result=server._raw_retry_at is not None))
+            assert not await retried()
+            monkeypatch.setattr(time, "time", lambda: wall() + 3600)
+            await eventually(retried)
+        finally:
+            server._shutdown_event.set()
+            await poll
+
+    asyncio.run(scenario())

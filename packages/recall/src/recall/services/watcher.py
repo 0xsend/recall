@@ -5,7 +5,7 @@ import logging
 import platform
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -63,6 +63,7 @@ from recall.services.indexer import (
 )
 from recall.services.live_events import live_path_key
 from recall.services.live_session_set import LiveSessionSet
+from recall.services.source_view import InventoryLook
 
 logger = logging.getLogger("recall.watcher")
 
@@ -176,6 +177,10 @@ _live_snapshot = _zero_live_snapshot()
 _snapshot_live_set: LiveSessionSet | None = None
 
 
+def _unannounced() -> None:
+    """The mark waits to be read; nothing asked to be told of it."""
+
+
 class TopologyChanges:
     """A level-triggered structural notice, settled only by a covering inventory."""
 
@@ -183,11 +188,13 @@ class TopologyChanges:
         self._lock = threading.Lock()
         self._generation = 0
         self._settled = 0
+        self.on_mark: Callable[[], object] = _unannounced
 
     def mark(self) -> None:
         with self._lock:
             assert self._generation < (1 << 63) - 1
             self._generation += 1
+        self.on_mark()
 
     def generation(self) -> int:
         with self._lock:
@@ -231,6 +238,21 @@ class LiveWatchRuntime:
     structural_watch_error: str | None = None
     topology: TopologyChanges = field(default_factory=TopologyChanges)
     cancelled: Callable[[], bool] = lambda: False
+
+    def announce(self, *, marked: Callable[[], object], topology: Callable[[], object]) -> None:
+        """Say when a path is queued and when directories changed, from any thread."""
+        self.queue.on_mark = marked
+        self.discovered.on_mark = marked
+        self.topology.on_mark = topology
+
+    def next_ready_in(self) -> float | None:
+        """Seconds until a queued path is ready to observe; None with nothing queued."""
+        ready_at = [
+            at
+            for at in (self.queue.next_ready_at(), self.discovered.next_ready_at())
+            if at is not None
+        ]
+        return max(0.0, min(ready_at) - self.clock.monotonic()) if ready_at else None
 
     def noticed_pending(self) -> int:
         """Transcripts with a reported write that no observation has reached (REQ-DAEMON-079)."""
@@ -364,6 +386,7 @@ class DebouncedIndexQueue:
         self._events: dict[str, float] = {}
         self._lock = threading.Lock()
         self._generation = 0
+        self.on_mark: Callable[[], object] = _unannounced
 
     def mark(self, path: str, now: float | None = None) -> None:
         now = now if now is not None else time.monotonic()
@@ -372,8 +395,16 @@ class DebouncedIndexQueue:
         # settle cannot find would hold readiness false for good.
         key = live_path_key(path)
         with self._lock:
+            first = not self._events
             self._events[key] = now
             self._generation += 1
+        if first:
+            self.on_mark()
+
+    def next_ready_at(self) -> float | None:
+        """When the first queued path will have been quiet long enough, if any is queued."""
+        with self._lock:
+            return min(self._events.values()) + self._debounce if self._events else None
 
     def ready(self, now: float | None = None) -> list[str]:
         """Paths whose writes have been quiet for the debounce; they stay queued."""
@@ -897,6 +928,20 @@ def _reconcile_observer_subscriptions(
                 poll_fallback.add(path)
 
 
+def _recently_written(
+    parser: SessionParser, look: InventoryLook | None, *, now: datetime, idle_threshold: float
+) -> Iterable[Path]:
+    """One source's transcripts that may have been written within the threshold.
+
+    A source the look does not explain is swept here, whatever the inventory is
+    doing, so promotion never waits for a walk to finish.
+    """
+    found = look.explained(parser) if look is not None else None
+    if found is None:
+        return parser.live_candidates(now=now, idle_threshold=idle_threshold)
+    return found.recent(now.timestamp() - idle_threshold)
+
+
 def _run_discovery_tick(
     *,
     parsers: list[SessionParser],
@@ -910,6 +955,7 @@ def _run_discovery_tick(
     discovery_interval: float,
     clock: WatcherClock,
     reconcile_lock: threading.Lock,
+    look: InventoryLook | None = None,
 ) -> None:
     wall_now = clock.wall()
     monotonic_now = clock.monotonic()
@@ -928,11 +974,13 @@ def _run_discovery_tick(
     # nothing.
     scan_threshold = max(idle_threshold, discovery_interval * 2.0)
     for parser in parsers:
-        for path in parser.live_candidates(now=now, idle_threshold=scan_threshold):
+        for path in _recently_written(parser, look, now=now, idle_threshold=scan_threshold):
             try:
                 mtime = transcript_file(path).stat().st_mtime
             except OSError as err:
                 logger.debug("live discovery stat failed path=%s reason=%s", path, err)
+                continue
+            if wall_now - mtime > scan_threshold:
                 continue
             if wall_now - mtime > idle_threshold:
                 # Swept but too quiet to be live: index the bytes without
@@ -1119,7 +1167,7 @@ class _RootWatch:
     identity: tuple[int, int]
 
 
-def _watch_source_roots(runtime: LiveWatchRuntime) -> None:
+def _watch_source_roots(runtime: LiveWatchRuntime, look: InventoryLook | None = None) -> None:
     """Keep each existing parser watch root under one recursive structural watch.
 
     A root that does not exist yet, or was replaced since it was watched, is
@@ -1129,7 +1177,11 @@ def _watch_source_roots(runtime: LiveWatchRuntime) -> None:
     inventory walk (REQ-DAEMON-055).
     """
 
-    scopes = tuple(DiscoveryScope.build(parser) for parser in runtime.parsers)
+    explained = [look.explained(parser) if look is not None else None for parser in runtime.parsers]
+    scopes = tuple(
+        found.scope if found is not None else DiscoveryScope.build(parser)
+        for parser, found in zip(runtime.parsers, explained, strict=True)
+    )
     runtime.handler.refresh_scopes(scopes)
     configured = {root for scope in scopes for root in scope.roots}
     candidates = {root for scope in scopes for root in scope.structural_roots()}
@@ -1216,11 +1268,11 @@ def _watch_source_roots(runtime: LiveWatchRuntime) -> None:
         logger.warning("%s", runtime.structural_watch_error)
 
 
-def run_live_discovery_tick(runtime: LiveWatchRuntime) -> None:
-    """Run one blocking discovery tick against a shared runtime."""
+def run_live_discovery_tick(runtime: LiveWatchRuntime, look: InventoryLook | None = None) -> None:
+    """Run one blocking discovery tick; `look` spares it a sweep of what it explains."""
 
     with discovery_cancellation(runtime.cancelled):
-        _watch_source_roots(runtime)
+        _watch_source_roots(runtime, look)
         _run_discovery_tick(
             parsers=runtime.parsers,
             live_set=runtime.live_set,
@@ -1233,6 +1285,7 @@ def run_live_discovery_tick(runtime: LiveWatchRuntime) -> None:
             discovery_interval=float(runtime.config.daemon.live_discovery_interval),
             clock=runtime.clock,
             reconcile_lock=runtime.reconcile_lock,
+            look=look,
         )
 
 

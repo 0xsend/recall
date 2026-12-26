@@ -225,6 +225,16 @@ def test_scheduler_uses_every_event_backed_path_not_the_status_sample(
     for path in sorted(paths):
         runtime.live_set.promote(Path(path), 1.0, 10.0, bump_event=True)
     lane.server._watch_runtime = runtime
+    from recall.parsers.claude_code import ClaudeCodeParser
+
+    parser = ClaudeCodeParser()
+    lane.append(lane.watched, "pending", uuid="pending")
+    lane.server._database.call(
+        "fixture",
+        lambda conn: coordinator.observe_path(
+            parser, coordinator.capture_path(parser, lane.watched), conn=conn
+        ),
+    )
     observed: list[set[str]] = []
 
     def capture_selection(*_args, active_paths, **_kwargs):

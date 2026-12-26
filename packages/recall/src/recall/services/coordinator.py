@@ -39,10 +39,12 @@ from recall.db import claude_usage
 from recall.db.fts_sidecar_stage import OwnedKeywordTurn, Publication
 from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.source_files import (
+    HELD_COLUMNS,
     SOURCE_CURRENT,
     SOURCE_PARKED_UNSUPPORTED,
     SOURCE_PARKED_UNSUPPORTED_LIMIT,
     CatalogCursor,
+    HeldTranscript,
     SourceCatalog,
     SourceFile,
     SourceSignature,
@@ -681,15 +683,8 @@ def observe_path(
 
 
 @dataclass(frozen=True)
-class ActiveObservationTarget:
-    source: str
-    source_path: str
-    signature: SourceSignature
-
-
-@dataclass(frozen=True)
 class ActiveObservationPage:
-    targets: tuple[ActiveObservationTarget, ...]
+    targets: tuple[HeldTranscript, ...]
     next_cursor: str | None
 
 
@@ -709,8 +704,7 @@ def active_observation_page(
     )
     scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots) or "FALSE"
     rows = conn.execute(
-        f"""SELECT source, source_path, dev, inode, ctime_ns, mtime_ns, size,
-                   sidecar_mtime_ns, sidecar_signature
+        f"""SELECT {HELD_COLUMNS}
             FROM source_files
             WHERE source_key > COALESCE(?, '') AND mtime_ns >= ? AND NOT missing
               AND ({scope}) ORDER BY source_key LIMIT ?""",
@@ -721,24 +715,9 @@ def active_observation_page(
             OBSERVATION_BATCH_LIMIT + 1,
         ],
     ).fetchall()
-    targets = tuple(
-        ActiveObservationTarget(
-            source=str(row[0]),
-            source_path=str(row[1]),
-            signature=SourceSignature(
-                dev=row[2],
-                inode=row[3],
-                ctime_ns=int(row[4]),
-                mtime_ns=int(row[5]),
-                size=int(row[6]),
-                sidecar_mtime_ns=int(row[7]),
-                sidecar_signature=str(row[8]),
-            ),
-        )
-        for row in rows[:OBSERVATION_BATCH_LIMIT]
-    )
+    targets = tuple(HeldTranscript._make(row) for row in rows[:OBSERVATION_BATCH_LIMIT])
     next_cursor = (
-        source_key(targets[-1].source, targets[-1].source_path)
+        source_key(targets[-1].source, targets[-1].path)
         if len(rows) > OBSERVATION_BATCH_LIMIT
         else None
     )
@@ -746,13 +725,13 @@ def active_observation_page(
 
 
 @measured(Stage.INVENTORY)
-def capture_active_observations(
-    config: AppConfig, page: ActiveObservationPage
+def capture_known_sources(
+    config: AppConfig, targets: tuple[SourcePath, ...]
 ) -> tuple[InventoryBatch, tuple[str, ...]]:
     """Capture one bounded stat/sidecar batch without holding a database connection."""
     parsers = {parser.source.value: parser for parser in all_parsers(config.sources)}
     batch, failures = _capture_observations(
-        tuple((parsers[target.source], Path(target.source_path)) for target in page.targets)
+        tuple((parsers[target.source], Path(target.path)) for target in targets)
     )
     return batch, tuple(
         f"{failure.source}:{failure.path}: {failure.detail}" for failure in failures[:32]
@@ -847,6 +826,16 @@ def _capture_observations(
     return InventoryBatch(tuple(files), refused=tuple(refused)), tuple(failures)
 
 
+def raw_eligible_roots(parser_by_source: dict[str, SessionParser]) -> tuple[tuple[str, str], ...]:
+    """The `(source, root)` pairs whose catalogued sources may be served."""
+    return tuple(
+        (scope.source, str(scope.root_path))
+        for parser in parser_by_source.values()
+        for scope in inventory_root_scopes(parser)
+        if scope.root_path is not None
+    )
+
+
 @measured(Stage.RAW_SELECT)
 def select_raw_sources(
     parser_by_source: dict[str, SessionParser],
@@ -860,12 +849,7 @@ def select_raw_sources(
     can_admit: Callable[[ScheduledSource, RefusedSource | None], Admission] | None = None,
 ) -> tuple[ScheduledSource, ...]:
     catalog = SourceCatalog(conn, clock=time.time)
-    eligible_roots = tuple(
-        (scope.source, str(scope.root_path))
-        for parser in parser_by_source.values()
-        for scope in inventory_root_scopes(parser)
-        if scope.root_path is not None
-    )
+    eligible_roots = raw_eligible_roots(parser_by_source)
     selected = scheduler.select(
         catalog,
         active_paths,

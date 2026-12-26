@@ -805,7 +805,7 @@ class TestConcurrentReadServicing:
         release = threading.Event()
         capture_returned = threading.Event()
 
-        def blocked_capture(_config, *, cancelled):
+        def blocked_capture(_config, *, source, cancelled):
             entered.set()
             assert release.wait(30.0), "test did not release parser capture"
             capture_returned.set()

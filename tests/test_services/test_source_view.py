@@ -1,0 +1,346 @@
+"""A retained view of a walked source finds what changed without another walk."""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+from recall._native import duckdb_connect
+from recall.core.config import AppConfig
+from recall.core.types import Source
+from recall.db.schema import ensure_schema
+from recall.db.source_files import SourceCatalog, source_key
+from recall.parsers.claude_code import ClaudeCodeParser
+from recall.services.coordinator import capture_path, persist_prepared_inventory, prepare_raw_cycle
+from recall.services.reconciler import InventoryResult
+from recall.services.source_view import (
+    Explained,
+    SourceLook,
+    SourceView,
+    SourceViews,
+    Unexplained,
+    look_at,
+)
+
+OLD = (1_000_000_000, 1_000_000_000)
+
+
+def _write(path: Path, text: str = "{}\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, OLD)
+    return path
+
+
+class Tree:
+    """One source under an isolated home, walked into a real catalog."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.project = home / ".claude" / "projects" / "proj"
+        self.first = _write(self.project / "first.jsonl")
+        self.second = _write(self.project / "second.jsonl")
+        self.parser = ClaudeCodeParser()
+        self.conn = duckdb_connect(":memory:")
+        ensure_schema(self.conn, embed_dim=8)
+        self.catalog = SourceCatalog(self.conn, clock=time.time)
+        self.views = SourceViews()
+
+    def walk(
+        self, *, process_started_at: float = 0.0, before_view: Callable[[], object] = lambda: None
+    ) -> SourceView | None:
+        """Walk and catalog the source, and keep the view that the walk supports."""
+        scope = None
+        generation = None
+        for prepared in prepare_raw_cycle(AppConfig.load(), source=Source.CLAUDE_CODE):
+            generation, _ = persist_prepared_inventory(prepared, generation, conn=self.conn)
+            if isinstance(prepared.event, InventoryResult):
+                scope = prepared.event.scope
+        assert scope is not None
+        if not scope.complete or scope.irregular is not None:
+            return None
+        before_view()
+        view = SourceView.after_walk(
+            self.parser,
+            scope,
+            self.catalog,
+            database_epoch=0,
+            walked_at=0.0,
+            process_started_at=process_started_at,
+        )
+        if view is not None:
+            self.views.install(view)
+        return view
+
+    @property
+    def view(self) -> SourceView | None:
+        return self.views.get(self.parser, database_epoch=0)
+
+    def observe(self, path: Path) -> None:
+        """Catalog a transcript as an event, a request or a commit would."""
+        root, source_path, signature = capture_path(self.parser, path)
+        self.catalog.observe(self.parser.source.value, root, source_path, signature)
+
+    def compare(self, *, files: bool = True) -> SourceLook:
+        held = self.catalog.present_transcripts().get(self.parser.source.value, {})
+        return look_at(self.view, held, files=files)
+
+    def look(self, *, files: bool = True) -> set[Path]:
+        """What a look finds due; everything due is then observed, as the daemon does."""
+        found = self.compare(files=files)
+        assert isinstance(found, Explained), found
+        for path in found.due:
+            root, source_path, signature = capture_path(self.parser, Path(path), scope=found.scope)
+            self.catalog.observe(self.parser.source.value, root, source_path, signature)
+        self.views.advance(found)
+        return {Path(path) for path in found.due}
+
+
+@pytest.fixture
+def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Tree]:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(tmp_path / "data"))
+    tree = Tree(tmp_path)
+    yield tree
+    tree.conn.close()
+
+
+@pytest.fixture
+def walked(tree: Tree) -> Tree:
+    assert tree.walk() is not None
+    return tree
+
+
+def test_a_source_nothing_touched_is_neither_observed_nor_walked(walked: Tree) -> None:
+    assert walked.look() == set()
+
+
+def test_an_import_with_an_old_time_is_found_from_its_directory(walked: Tree) -> None:
+    imported = _write(walked.project / "nested" / "import.jsonl")
+
+    assert walked.look(files=False) == {imported}
+    assert walked.look() == set()
+
+
+def test_an_unobserved_import_stays_due(walked: Tree) -> None:
+    imported = _write(walked.project / "nested" / "import.jsonl")
+
+    for _ in range(2):
+        found = walked.compare()
+        assert isinstance(found, Explained)
+        assert found.due == (str(imported),)
+
+
+def test_a_rewrite_that_keeps_size_and_time_is_found(walked: Tree) -> None:
+    _write(walked.first, "[]\n")
+
+    assert walked.look() == {walked.first}
+    assert walked.look() == set()
+
+
+def test_a_write_after_an_observation_the_view_was_not_told_of_is_found(walked: Tree) -> None:
+    """An event, a request or a commit may observe a transcript between two looks."""
+    _write(walked.first, "{}\n{}\n")
+    walked.observe(walked.first)
+    assert walked.look() == set()
+
+    _write(walked.first, "{}\n{}\n{}\n")
+
+    assert walked.look() == {walked.first}
+
+
+def test_a_transcript_back_under_its_name_is_found(walked: Tree) -> None:
+    """The directory lists the same names as before, but the catalog holds the source missing."""
+    path = str(walked.first)
+    walked.catalog.mark_missing([source_key(walked.parser.source.value, path)])
+
+    assert walked.look() == {walked.first}
+    assert path in walked.catalog.present_transcripts()[walked.parser.source.value]
+
+
+def test_what_another_root_brought_into_the_catalog_is_not_looked_at(
+    walked: Tree, tmp_path: Path
+) -> None:
+    """`recall index --root` catalogs transcripts the daemon's own roots do not hold."""
+    foreign = _write(tmp_path / "other" / "projects" / "p" / "foreign.jsonl")
+    _, _, signature = capture_path(walked.parser, walked.first)
+    walked.catalog.observe(
+        walked.parser.source.value, str(tmp_path / "other"), str(foreign), signature
+    )
+
+    found = walked.compare()
+
+    assert isinstance(found, Explained)
+    assert found.due == ()
+    assert foreign not in set(found.recent(0))
+
+
+def test_a_transcript_cataloged_under_another_root_asks_for_a_walk(walked: Tree) -> None:
+    """Only a complete walk may give it to the root that lists it (REQ-RECON-031)."""
+    imported = _write(walked.project / "imported.jsonl")
+    _, path, signature = capture_path(walked.parser, imported)
+    walked.catalog.observe(walked.parser.source.value, str(walked.project), path, signature)
+
+    assert isinstance(walked.compare(), Unexplained)
+    assert walked.walk() is not None
+    assert walked.look() == set()
+
+
+def test_a_sidecar_that_appears_or_changes_makes_its_transcript_due(walked: Tree) -> None:
+    agent = _write(walked.project / "session" / "subagents" / "agent-a.jsonl")
+    assert walked.look() == {agent}
+    sidecar = agent.with_name("agent-a.meta.json")
+
+    for content in ("{}", '{"agentType": "x"}'):
+        sidecar.write_text(content, encoding="utf-8")
+        assert walked.look() == {agent}
+        assert walked.look() == set()
+
+
+def test_unrelated_files_make_nothing_due(walked: Tree) -> None:
+    (walked.project / "notes.txt").write_text("x", encoding="utf-8")
+
+    assert walked.look() == set()
+
+
+def _delete(tree: Tree) -> None:
+    tree.first.unlink()
+
+
+def _rename(tree: Tree) -> None:
+    tree.first.rename(tree.project / "renamed.jsonl")
+
+
+def _replace_directory(tree: Tree) -> None:
+    tree.project.rename(tree.project.with_name("aside"))
+    _write(tree.first)
+
+
+def _become_a_directory(tree: Tree) -> None:
+    tree.first.unlink()
+    tree.first.mkdir()
+
+
+def _link_directory(tree: Tree) -> None:
+    (tree.project.parent / "alias").symlink_to(tree.project)
+
+
+def _link_in_new_directory(tree: Tree) -> None:
+    outside = _write(tree.home / "outside" / "linked.jsonl")
+    (tree.project / "added").mkdir()
+    (tree.project / "added" / "linked.jsonl").symlink_to(outside)
+
+
+def _link_to_nothing_of_interest(tree: Tree) -> None:
+    (tree.project / "notes").symlink_to(_write(tree.home / "outside" / "notes.txt"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _delete,
+        _rename,
+        _replace_directory,
+        _become_a_directory,
+        _link_directory,
+        _link_in_new_directory,
+        _link_to_nothing_of_interest,
+    ],
+)
+def test_what_a_view_cannot_explain_asks_for_a_walk(
+    walked: Tree, change: Callable[[Tree], None]
+) -> None:
+    """Only a complete walk may conclude that a source is gone or moved (REQ-RECON-001)."""
+    change(walked)
+
+    assert isinstance(walked.compare(files=False), Unexplained)
+
+
+@pytest.mark.parametrize(
+    "entry", [_link_directory, _link_in_new_directory, _link_to_nothing_of_interest]
+)
+def test_a_tree_with_a_link_supports_no_view(tree: Tree, entry: Callable[[Tree], None]) -> None:
+    """What a link leads to can change without a trace in any directory of the tree."""
+    entry(tree)
+
+    assert tree.walk() is None
+
+
+@pytest.mark.parametrize("parent_becomes", ["a file", "unreadable"])
+def test_an_absent_root_that_cannot_be_examined_asks_for_a_walk(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch, parent_becomes: str
+) -> None:
+    """Absence is one answer; an error is another, and the walk must report it."""
+    volume = tree.home / "volume"
+    volume.mkdir()
+    monkeypatch.setattr(
+        ClaudeCodeParser, "default_roots", lambda _self: [tree.project, volume / "root"]
+    )
+    assert tree.walk() is not None
+    assert tree.look() == set()
+
+    if parent_becomes == "a file":
+        volume.rmdir()
+        volume.write_text("", encoding="utf-8")
+    else:
+        volume.chmod(0)
+    try:
+        assert isinstance(tree.compare(), Unexplained)
+    finally:
+        volume.chmod(0o700)
+
+
+def test_a_scan_begun_before_the_process_supports_no_view(tree: Tree) -> None:
+    """Readiness discounts such a scan, so its source must be walked again (REQ-DAEMON-079)."""
+    assert tree.walk(process_started_at=time.time() + 60) is None
+
+
+def test_a_walk_that_leaves_a_departed_transcript_supports_no_view(tree: Tree) -> None:
+    """A walk can leave a departed source for a later one; until then only walks see it."""
+
+    def catalog_departed() -> None:
+        root, path, signature = capture_path(tree.parser, tree.first)
+        departed = str(Path(path).with_name("departed.jsonl"))
+        tree.catalog.observe(tree.parser.source.value, root, departed, signature)
+
+    assert tree.walk(before_view=catalog_departed) is None
+
+
+@pytest.mark.parametrize("name", ["new.jsonl", "nested/deep/new.jsonl"])
+def test_a_session_created_during_a_walk_does_not_cost_the_view(tree: Tree, name: str) -> None:
+    """Its event may catalog it before the walk ends; later writes must still be found."""
+    created = tree.project / name
+
+    assert tree.walk(before_view=lambda: tree.observe(_write(created))) is not None
+    assert tree.look(files=False) == set()
+    _write(created, "{}\n{}\n")
+    assert tree.look() == {created}
+
+
+@pytest.mark.parametrize("name", ["brief.jsonl", "nested/brief.jsonl"])
+def test_a_session_that_leaves_before_the_first_look_after_a_walk_asks_for_a_walk(
+    tree: Tree, name: str
+) -> None:
+    """The directory holds again what the walk listed, but the catalog holds more."""
+    brief = tree.project / name
+    assert tree.walk(before_view=lambda: tree.observe(_write(brief))) is not None
+
+    brief.unlink()
+
+    assert isinstance(tree.compare(files=False), Unexplained)
+    assert isinstance(tree.compare(), Unexplained)
+
+
+def test_a_view_is_not_changed_by_what_happens_after_it_was_read(walked: Tree) -> None:
+    before = walked.view
+    assert before is not None
+    directories = dict(before.scope.directories)
+
+    imported = _write(walked.project / "nested" / "import.jsonl")
+    assert walked.look() == {imported}
+
+    assert walked.view is not before
+    assert before.scope.directories == directories

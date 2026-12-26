@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -1242,6 +1242,65 @@ def test_inventory_catalogues_an_old_import_on_its_next_walk(server: RpcServer) 
     asyncio.run(scenario())
 
 
+def test_inventory_finds_an_append_and_a_delete_that_no_event_reported(
+    server: RpcServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-RECON-002: with no watcher at all, only the inventory can notice either."""
+    from recall.db.source_files import SourceCatalog, SourceFile
+    from recall.services import coordinator
+
+    server._config = replace(server._config, daemon=replace(server._config.daemon, interval=1))
+    project = Path.home() / ".claude" / "projects" / "quiet"
+    project.mkdir(parents=True)
+    appended, deleted = project / "appended.jsonl", project / "deleted.jsonl"
+    for path in (appended, deleted):
+        path.write_text("{}\n", encoding="utf-8")
+        os.utime(path, (1, 1))
+    walked: list[object] = []
+    prepare = coordinator.prepare_raw_cycle
+
+    def counted(*args, **kwargs):
+        walked.append(kwargs["source"])
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "prepare_raw_cycle", counted)
+
+    async def catalogued(path: Path, condition: Callable[[SourceFile], bool]) -> None:
+        source_path = str(path.resolve())
+        async with asyncio.timeout(10):
+            while True:
+                row = await server._run_readonly(
+                    lambda conn: SourceCatalog(conn, clock=time.time).get(
+                        "claude_code", source_path
+                    )
+                )
+                if row is not None and condition(row):
+                    return
+                await asyncio.sleep(0.05)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(server._run_inventory_loop())
+        try:
+            await wait_until(lambda: server._inventory_complete)
+            walks = len(walked)
+            with appended.open("a", encoding="utf-8") as transcript:
+                transcript.write("{}\n")
+            os.utime(appended, (1, 1))
+            size = appended.stat().st_size
+            await catalogued(
+                appended, lambda row: row.signature is not None and row.signature.size == size
+            )
+            assert len(walked) == walks, "an append must not cost a walk"
+            deleted.unlink()
+            await catalogued(deleted, lambda row: row.missing)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
 def test_paused_keyword_repair_does_not_keep_the_poll_loop_awake(
     server: RpcServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1440,11 +1499,11 @@ def test_watch_harvest_recovers_after_observation_and_database_failures(
     original_tick = watcher.run_live_discovery_tick
     attempts = 0
 
-    def fail_first_tick(runtime):
+    def fail_first_tick(runtime, look):
         if not tick_failed.is_set():
             tick_failed.set()
             raise OSError("injected observer failure")
-        original_tick(runtime)
+        original_tick(runtime, look)
 
     def harvest(lease, batch, *, host) -> None:
         def apply(conn) -> None:

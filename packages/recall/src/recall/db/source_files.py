@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import cast
+from typing import NamedTuple, cast
 
 import duckdb
 
@@ -54,10 +54,11 @@ _SOURCE_FILE_COLUMNS = (
 
 # A source owed reconciliation now. Lane reads and claims share this text, so a
 # source a lane offers is exactly a source `claimable` can return.
-_PENDING_NOW = (
+_PENDING = (
     "(desired_generation > committed_generation OR committed_offset < size"
-    " OR last_error IS NOT NULL) AND missing = FALSE AND next_retry_at <= ?"
+    " OR last_error IS NOT NULL) AND missing = FALSE"
 )
+_PENDING_NOW = f"{_PENDING} AND next_retry_at <= ?"
 
 # Sentinel retry deadline for sources parked until bytes or parser revision change.
 PARKED_RETRY_AT = 1e308
@@ -87,6 +88,26 @@ SOURCE_CURRENT = (
     "NOT missing AND committed_generation > 0"
     f" AND {_CAUGHT_UP}"
     " AND (last_error IS NULL OR last_error = 'unsupported')"
+)
+
+
+class HeldTranscript(NamedTuple):
+    """One present transcript as the catalog last observed it."""
+
+    source: str
+    path: str
+    root: str
+    dev: int | None
+    inode: int | None
+    ctime_ns: int
+    mtime_ns: int
+    size: int
+    sidecar_signature: str
+
+
+# In the order of `HeldTranscript`'s fields.
+HELD_COLUMNS = (
+    "source, source_path, root_path, dev, inode, ctime_ns, mtime_ns, size, sidecar_signature"
 )
 
 
@@ -171,6 +192,24 @@ class PresentSource:
 class RootCensus:
     entries: Mapping[str, PresentSource]
     unattributed_keywords: bool
+
+
+@dataclass(frozen=True)
+class RootScan:
+    """The durable record of a root's latest scan."""
+
+    generation: int
+    complete: bool
+    started_at: float
+
+
+@dataclass(frozen=True)
+class DueWork:
+    """What the raw scheduler could be offered, now and later."""
+
+    ready: bool
+    # When the next source outside `ready` comes due (epoch seconds).
+    next_at: float | None
 
 
 @dataclass(frozen=True)
@@ -294,6 +333,53 @@ def observation_identity(signature: SourceSignature) -> tuple[object, ...]:
     return (signature.dev, *content_identity(signature))
 
 
+_LAST_SERVICED_SEQ = "SELECT COALESCE(MAX(last_serviced_seq), 0) FROM source_files"
+
+# Up to this many known sources are updated by key, one statement each. On a
+# 10,000-row catalog with four DuckDB threads one costs 0.9 ms of process CPU
+# against 2.6 ms for the merge; past five sources the merge is cheaper.
+_KEYED_OBSERVATIONS_MAX = 4
+
+
+def _identity_assignments(observed: Callable[[str], str]) -> str:
+    """Store where a source was seen, leaving what is pending alone."""
+    return f"""root_path = {observed("root_path")}, dev = {observed("dev")},
+        missing = FALSE, observed_at = {observed("observed_at")}"""
+
+
+def _content_assignments(observed: Callable[[str], str], *, first_pending_seq: str) -> str:
+    """Store new content facts and make the source pending, keeping its first pending age."""
+    facts = ", ".join(f"{column} = {observed(column)}" for column in _CONTENT_FIELDS)
+    return f"""{_identity_assignments(observed)}, {facts},
+        desired_generation = source_files.desired_generation + 1,
+        first_pending_at = COALESCE(
+            source_files.first_pending_at, {observed("first_pending_at")}),
+        first_pending_seq = CASE WHEN source_files.first_pending_at IS NULL
+            THEN {first_pending_seq} ELSE source_files.first_pending_seq END,
+        next_retry_at = 0"""
+
+
+def _lane_scope(
+    eligible_roots: tuple[tuple[str, str], ...] | None,
+    requested_paths: tuple[SourcePath, ...],
+    excluded_keys: tuple[str, ...],
+) -> tuple[str, list[str]]:
+    """The condition, and its arguments, on every row a scheduling lane may offer."""
+    scope = ""
+    scope_args: list[str] = []
+    if eligible_roots is not None:
+        clauses = ["(source = ? AND root_path = ?)" for _ in eligible_roots]
+        scope_args = [value for pair in eligible_roots for value in pair]
+        if requested_paths:
+            clauses.append("source_key IN (" + ", ".join("?" for _ in requested_paths) + ")")
+            scope_args.extend(source_key(key.source, key.path) for key in requested_paths)
+        scope = " AND (" + (" OR ".join(clauses) or "FALSE") + ")"
+    if excluded_keys:
+        scope += " AND source_key NOT IN (" + ", ".join("?" for _ in excluded_keys) + ")"
+        scope_args.extend(excluded_keys)
+    return scope, scope_args
+
+
 class SourceCatalog:
     """Catalog mutations; callers own the transaction around content + ack."""
 
@@ -363,6 +449,7 @@ class SourceCatalog:
             ).fetchall()
         }
         writes: list[tuple[str, str, str, SourceSignature]] = []
+        changed_keys: set[str] = set()
         changed_paths: list[str] = []
         for key, observation in zip(keys, observations, strict=True):
             _source, _root, path, signature = observation
@@ -376,11 +463,46 @@ class SourceCatalog:
             content_changed = tuple(content) != content_identity(signature)
             if content_changed:
                 changed_paths.append(path)
+                changed_keys.add(key)
             if content_changed or missing or dev != signature.dev:
                 writes.append(observation)
-        if writes:
+        if not writes:
+            return ()
+        if all(source_key(item[0], item[2]) in persisted for item in writes) and (
+            len(writes) <= _KEYED_OBSERVATIONS_MAX
+        ):
+            # Observations are independent and re-observing is harmless, so
+            # these need no shared transaction.
+            for observation in writes:
+                self._update_observation(
+                    observation,
+                    content_changed=source_key(observation[0], observation[2]) in changed_keys,
+                )
+        else:
             self._merge_observations(writes)
         return tuple(sorted(changed_paths))
+
+    def _update_observation(
+        self, observation: tuple[str, str, str, SourceSignature], *, content_changed: bool
+    ) -> None:
+        source, root, path, signature = observation
+        values: dict[str, object] = {
+            "source_key": source_key(source, path),
+            "root_path": root,
+            "dev": signature.dev,
+            "observed_at": self._clock(),
+        }
+        if content_changed:
+            values["first_pending_at"] = values["observed_at"]
+            values |= {column: getattr(signature, column) for column in _CONTENT_FIELDS}
+            assignments = _content_assignments(
+                lambda column: f"${column}", first_pending_seq=f"({_LAST_SERVICED_SEQ})"
+            )
+        else:
+            assignments = _identity_assignments(lambda column: f"${column}")
+        self._conn.execute(
+            f"UPDATE source_files SET {assignments} WHERE source_key = $source_key", values
+        )
 
     def _merge_observations(
         self, observations: Sequence[tuple[str, str, str, SourceSignature]]
@@ -415,32 +537,21 @@ class SourceCatalog:
         # Separate MERGE arms keep a returning or re-rooted source off the indexes
         # while preserving one atomic statement for mixed existing/new sources.
         inserted = ", ".join(f"excluded.{column}" for column in _OBSERVATION_COLUMNS)
+        content_assignments = _content_assignments(
+            lambda column: f"excluded.{column}", first_pending_seq="excluded.first_pending_seq"
+        )
+        identity_assignments = _identity_assignments(lambda column: f"excluded.{column}")
         self._conn.execute(
             f"""WITH incoming AS (
                 SELECT unnest(json_transform_strict(?, '{_OBSERVATION_SHAPE}')) AS observation
             )
             MERGE INTO source_files USING (
                 SELECT {selection},
-                    (SELECT COALESCE(MAX(last_serviced_seq), 0) FROM source_files)
-                        AS first_pending_seq
+                    ({_LAST_SERVICED_SEQ}) AS first_pending_seq
                 FROM incoming
             ) AS excluded ON source_files.source_key = excluded.source_key
-            WHEN MATCHED AND ({changed}) THEN UPDATE SET
-                root_path = excluded.root_path,
-                dev = excluded.dev, inode = excluded.inode, ctime_ns = excluded.ctime_ns,
-                mtime_ns = excluded.mtime_ns, size = excluded.size,
-                sidecar_mtime_ns = excluded.sidecar_mtime_ns,
-                sidecar_signature = excluded.sidecar_signature,
-                desired_generation = source_files.desired_generation + 1,
-                first_pending_at = COALESCE(
-                    source_files.first_pending_at, excluded.first_pending_at),
-                first_pending_seq = CASE WHEN source_files.first_pending_at IS NULL
-                    THEN excluded.first_pending_seq ELSE source_files.first_pending_seq END,
-                next_retry_at = 0,
-                missing = FALSE, observed_at = excluded.observed_at
-            WHEN MATCHED THEN UPDATE SET
-                root_path = excluded.root_path, dev = excluded.dev,
-                missing = FALSE, observed_at = excluded.observed_at
+            WHEN MATCHED AND ({changed}) THEN UPDATE SET {content_assignments}
+            WHEN MATCHED THEN UPDATE SET {identity_assignments}
             WHEN NOT MATCHED THEN INSERT ({columns}, first_pending_seq)
                 VALUES ({inserted}, excluded.first_pending_seq)
             """,
@@ -798,6 +909,27 @@ class SourceCatalog:
             list(keys),
         )
 
+    def present_transcripts(self) -> dict[str, dict[str, HeldTranscript]]:
+        """Every present transcript under any root, by source and path."""
+        held: dict[str, dict[str, HeldTranscript]] = {}
+        for row in self._conn.execute(
+            f"SELECT {HELD_COLUMNS} FROM source_files WHERE NOT missing"
+        ).fetchall():
+            item = HeldTranscript._make(row)
+            held.setdefault(item.source, {})[item.path] = item
+        return held
+
+    def root_scans(self) -> dict[tuple[str, str], RootScan]:
+        """The latest durable scan of each `(source, root)` that ever began one."""
+        rows = self._conn.execute(
+            """SELECT source, root_path, scan_generation, scan_complete, scan_started_at
+               FROM reconciliation_roots WHERE scan_started_at IS NOT NULL"""
+        ).fetchall()
+        return {
+            (str(row[0]), str(row[1])): RootScan(int(row[2]), bool(row[3]), float(row[4]))
+            for row in rows
+        }
+
     def start_scan(self, source: str, root_path: str, started_at: float) -> int:
         """Own one transaction so the returned generation belongs to this scan."""
         self._conn.execute("BEGIN")
@@ -836,6 +968,29 @@ class SourceCatalog:
         )
         return [item for item in claimed if item is not None]
 
+    def due_work(
+        self,
+        *,
+        eligible_roots: tuple[tuple[str, str], ...],
+        requested_paths: tuple[SourcePath, ...] = (),
+        excluded_keys: tuple[str, ...] = (),
+    ) -> DueWork:
+        """Whether the lanes of `priority_pending` hold anything, and when they next will.
+
+        One pass over the catalog, so a turn with nothing to serve does not
+        build the scheduler's three lanes to learn it.
+        """
+        scope, scope_args = _lane_scope(eligible_roots, requested_paths, excluded_keys)
+        now = self._clock()
+        row = self._conn.execute(
+            f"""SELECT COUNT(*) FILTER (next_retry_at <= ?),
+                       MIN(next_retry_at) FILTER (next_retry_at > ?)
+                FROM source_files WHERE {_PENDING} AND next_retry_at < ?{scope}""",
+            [now, now, _PARKED_RETRY_FLOOR, *scope_args],
+        ).fetchone()
+        assert row is not None
+        return DueWork(row[0] > 0, None if row[1] is None else float(row[1]))
+
     def claimable(self, pending: PendingSource) -> SourceFile | None:
         """The whole catalog row for a lane's source, or None once it is no longer pending."""
         row = self._conn.execute(
@@ -859,18 +1014,7 @@ class SourceCatalog:
         if not 1 <= limit <= 256:
             raise ValueError("limit must be between 1 and 256")
         limit = min(limit, 256 // 3)
-        scope = ""
-        scope_args: list[str] = []
-        if eligible_roots is not None:
-            clauses = ["(source = ? AND root_path = ?)" for _ in eligible_roots]
-            scope_args = [value for pair in eligible_roots for value in pair]
-            if requested_paths:
-                clauses.append("source_key IN (" + ", ".join("?" for _ in requested_paths) + ")")
-                scope_args.extend(source_key(key.source, key.path) for key in requested_paths)
-            scope = " AND (" + (" OR ".join(clauses) or "FALSE") + ")"
-        if excluded_keys:
-            scope += " AND source_key NOT IN (" + ", ".join("?" for _ in excluded_keys) + ")"
-            scope_args.extend(excluded_keys)
+        scope, scope_args = _lane_scope(eligible_roots, requested_paths, excluded_keys)
         recent = "TRUE"
         recent_args: list[str | int] = []
         activity_evidence = "source_path IN (SELECT path FROM _recall_active_paths)"

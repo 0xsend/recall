@@ -643,26 +643,43 @@ def _stat_signature(stat: os.stat_result) -> SourceSignature:
     )
 
 
-def capture_sidecars(parser: InventoryParser, path: Path) -> tuple[int, str]:
-    """Fingerprint every declared sidecar, including disappearance and replacement."""
-    digest = hashlib.sha256()
-    newest = 0
-    for sidecar in sorted(parser.sidecar_paths(path)):
+# A present sidecar's path, device, inode, ctime, mtime and size; an absent one's path.
+SidecarIdentity = tuple[str, int, int, int, int, int] | tuple[str, None]
+
+
+def sidecar_identities(paths: Iterable[Path]) -> tuple[SidecarIdentity, ...]:
+    """Stat sidecars in the given order, recording the absent ones as absent."""
+    identities: list[SidecarIdentity] = []
+    for sidecar in paths:
         try:
             stat = sidecar.stat()
         except FileNotFoundError:
-            identity = (str(sidecar), None)
+            identities.append((str(sidecar), None))
         else:
             require_regular_source(sidecar, stat)
-            newest = max(newest, stat.st_mtime_ns)
-            identity = (
-                str(sidecar),
-                stat.st_dev,
-                stat.st_ino,
-                stat.st_ctime_ns,
-                stat.st_mtime_ns,
-                stat.st_size,
+            identities.append(
+                (
+                    str(sidecar),
+                    stat.st_dev,
+                    stat.st_ino,
+                    stat.st_ctime_ns,
+                    stat.st_mtime_ns,
+                    stat.st_size,
+                )
             )
+    return tuple(identities)
+
+
+def sidecar_digest(identities: Iterable[SidecarIdentity]) -> str:
+    digest = hashlib.sha256()
+    for identity in identities:
         digest.update(json.dumps(identity).encode())
         digest.update(b"\n")
-    return newest, digest.hexdigest()
+    return digest.hexdigest()
+
+
+def capture_sidecars(parser: InventoryParser, path: Path) -> tuple[int, str]:
+    """Fingerprint every declared sidecar, including disappearance and replacement."""
+    identities = sidecar_identities(sorted(parser.sidecar_paths(path)))
+    newest = max((identity[4] for identity in identities if len(identity) == 6), default=0)
+    return newest, sidecar_digest(identities)
