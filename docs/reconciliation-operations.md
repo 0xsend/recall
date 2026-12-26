@@ -517,14 +517,18 @@ from newly drained targets and rejected sessions. Pending gauges reuse the exist
 backlog query and carry a sample timestamp. Selected-session idle age describes the
 last selected batch; it is not a global oldest-pending query.
 
-The most recent 256 completed spans per interval carry IDs, parent IDs, native
-thread IDs and monotonic start/end times. Up to 256 active spans are retained.
+The most recent 32 completed spans per interval carry IDs, parent IDs, native
+thread IDs and monotonic start/end times. Up to 128 active spans are retained.
 Overflow increments `dropped_spans` or `dropped_active`; aggregates remain complete.
 Because that ring keeps the most recent spans, a burst after a slow operation can
-evict it, so each interval also keeps `slowest_spans`: per stage, the four longest
+evict it, so each interval also keeps `slowest_spans`: per stage, the two longest
 spans completed in that interval, longest first, in the same record shape. Its keys
 are the stage names used in `telemetry.stages` (for example `writer_run`,
-`raw_commit`, `read`). A span can appear in both lists. Both lists close when the
+`raw_commit`, `read`). A span can appear in both lists. Per-occurrence CPU spans
+(`cpu_spans`, up to 1024 per interval) are written to a separate bounded rotating
+sidecar (`diagnostics-cpu.jsonl`) only for non-overflowing intervals and suppressed
+on overflow (with all unemitted spans accounted in `dropped_cpu_spans`), keeping
+every `diagnostics.jsonl` record strictly within 64 KiB by construction. Both lists close when the
 recorder snapshot is taken, after the sample's `monotonic` is read. A span's `end`
 can exceed that `monotonic` by the collection delay; that delay can grow under
 load. The stage's `count` delta between successive written samples is the number

@@ -7,19 +7,26 @@ from pathlib import Path
 
 import pytest
 from recall.core.telemetry import (
+    ACTIVE_SPANS_MAX,
+    CPU_SPANS_MAX,
+    SLOWEST_SPANS_PER_STAGE,
+    SPANS_MAX,
     Counter,
     DiagnosticExecutor,
+    Gauge,
     Recorder,
     Snapshot,
     Span,
     SpanRecord,
     Stage,
+    backend_loaded,
     count,
     current,
     embedding_batch,
+    gauge,
     measured_async,
 )
-from recall.services.diagnostics import Diagnostics, Sample
+from recall.services.diagnostics import RECORD_BYTES_MAX, Diagnostics, Sample
 
 
 def test_nested_failure_preserves_error_and_reports_both_spans() -> None:
@@ -115,8 +122,8 @@ def test_overflow_drops_details_without_losing_totals() -> None:
     finally:
         current.reset(token)
     snapshot = recorder.snapshot()
-    assert len(snapshot.spans) == 256
-    assert snapshot.dropped_spans == 44
+    assert len(snapshot.spans) == SPANS_MAX
+    assert snapshot.dropped_spans == 300 - SPANS_MAX
     assert snapshot.stages[Stage.PARSE].count == 300
     assert sum(snapshot.stages[Stage.PARSE].buckets) == 300
     assert snapshot.counters[Counter.TOKENS] == 5
@@ -132,9 +139,9 @@ def test_samples_are_readable_and_rotation_retains_bounded_history(tmp_path: Pat
     collector = Diagnostics(path, requested_backend="auto", configured_model="test-model")
     # Exercise the actual 5 MiB threshold with full recent and slow-span samples.
     rotations = 0
-    for interval in range(500):
+    for interval in range(2_000):
         for stage in Stage:
-            for index in range(16):
+            for index in range(4):
                 _completed(collector.recorder, stage, interval * 20.0 + index, 0.01)
         rotating = path.exists() and path.stat().st_size >= LOG_BYTES_MAX
         collector.write()
@@ -148,9 +155,10 @@ def test_samples_are_readable_and_rotation_retains_bounded_history(tmp_path: Pat
         lines = file.read_text().splitlines()
         assert lines
         for line in lines:
+            assert len(line.encode("utf-8")) + 1 <= RECORD_BYTES_MAX
             sample = Sample.model_validate_json(line)
             assert set(sample.telemetry.slowest_spans) == set(Stage)
-            assert len(sample.telemetry.spans) == 256
+            assert len(sample.telemetry.spans) == SPANS_MAX
             assert sample.telemetry.dropped_spans > 0
         assert file.stat().st_size <= LOG_BYTES_MAX + len(lines[-1].encode()) + 1
     sample = Sample.model_validate_json(path.read_text())
@@ -210,7 +218,7 @@ def test_slowest_spans_are_the_longest_per_stage_and_bounded() -> None:
         for index, seconds in enumerate(durations):
             _completed(recorder, stage, float(index), seconds)
     snapshot = recorder.snapshot()
-    longest = [9.99, 9.98, 9.97, 9.96]
+    longest = [9.99, 9.98][:SLOWEST_SPANS_PER_STAGE]
     assert set(snapshot.slowest_spans) == set(Stage)
     for spans in snapshot.slowest_spans.values():
         assert [round(s.end - s.start, 6) for s in spans] == longest
@@ -264,7 +272,7 @@ def test_slow_failed_span_survives_overflow_and_serialization(
     assert longest.outcome == outcome
     assert longest.thread_cpu_seconds is None
     assert longest.id not in {span.id for span in sample.telemetry.spans}
-    assert sample.telemetry.dropped_spans == 45
+    assert sample.telemetry.dropped_spans == 301 - SPANS_MAX
     aggregate = sample.telemetry.stages[Stage.SEARCH]
     assert aggregate.count == 301
     assert aggregate.errors == (outcome == "error")
@@ -296,3 +304,197 @@ def test_process_cpu_occurrences_include_work_outside_the_calling_thread(monkeyp
     assert occurrence.label == "native inventory"
     assert snapshot.stages[Stage.EXECUTOR_RUN].process_cpu_samples == 1
     assert recorder.snapshot().cpu_spans == []
+
+
+def test_cpu_spans_suppresses_overflow_interval_and_recovers_next_interval() -> None:
+    recorder = Recorder()
+    total = CPU_SPANS_MAX + 50
+    for index in range(total):
+        identifier = recorder.begin(Stage.RAW_COMMIT, float(index), None)
+        recorder.finish(
+            SpanRecord(
+                identifier,
+                None,
+                Stage.RAW_COMMIT,
+                float(index),
+                float(index) + 0.01,
+                1,
+                0.005,
+                "ok",
+                0.01,
+                "busy",
+            )
+        )
+    overflowed = recorder.snapshot()
+    assert overflowed.cpu_spans == []
+    assert overflowed.dropped_cpu_spans == total
+    assert overflowed.stages[Stage.RAW_COMMIT].process_cpu_samples == total
+
+    # Next quiet interval resumes recording every CPU span without further drops.
+    for index in range(3):
+        identifier = recorder.begin(Stage.INVENTORY_CYCLE, 1000.0 + index, None)
+        recorder.finish(
+            SpanRecord(
+                identifier,
+                None,
+                Stage.INVENTORY_CYCLE,
+                1000.0 + index,
+                1000.0 + index + 0.05,
+                1,
+                0.01,
+                "ok",
+                0.02,
+                "quiet",
+            )
+        )
+    quiet = recorder.snapshot()
+    assert len(quiet.cpu_spans) == 3
+    assert quiet.dropped_cpu_spans == total
+
+
+def test_worst_case_diagnostics_record_stays_within_byte_ceiling(tmp_path: Path) -> None:
+    adversarial = '\x00"\\🔥' * 500
+    path = tmp_path / "diagnostics.jsonl"
+    collector = Diagnostics(path, requested_backend=adversarial, configured_model=adversarial)
+    token = current.set(collector.recorder)
+    try:
+        backend_loaded(
+            backend=adversarial,
+            device=adversarial,
+            model=adversarial,
+            runtime=adversarial,
+            cache_limit_bytes=10**12,
+        )
+        for c in Counter:
+            count(c, 10**9)
+        for g in Gauge:
+            gauge(g, 1e9 + 0.123456)
+    finally:
+        current.reset(token)
+
+    # Fill active spans to ACTIVE_SPANS_MAX (and overflow by 10).
+    for index in range(ACTIVE_SPANS_MAX + 10):
+        collector.recorder.begin(Stage.KEYWORD_PUBLISH_LOCK, 1e9 + index, index)
+
+    # Fill every stage's slowest_spans (async, no process_cpu) so all stages are populated.
+    for stage in Stage:
+        for index in range(SLOWEST_SPANS_PER_STAGE + 1):
+            identifier = collector.recorder.begin(stage, 1e9 + index, None)
+            collector.recorder.finish(
+                SpanRecord(
+                    identifier,
+                    None,
+                    stage,
+                    1e9 + index,
+                    1e9 + index + 10.0,
+                    10**12,
+                    None,
+                    "cancelled",
+                    None,
+                    adversarial,
+                )
+            )
+
+    # Fill cpu_spans to the exact maximum without overflowing (worst serialized size).
+    for index in range(CPU_SPANS_MAX):
+        identifier = collector.recorder.begin(Stage.KEYWORD_PUBLISH_LOCK, 1e9 + index, None)
+        collector.recorder.finish(
+            SpanRecord(
+                identifier,
+                None,
+                Stage.KEYWORD_PUBLISH_LOCK,
+                1e9 + index,
+                1e9 + index + 0.5,
+                10**12,
+                12345.123456,
+                "cancelled",
+                12345.123456,
+                adversarial,
+            )
+        )
+
+    collector.write()
+    raw = path.read_bytes()
+    assert len(raw) <= RECORD_BYTES_MAX
+    sample = Sample.model_validate_json(raw)
+    assert sample.telemetry.cpu_spans == []
+    assert len(sample.telemetry.spans) == SPANS_MAX
+    assert len(sample.telemetry.active) == ACTIVE_SPANS_MAX
+    assert len(sample.telemetry.slowest_spans) == len(Stage)
+    assert collector.cpu_spans_path.is_file()
+
+
+def test_cpu_spans_sidecar_round_trips_through_bench_reader(tmp_path: Path) -> None:
+    import os
+
+    from scripts.recall_bench.fs import Directory
+    from scripts.recall_bench.turns import read_samples
+
+    path = tmp_path / "diagnostics.jsonl"
+    collector = Diagnostics(path, requested_backend="onnx", configured_model="test")
+
+    # Interval 1: quiet, 2 CPU spans -> written to sidecar and merged by read_samples.
+    for index in range(2):
+        identifier = collector.recorder.begin(Stage.INVENTORY_CYCLE, 100.0 + index, None)
+        collector.recorder.finish(
+            SpanRecord(
+                identifier,
+                None,
+                Stage.INVENTORY_CYCLE,
+                100.0 + index,
+                100.5 + index,
+                1,
+                0.01,
+                "ok",
+                0.05,
+                "inventory",
+            )
+        )
+    collector.write()
+
+    # Interval 2: busy overflow -> suppressed, sidecar not appended, dropped_cpu_spans grows.
+    sidecar_size_before = collector.cpu_spans_path.stat().st_size
+    for index in range(CPU_SPANS_MAX + 5):
+        identifier = collector.recorder.begin(Stage.RAW_COMMIT, 200.0 + index, None)
+        collector.recorder.finish(
+            SpanRecord(
+                identifier,
+                None,
+                Stage.RAW_COMMIT,
+                200.0 + index,
+                200.01 + index,
+                1,
+                0.001,
+                "ok",
+                0.002,
+                "commit",
+            )
+        )
+    collector.write()
+    assert collector.cpu_spans_path.stat().st_size == sidecar_size_before
+
+    # Interval 3: quiet again, 1 CPU span -> written and merged without double-counting.
+    identifier = collector.recorder.begin(Stage.USAGE_HARVEST, 300.0, None)
+    collector.recorder.finish(
+        SpanRecord(
+            identifier,
+            None,
+            Stage.USAGE_HARVEST,
+            300.0,
+            300.2,
+            1,
+            0.01,
+            "ok",
+            0.03,
+            "harvest",
+        )
+    )
+    collector.write()
+
+    with Directory.walk("--run-dir", tmp_path, lambda _p, _s: None) as root:
+        samples = read_samples(root, os.getpid())
+    assert len(samples) == 3
+    assert [len(s.cpu_spans) for s in samples] == [2, 0, 1]
+    assert [s.dropped_cpu_spans for s in samples] == [0, CPU_SPANS_MAX + 5, CPU_SPANS_MAX + 5]
+    ids = [span.id for sample in samples for span in sample.cpu_spans]
+    assert len(ids) == len(set(ids)) == 3

@@ -350,3 +350,23 @@ def test_generation_errors_refuse_idle_observation_before_querying(tmp_path):
     with pytest.raises(JobFailed, match="daemon counted generation errors") as caught:
         observer.observe(sample)
     assert caught.value.kind == "generation_error"
+
+
+def test_quiet_window_after_busy_cpu_span_overflow_still_attributes_completely():
+    # A busy interval suppresses cpu_spans and increments dropped_cpu_spans.
+    # Once the daemon enters a quiet window, subsequent intervals emit every
+    # CPU span and attribution succeeds with zero lost or double-counted spans.
+    op1 = Span(501, "inventory_cycle", 110, 111, "ok", 0.25, "inventory")
+    op2 = Span(502, "usage_harvest", 150, 151, "ok", 0.30, "harvest")
+    rows = [
+        diagnostic(50, 500, (), dropped_cpu_spans=500),
+        diagnostic(90, 500, (), dropped_cpu_spans=500),
+        diagnostic(100, 500, (), dropped_cpu_spans=500),
+        diagnostic(120, 501, (op1,), dropped_cpu_spans=500),
+        diagnostic(210, 502, (op2,), dropped_cpu_spans=500),
+    ]
+    operations, missing = attributed(rows, 100, 200)
+    assert missing == []
+    recorded = [op for op in operations if op.id > 0]
+    assert [op.id for op in recorded] == [501, 502]
+    assert Window(observation(121), 0).verdict(samples(1), operations, [])["verdict"] == "passed"

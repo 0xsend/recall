@@ -52,6 +52,10 @@ The design follows the lane brief's entry conditions and thresholds from
 needed inclusive native process CPU; the older calling-thread-only spans could
 not qualify that cost. Instrumentation extends the bounded internal diagnostics
 rather than introducing a public RPC or another lane-local copied harness.
-The separate CPU span ring holds 1024 records per ten-second interval; overflow is visible
-and invalidates a trace. Product scheduling, source discovery and model policy
+The separate CPU span ring holds 1024 records per ten-second interval in its own
+bounded rotating sidecar (`diagnostics-cpu.jsonl`), keeping `diagnostics.jsonl`
+records bounded to 64 KiB; overflow suppresses that interval's sidecar write,
+increments `dropped_cpu_spans`, and invalidates a trace, while the next quiet
+interval resumes complete per-occurrence recording. Product scheduling, source
+discovery and model policy
 are unchanged outside the explicit scratch workload configuration.
