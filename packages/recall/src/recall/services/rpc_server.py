@@ -437,8 +437,6 @@ class _UnsavedWrites:
     unknown_scope: int = 0
     # Some waiting session was never looked at.
     uninspected: bool = False
-    # Counted in `sessions`: listed by `live`, but not on the returned page.
-    on_other_pages: int = 0
 
     @property
     def incomplete(self) -> bool:
@@ -491,8 +489,6 @@ class _LiveResponse(Mapping[str, Any]):
     page: LivePage
     coverage: LiveCoverage
     watching: bool
-    # Transcripts being written that this query matches on its other pages.
-    elsewhere: frozenset[str] = frozenset()
     encoded: bytes = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -501,17 +497,17 @@ class _LiveResponse(Mapping[str, Any]):
         )
 
     def unsaved(self, waiting: frozenset[str]) -> _UnsavedWrites:
-        """Count the sessions with unsaved lines that this very look at the roster shows.
+        """Count the sessions with unsaved lines among the rows of this page.
 
         A row that cannot be read says so itself; it counts only with a write waiting.
         """
-        on_page = sum(
-            not row.freshness.current
-            and ("source_unreadable" not in row.freshness.limitations or row.path in waiting)
-            for row in self.page.sessions
+        return _UnsavedWrites(
+            sum(
+                not row.freshness.current
+                and ("source_unreadable" not in row.freshness.limitations or row.path in waiting)
+                for row in self.page.sessions
+            )
         )
-        on_other_pages = len(waiting & self.elsewhere)
-        return _UnsavedWrites(on_page + on_other_pages, on_other_pages=on_other_pages)
 
     def __getitem__(self, key: str) -> Any:
         match key:
@@ -5327,8 +5323,6 @@ class RpcServer:
             payload["unknown_scope_sessions"] = min(unsaved.unknown_scope, unsaved.sessions)
         if unsaved.uninspected:
             payload["uninspected_waiting"] = True
-        if unsaved.on_other_pages > 0:
-            payload["on_other_pages"] = unsaved.on_other_pages
         with suppress(TimeoutError):
             async with asyncio.timeout(0.05):
                 await client.send_notification("flush_incomplete", payload)
@@ -5921,7 +5915,6 @@ class RpcServer:
         from recall.services.live import (
             live_fresh_catch_up_paths,
             live_metadata_coverage,
-            live_paths_on_other_pages,
             live_roster_query,
             live_view_page,
         )
@@ -6001,14 +5994,7 @@ class RpcServer:
                 watched_count=watched_paths.member_count,
                 catalog_scan_complete=catalog_scan_complete(self._config, conn=conn),
             )
-            elsewhere = live_paths_on_other_pages(
-                conn,
-                query=live_roster_query(session_id=session_id, **options),
-                page=page,
-                limit=limit,
-                cursor=cursor,
-            )
-            return _LiveResponse(page, coverage, runtime is not None, elsewhere)
+            return _LiveResponse(page, coverage, runtime is not None)
 
         # `--fresh` catches up already-indexed behind rows on this page, then
         # re-reads. Never-indexed rows stay on the coordinator. Reading first

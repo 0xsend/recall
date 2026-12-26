@@ -195,6 +195,8 @@ def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
     from recall.cli import live as live_cli
     from recall.cli import show as show_cli
 
+    from tests.test_cli.test_live import _stale
+
     def show_call(_method, _params, *, on_notification=None):
         if on_notification is not None:
             on_notification("flush_incomplete", {"waiting_sessions": 1, "window_seconds": 10})
@@ -209,10 +211,10 @@ def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
         if on_notification is not None:
             on_notification(
                 "flush_incomplete",
-                {"waiting_sessions": 2, "window_seconds": 10, "on_other_pages": 2},
+                {"waiting_sessions": 1, "window_seconds": 10},
             )
         return {
-            "sessions": [],
+            "sessions": [_stale(id="behind")],
             "coverage": {"complete": True},
             "watching": True,
             "next_cursor": None,
@@ -232,8 +234,7 @@ def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
     live_res = CliRunner().invoke(app, ["live", "--json"])
     assert live_res.exit_code == 0
     assert (
-        "note: 2 sessions on other pages have lines not saved yet; "
-        "`recall live --fresh` catches up one page at a time."
+        "note: 1 session shown has lines not saved yet; run `recall live --fresh` to catch up."
     ) in live_res.stderr
     assert json.loads(live_res.stdout)["coverage"]["complete"] is True
 

@@ -2272,33 +2272,38 @@ def test_live_counts_an_unsaved_session_that_only_the_watcher_has_noticed(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(
-    ("limit", "second_page", "expected"),
-    [(3, False, (3, 0)), (1, False, (3, 2)), (1, True, (3, 2)), (2, True, (3, 2))],
-    ids=["complete", "first of three", "second of three", "last of two"],
-)
-def test_live_counts_waiting_sessions_on_and_off_the_page_it_returns(
-    lane: Lane, limit: int, second_page: bool, expected: tuple[int, int]
-) -> None:
+def test_live_counts_only_the_waiting_sessions_on_the_page_it_returns(lane: Lane) -> None:
+    """A page speaks of its own rows: a fresh page says nothing while others wait."""
     third = lane.watched.parent / "third.jsonl"
     third.write_text(lane.watched.read_text().replace(WATCHED_SESSION, "third-session"))
 
     async def scenario() -> None:
         await lane.server.index_session_now(third)
-        for path in (lane.watched, lane.unwatched, third):
+        for path in (lane.watched, lane.unwatched):
             lane.append(path, "waiting", uuid=f"waiting-{path.stem}")
             await _observe_coalesced(lane, path)
         await lane.server._handle_daemon_pause({}, None)
-        params: dict[str, Any] = {"all": True, "limit": limit}
-        client = _RecordingClient()
-        page = await lane.server._handle_live(params, client.as_connection())
-        if second_page:
+        params: dict[str, Any] = {"all": True, "limit": 1}
+        pages: list[tuple[bool, list[object]]] = []
+        cursor: str | None = None
+        while True:
             client = _RecordingClient()
-            await lane.server._handle_live(
-                {**params, "cursor": page["next_cursor"]}, client.as_connection()
+            page = await lane.server._handle_live(
+                {**params, "cursor": cursor} if cursor else params, client.as_connection()
             )
-        [(_, notice)] = client.notifications
-        assert (notice["waiting_sessions"], notice.get("on_other_pages", 0)) == expected
+            [row] = page["sessions"]
+            pages.append((row.freshness.current, _waiting(client)))
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert sorted(pages, key=lambda page: page[0]) == [
+            (False, [1]),
+            (False, [1]),
+            (True, []),
+        ]
+        client = _RecordingClient()
+        await lane.server._handle_live({"all": True, "limit": 3}, client.as_connection())
+        assert _waiting(client) == [2]
 
     asyncio.run(scenario())
 

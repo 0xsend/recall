@@ -1339,37 +1339,6 @@ def live_view_page(
     return LivePage(sessions=rows, next_cursor=next_cursor)
 
 
-def live_paths_on_other_pages(
-    conn: duckdb.DuckDBPyConnection,
-    *,
-    query: tuple[str, dict[str, object]],
-    page: LivePage,
-    limit: int,
-    cursor: str | None,
-) -> frozenset[str]:
-    """Transcripts being written that `query` lists before or after `page`.
-
-    Read on the page's own snapshot; a page that holds the whole roster has none.
-    """
-    offset = decode_live_page_cursor(cursor)
-    if offset == 0 and page.next_cursor is None:
-        return frozenset()
-    sql, params = query
-    rows = conn.execute(
-        sql
-        + """
-        SELECT source_path FROM (
-            SELECT source_path, observed_write, ROW_NUMBER() OVER (
-                ORDER BY last_activity_at DESC NULLS LAST, source_path ASC) AS position
-            FROM classified WHERE matches
-        ) WHERE observed_write
-            AND (position <= $page_offset OR position > $page_offset + $page_limit)
-        """,
-        {**params, "page_limit": limit, "page_offset": offset},
-    ).fetchall()
-    return frozenset(str(row[0]) for row in rows)
-
-
 def _candidate_from_row(row: tuple[Any, ...]) -> _Candidate:
     return _Candidate(
         id=None if row[0] is None else str(row[0]),

@@ -596,12 +596,14 @@ def test_live_note_is_silent_when_no_listed_session_is_behind(
     assert _note_for(monkeypatch, [_current(id="a")], {"waiting_sessions": 2}) == ""
 
 
-def test_live_note_names_other_pages_the_daemon_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _note_for(
-        monkeypatch, [_behind(4.0, id="a")], {"waiting_sessions": 4, "on_other_pages": 3}
-    ) == (
-        "note: 1 session shown and 3 on other pages have lines not saved yet; "
-        "`recall live --fresh` catches up one page at a time.\n"
+def test_live_note_speaks_only_of_the_page_while_other_pages_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An older daemon still sends a count of other pages; the note ignores it.
+    other_pages = {"waiting_sessions": 4, "on_other_pages": 3}
+    assert _note_for(monkeypatch, [_current(id="a")], other_pages) == ""
+    assert _note_for(monkeypatch, [_behind(4.0, id="a"), _current(id="b")], other_pages) == (
+        "note: 1 session shown has lines not saved yet; run `recall live --fresh` to catch up.\n"
     )
 
 
@@ -634,15 +636,14 @@ def test_quiet_session_that_writes_one_line_shows_bytes_only_and_no_time_in_note
 
 
 @pytest.mark.parametrize(
-    ("args", "notice", "expected_cmd", "other_pages"),
+    ("args", "notice", "expected_cmd"),
     [
-        ([], {"waiting_sessions": 1}, "recall live --fresh", False),
-        (["--limit", "50"], {"waiting_sessions": 1}, "recall live --fresh", False),
+        ([], {"waiting_sessions": 1}, "recall live --fresh"),
+        (["--limit", "50"], {"waiting_sessions": 1}, "recall live --fresh"),
         (
             ["--project", "/path/with space/my repo", "--limit", "10"],
             {"waiting_sessions": 1},
             "recall live --project '/path/with space/my repo' --limit 10 --fresh",
-            False,
         ),
         (
             [
@@ -665,19 +666,16 @@ def test_quiet_session_that_writes_one_line_shows_bytes_only_and_no_time_in_note
                 "recall live --all --source claude-code --project '/my repo' "
                 "--session 'sess'\"'\"'1' --host 'box 1' --limit 5 --cursor 'cur;2' --fresh"
             ),
-            False,
         ),
         (
             ["--project", "alpha", "--limit", "2", "--cursor", "tok"],
-            {"waiting_sessions": 4, "on_other_pages": 3},
+            {"waiting_sessions": 1},
             "recall live --project alpha --limit 2 --cursor tok --fresh",
-            True,
         ),
         (
             ["--params", '{"project": "/my repo", "limit": 15, "all": true}'],
             {"waiting_sessions": 1},
             "recall live --all --project '/my repo' --limit 15 --fresh",
-            False,
         ),
     ],
 )
@@ -686,7 +684,6 @@ def test_live_note_carries_every_row_selecting_option_with_quoting(
     args: list[str],
     notice: dict[str, Any],
     expected_cmd: str,
-    other_pages: bool,
 ) -> None:
     def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
         assert on_notification is not None
@@ -696,12 +693,6 @@ def test_live_note_carries_every_row_selecting_option_with_quoting(
     monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
     result = CliRunner().invoke(app, ["live", *args, "--format", "text"])
     assert result.exit_code == 0, result.output
-    if other_pages:
-        assert result.stderr == (
-            "note: 1 session shown and 3 on other pages have lines not saved yet; "
-            f"`{expected_cmd}` catches up one page at a time.\n"
-        )
-    else:
-        assert result.stderr == (
-            f"note: 1 session shown has lines not saved yet; run `{expected_cmd}` to catch up.\n"
-        )
+    assert result.stderr == (
+        f"note: 1 session shown has lines not saved yet; run `{expected_cmd}` to catch up.\n"
+    )

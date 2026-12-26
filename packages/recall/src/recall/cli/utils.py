@@ -113,8 +113,6 @@ class FlushIncompleteNotice:
     window_seconds: int
     unknown_scope_sessions: int = 0
     uninspected_waiting: bool = False
-    # Counted in `waiting_sessions`: listed by `live`, but not on the returned page.
-    on_other_pages: int = 0
 
 
 # A write to a stored session is searchable within this time (REQ-RECON-034).
@@ -242,24 +240,11 @@ def live_flush_incomplete_note(
     The daemon counted them on the page it returned; `behind_count` is the count
     of rows on that page that are not current.
     """
-    elsewhere = notice.on_other_pages
-    shown = max(0, min(notice.waiting_sessions - elsewhere, behind_count))
-    subjects: list[str] = []
-    if shown > 0:
-        noun = "session" if shown == 1 else "sessions"
-        subjects.append(f"{shown} {noun} shown")
-    if elsewhere > 0:
-        noun = "" if subjects else " session" if elsewhere == 1 else " sessions"
-        subjects.append(f"{elsewhere}{noun} on other pages")
-    if not subjects:
+    shown = min(notice.waiting_sessions, behind_count)
+    if shown == 0:
         return None
-    verb = "has" if shown + elsewhere == 1 else "have"
-    advice = (
-        f"run `{refresh_command}` to catch up"
-        if elsewhere == 0
-        else f"`{refresh_command}` catches up one page at a time"
-    )
-    return f"note: {' and '.join(subjects)} {verb} lines not saved yet; {advice}."
+    subject = "1 session shown has" if shown == 1 else f"{shown} sessions shown have"
+    return f"note: {subject} lines not saved yet; run `{refresh_command}` to catch up."
 
 
 def parse_flush_incomplete_notice(
@@ -293,7 +278,6 @@ def parse_flush_incomplete_notice(
         window_seconds=window_int,
         unknown_scope_sessions=part_of_waiting("unknown_scope_sessions"),
         uninspected_waiting=uninspected,
-        on_other_pages=part_of_waiting("on_other_pages"),
     )
 
 
