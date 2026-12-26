@@ -1860,7 +1860,6 @@ class RpcServer:
                 self._keyword_read_gate = KeywordRetryGate()
                 self._next_keyword_read_probe_at = 0.0
                 self._keyword_dirty = False
-                self._coalesce_clear()
                 return str(backup)
 
             return database.run("recreate", reset)
@@ -2485,6 +2484,7 @@ class RpcServer:
                         backup = await self._writer_call(
                             lambda: self._reset_database(config), "index recreate"
                         )
+                        self._coalesce_clear()
                     except Exception as err:
                         if self._recreate_backup is None:
                             raise
