@@ -171,19 +171,22 @@ def test_inventory_lists_each_directory_once(tmp_path: Path, monkeypatch) -> Non
 def test_plain_representation_appearing_after_listing_fails_revalidation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from recall.parsers import discovery
+
     root = tmp_path.resolve()
+    root_str = str(root)
     compressed = root / "rollout-history.jsonl.zst"
     plain = root / "rollout-history.jsonl"
     compressed.write_bytes(b"compressed representation")
     directory_status = root.stat()
-    stat = Path.stat
+    orig_stat = discovery._stat_directory
 
-    def same_tick(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-        if path == root:
+    def same_tick(path: str) -> os.stat_result:
+        if path == root_str:
             return directory_status
-        return stat(path, follow_symlinks=follow_symlinks)
+        return orig_stat(path)
 
-    monkeypatch.setattr(Path, "stat", same_tick)
+    monkeypatch.setattr(discovery, "_stat_directory", same_tick)
     parser = CodexParser(roots=(root,))
     scope = DiscoveryScope.build(parser)
     plain.write_text("{}\n")

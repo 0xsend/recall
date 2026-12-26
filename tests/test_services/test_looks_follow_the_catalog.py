@@ -27,7 +27,7 @@ from recall._native import duckdb_connect
 from recall.core.source_path import SourcePath
 from recall.core.types import Source
 from recall.db.schema import ensure_schema
-from recall.db.source_files import SourceCatalog
+from recall.db.source_files import SourceCatalog, source_key
 from recall.parsers import all_parsers
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services import rpc_server
@@ -137,6 +137,40 @@ class Host:
             sidecar = agent.with_name("agent-1.meta.json")
             sidecar.write_text(json.dumps({"agentType": str(time.time_ns())}), encoding="utf-8")
 
+    async def a_sidecar_vanishes(self) -> None:
+        if (agent := self.root / NAMES[-1]).exists():
+            sidecar = agent.with_name("agent-1.meta.json")
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+
+    async def a_sidecar_is_a_link(self) -> None:
+        if (agent := self.root / NAMES[-1]).exists():
+            sidecar = agent.with_name("agent-1.meta.json")
+            target = self.home / "linked-meta.json"
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+            if self.choose.random() < 0.5:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_text(json.dumps({"agentType": str(time.time_ns())}), encoding="utf-8")
+            sidecar.symlink_to(target)
+
+    async def a_quiet_look_runs(self) -> None:
+        await self.server._look(self.server._config, files=self.choose.choice([False, True]))
+
+    async def a_catalog_write_between_looks(self) -> None:
+        if (path := self.one()) is None:
+            return
+        await self.server._look(self.server._config, files=True)
+        key = source_key(SOURCE, str(path.resolve()))
+        await self.server._writer_call(
+            lambda: self.server._database.call(
+                "fixture",
+                lambda conn: SourceCatalog(conn, clock=time.time).mark_missing([key]),
+            ),
+            "catalog write between looks",
+        )
+
     async def a_transcript_leaves(self) -> None:
         if (path := self.one()) is not None:
             path.unlink()
@@ -210,10 +244,18 @@ class Host:
                 self.server._config, look, {}, interval=30, reported=True
             )
         present = {path: row.facts for path, row in (await self.rows()).items() if self.owns(row)}
-        assert present == self.on_disk(), self.history
+        on_disk = self.on_disk()
+        if any(p.is_symlink() and not p.exists() for p in self.root.rglob("*")):
+            # REQ-RECON-031: a dangling link makes discovery incomplete, so absence
+            # cannot be finalized; every file still on disk must still be admitted.
+            for path, facts in on_disk.items():
+                assert present.get(path) == facts, (path, self.history)
+        else:
+            assert present == on_disk, self.history
         found = (await self.server._look(self.server._config, files=True)).sources[SOURCE]
-        assert isinstance(found, Explained), (found, self.history)
-        assert not found.due, self.history
+        if not any(p.is_symlink() for p in self.root.rglob("*")):
+            assert isinstance(found, Explained), (found, self.history)
+            assert not found.due, self.history
 
     def owns(self, row: Row) -> bool:
         return not row.missing and row.root == str(self.root)
@@ -297,6 +339,10 @@ def test_what_is_looked_at_follows_from_the_catalog(
         host.an_agent_writes,
         host.an_old_transcript_arrives_or_grows,
         host.a_sidecar_changes,
+        host.a_sidecar_vanishes,
+        host.a_sidecar_is_a_link,
+        host.a_quiet_look_runs,
+        host.a_catalog_write_between_looks,
         host.a_transcript_leaves,
         host.a_transcript_moves,
         host.an_event_arrives,
