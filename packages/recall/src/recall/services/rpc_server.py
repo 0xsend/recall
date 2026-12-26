@@ -7161,24 +7161,13 @@ class RpcServer:
             ceiling = max(1.0, float(config.daemon.fts_debounce))
 
             @self._database.leased_unit("repair")
-            def repair(
-                lease: DbLease,
-            ) -> PendingRepair | FtsSidecarSyncOutcome | Literal["gate closed", "nothing pending"]:
-                # Every publication reads and records the gate inside its own
-                # writer operation. One admitted ahead of this repair may have
-                # deferred while it waited: a held lock costs one attempt per
-                # backoff step (REQ-FTS-SIDECAR-018).
+            def publish_pending(lease: DbLease) -> PendingRepair | FtsSidecarSyncOutcome:
                 def work(conn: duckdb.DuckDBPyConnection):
-                    if not self._keyword_gate.is_due:
-                        return "gate closed"
                     if self._keyword_sync_owed:
                         # The sync drains every pending intent itself.
                         outcome = sync_fts_sidecar_on(lease, config)
                         self._record_keyword_sync(outcome, config)
                         return outcome
-                    if not has_pending(conn):
-                        self._keyword_gate.record("published", None, ceiling_seconds=ceiling)
-                        return "nothing pending"
                     try:
                         sidecar = open_sidecar_for_publication(sidecar_path(config.data_dir))
                     except (sqlite3.Error, FtsSidecarUnavailableError) as err:
@@ -7211,6 +7200,19 @@ class RpcServer:
                         lambda conn: self._finish_index_migration(conn, config),
                     )
                 return result
+
+            def repair() -> (
+                PendingRepair | FtsSidecarSyncOutcome | Literal["gate closed", "nothing pending"]
+            ):
+                # Stay in the same writer turn as publication so a deferral
+                # ahead of us wins (REQ-FTS-SIDECAR-018). An empty queue only
+                # needs a read cursor, preserving the catalog write generation.
+                if not self._keyword_gate.is_due:
+                    return "gate closed"
+                if not self._keyword_sync_owed and not self._run_with_read_cursor_sync(has_pending):
+                    self._keyword_gate.record("published", None, ceiling_seconds=ceiling)
+                    return "nothing pending"
+                return publish_pending()
 
             result = await self._writer_call(repair, "keyword repair", affects_enrichment=False)
             match result:
