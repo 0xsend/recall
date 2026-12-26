@@ -1,10 +1,19 @@
 # Bench profiles, admission, comparisons and pairs
 
 These development jobs use the same outcome line and path policy as `prepare`
-and `daemon-run`. Invoke `scripts/bench.py` with the tool checkout's interpreter,
-through the lane entrypoint that pins `BENCH_WRITE_ROOTS`. Every path is absolute.
-Inputs are disposable copies, never production recall directories or an original
-rollback backup.
+and `daemon-run`. Run `uv sync` in the tool checkout and in each `--build`
+checkout first, then invoke `scripts/bench.py` with the tool checkout's
+interpreter and `BENCH_WRITE_ROOTS` set to the absolute scratch directory (or
+colon-separated directories) the job may write under:
+
+```sh
+BENCH_WRITE_ROOTS=/abs/path/to/scratch /abs/path/to/tool/.venv/bin/python \
+  /abs/path/to/tool/scripts/bench.py <job> ...
+```
+
+Examples below write `bench <job>` for that command. Every path argument is
+absolute. Inputs are disposable copies, never production recall directories or
+an original rollback backup.
 
 ## Run files and cleanup
 
@@ -399,11 +408,19 @@ bench record --source-root claude_code=<dir> --source-root codex=<dir> \
   --start 2026-01-01T07:00:00Z --window 1800 \
   [--diagnostics <data-dir>/diagnostics.jsonl] --output <new-directory>
 
+mkdir -p <existing-short-work-dir>
 bench replay --trace <trace.json> --build <checkout> \
   [--build <another-checkout>] [--model-cache <scratch HF_HOME>] \
-  --work <existing-short-directory> --output <new-evidence-directory> \
-  --history-files 400 --runs 3 --quiet-runs 1 [--load5-max 50]
+  --work <existing-short-work-dir> --output <new-evidence-directory> \
+  --history-files 400 --runs 3 --quiet-runs 1 [--quiet-window 900] \
+  [--load5-max 50]
 ```
+
+Every `--build` checkout must already have its own `.venv` (`uv sync`). `--work`
+must already exist under `BENCH_WRITE_ROOTS` and have a short path (Unix domain
+sockets live under it); `--output` must not exist yet and must also be under
+`BENCH_WRITE_ROOTS`. The final JSON outcome goes to stdout; progress events go
+to stderr.
 
 `record` only reads. `trace.json` holds, per file, an opaque number, its source,
 starting size, age, and the time and record sizes of each append, plus the host's
