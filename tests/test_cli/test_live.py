@@ -548,3 +548,40 @@ def test_fresh_counts_overlapping_limitations_once(
         " These sessions are not yet indexed; live --fresh does not first-index —"
         " wait for the coordinator or use show --fresh once the session is known\n"
     )
+
+
+def test_live_flush_incomplete_counts_shown_lag_rows_and_names_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def call_with_notice(sessions: list[dict[str, Any]], waiting: int) -> str:
+        def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
+            if on_notification is not None:
+                on_notification(
+                    "flush_incomplete",
+                    {"waiting_sessions": waiting, "window_seconds": 10},
+                )
+            return _envelope(sessions, watching=True)
+
+        monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
+        res = CliRunner().invoke(app, ["live", "--format", "text"])
+        assert res.exit_code == 0, res.output
+        return res.stderr
+
+    # 3 shown lag rows, daemon reported 2 waiting -> report exact 3 shown (no contradiction).
+    assert (
+        call_with_notice([_stale(id="a"), _stale(id="b"), _stale(id="c"), _current(id="d")], 2)
+        == "note: 3 sessions shown have recent lines (from the last 10s) not saved yet; "
+        "run `recall live --fresh` to catch up.\n"
+    )
+    # 2 shown lag rows, daemon reported 5 waiting -> 2 shown and 3 more outside this page.
+    assert (
+        call_with_notice([_stale(id="a"), _stale(id="b"), _current(id="c")], 5)
+        == "note: 2 sessions shown (and 3 more outside this page) have recent lines "
+        "(from the last 10s) not saved yet; run `recall live --fresh` to catch up.\n"
+    )
+    # 0 shown lag rows, daemon reported 2 waiting -> 2 outside this page.
+    assert (
+        call_with_notice([_current(id="a")], 2)
+        == "note: 2 sessions outside this page have recent lines (from the last 10s) "
+        "not saved yet; run `recall live --fresh` to catch up.\n"
+    )

@@ -406,6 +406,27 @@ class KeywordRetryGate:
         self.due_at = 0.0
 
 
+@dataclass(frozen=True, slots=True)
+class _ObservedWrite:
+    path: SourcePath
+    observed_at: float
+    file_mtime_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ReaderScope:
+    """The waiting sessions one scoped read may be missing."""
+
+    matched: list[SourcePath]
+    unknown_project: list[SourcePath]
+    # Some recent write could not be placed inside or outside the scope.
+    uninspected: bool
+
+    @property
+    def paths(self) -> list[SourcePath]:
+        return self.matched + self.unknown_project
+
+
 @dataclass(frozen=True)
 class _RawReservation:
     bytes: int
@@ -1099,8 +1120,10 @@ class RpcServer:
         self._raw_scheduler = FairScheduler(clock=time.time)
         self._commit_coalescer = Coalescer(clock=time.monotonic)
         self._commit_coalesced_paths: dict[str, SourcePath] = {}
-        self._observed_captured_pending: dict[str, tuple[SourcePath, float]] = {}
-        self._observed_unindexed_pending: dict[str, tuple[SourcePath, float]] = {}
+        self._observed_captured_pending: dict[str, _ObservedWrite] = {}
+        self._observed_unindexed_pending: dict[str, _ObservedWrite] = {}
+        # A recent write left the full sets above before it was committed.
+        self._observed_write_dropped = False
         self._saving_captured_paths: dict[str, SourcePath] = {}
         self._saving_unindexed_paths: dict[str, SourcePath] = {}
         self._flushing_coalesced: set[SourcePath] = set()
@@ -3138,6 +3161,7 @@ class RpcServer:
         from recall.services.search import (
             DAEMON_KEYWORD_ACCESS,
             KeywordIndexLockedError,
+            has_embeddings_on,
             resolve_search_mode_on,
             search_on,
         )
@@ -3168,6 +3192,18 @@ class RpcServer:
             if tool
             else await self._run_readonly_on(lambda lease: resolve_search_mode_on(lease, mode))
         )
+        # When embedding is disabled and no stored vectors exist, avoid loading
+        # an embedding model from disk or the network just to query empty tables.
+        # If stored vectors already exist, keep searching them.
+        if not self._config.daemon.embed and effective_mode in (
+            SearchMode.VECTOR,
+            SearchMode.HYBRID,
+        ):
+            has_vectors = await self._run_readonly_on(has_embeddings_on)
+            if not has_vectors:
+                if effective_mode is SearchMode.VECTOR:
+                    return []
+                effective_mode = SearchMode.KEYWORD
         timing = search_request.get() or SearchRequest(None, _READ_REQUEST_TIMEOUT)
         query_embedding = None
         if effective_mode in (SearchMode.VECTOR, SearchMode.HYBRID):
@@ -3296,6 +3332,8 @@ class RpcServer:
 
         if self._has_pending_writes():
             flush_paths: list[SourcePath] | None = None
+            unknown_scope_paths: list[SourcePath] = []
+            uninspected_waiting = False
             if session:
                 from recall.services.sessions import resolve_session_header_on
 
@@ -3304,17 +3342,32 @@ class RpcServer:
                         lambda lease: resolve_session_header_on(lease, session)
                     )
                     flush_paths = [SourcePath(header.source, header.source_path)]
-            elif filters.project is not None:
-                flush_paths = await self._resolve_project_coalesced_paths(
-                    filters.project,
+                    uninspected_waiting = self._observed_write_dropped
+            elif filters.project is not None or source is not None:
+                scope = await self._resolve_reader_scope(
+                    project=filters.project,
                     source=source.value if source is not None else None,
                 )
+                flush_paths = scope.paths
+                unknown_scope_paths = scope.unknown_project
+                uninspected_waiting = scope.uninspected
             waiting_after_flush = await self._flush_coalesced(
                 paths=flush_paths,
-                source=source.value if source is not None and flush_paths is None else None,
                 timeout=_COALESCE_READER_FLUSH_SECONDS,
             )
-            await self._notify_flush_incomplete(client, waiting_after_flush)
+            unknown_waiting = 0
+            if flush_paths is None:
+                uninspected_waiting = self._unscoped_flush_was_cut()
+                if session:
+                    unknown_waiting = waiting_after_flush
+            elif unknown_scope_paths and waiting_after_flush > 0:
+                unknown_waiting = self._pending_writes_waiting_count(paths=unknown_scope_paths)
+            await self._notify_flush_incomplete(
+                client,
+                waiting_after_flush,
+                unknown_scope_sessions=unknown_waiting,
+                uninspected_waiting=uninspected_waiting,
+            )
 
         read_started_at = time.monotonic()
         try:
@@ -4806,7 +4859,9 @@ class RpcServer:
             return True
         return False
 
-    def _record_observed_pending(self, path: SourcePath, *, captured: bool) -> None:
+    def _record_observed_pending(
+        self, path: SourcePath, *, captured: bool, file_mtime_ns: int
+    ) -> None:
         """Track a recently observed pending write that is not held in the coalescer."""
         from recall.services.reconciler import NOTIFICATION_LIMIT
 
@@ -4815,9 +4870,16 @@ class RpcServer:
         other = self._observed_unindexed_pending if captured else self._observed_captured_pending
         other.pop(key, None)
         if key not in target and len(target) >= NOTIFICATION_LIMIT:
-            target.pop(next(iter(target)))
+            dropped = target.pop(next(iter(target)))
+            if self._is_recent_write(dropped.file_mtime_ns):
+                self._observed_write_dropped = True
         target.pop(key, None)
-        target[key] = (path, time.monotonic())
+        target[key] = _ObservedWrite(path, time.monotonic(), file_mtime_ns)
+
+    def _is_recent_write(self, file_mtime_ns: int) -> bool:
+        """Tell a session being written from an old file that is only waiting its turn."""
+        age_seconds = time.time() - file_mtime_ns / 1e9
+        return age_seconds <= self._config.daemon.live_idle_threshold
 
     def _coalesce_consume(self, key: str) -> None:
         self._commit_coalescer.consume(key)
@@ -4830,6 +4892,7 @@ class RpcServer:
         self._commit_coalesced_paths.clear()
         self._observed_captured_pending.clear()
         self._observed_unindexed_pending.clear()
+        self._observed_write_dropped = False
         self._coalesce_scheduled_at = None
 
     def _has_pending_writes(self, *, include_unindexed: bool = True) -> bool:
@@ -4845,11 +4908,35 @@ class RpcServer:
             self._flushing_unindexed
             or self._observed_unindexed_pending
             or self._saving_unindexed_paths
+            or self._observed_write_dropped
         ):
             return True
         runtime = self._watch_runtime
         has_noticed = getattr(runtime, "has_noticed_paths", None)
         return callable(has_noticed) and bool(has_noticed(include_discovered=include_unindexed))
+
+    def _noticed_exceed_ready_limit(self, *, include_discovered: bool = True) -> bool:
+        from recall.services.reconciler import READY_LIMIT
+
+        runtime = self._watch_runtime
+        if runtime is None:
+            return False
+        count = runtime.queue.pending_count()
+        if include_discovered:
+            count += runtime.discovered.pending_count()
+        return count > READY_LIMIT
+
+    def _unscoped_flush_was_cut(self) -> bool:
+        """Return whether an unscoped reader flush leaves recent writes it never looked at."""
+        from recall.services.reconciler import READY_LIMIT
+
+        captured = len(self._commit_coalesced_paths) + len(self._observed_captured_pending)
+        return (
+            self._observed_write_dropped
+            or captured > READY_LIMIT
+            or len(self._observed_unindexed_pending) > READY_LIMIT
+            or self._noticed_exceed_ready_limit()
+        )
 
     def _resolve_noticed_source_paths(
         self,
@@ -4897,8 +4984,13 @@ class RpcServer:
         paths: Sequence[SourcePath] | None = None,
         source: str | None = None,
         include_unindexed: bool = True,
+        all_observed: bool = False,
     ) -> tuple[list[SourcePath], list[SourcePath]]:
-        """Return (being_saved, to_flush) across recent write stages for the requested scope."""
+        """Return (being_saved, to_flush) across recent write stages for the requested scope.
+
+        `all_observed` reads the whole observed sets, which are bounded in memory;
+        noticed paths stay cut to `READY_LIMIT` because each one costs a scope lookup.
+        """
         from recall.services.reconciler import READY_LIMIT
 
         requested_set = set(paths) if paths is not None else None
@@ -4937,16 +5029,17 @@ class RpcServer:
         for key, sp in self._commit_coalesced_paths.items():
             latest = self._commit_coalescer.latest_at(key)
             add_pending(sp, latest if latest is not None else 0.0)
-        for sp, latest in reversed(self._observed_captured_pending.values()):
-            add_pending(sp, latest)
-            if paths is None and len(pending_latest) >= READY_LIMIT:
+        cut_observed = paths is None and not all_observed
+        for write in reversed(self._observed_captured_pending.values()):
+            add_pending(write.path, write.observed_at)
+            if cut_observed and len(pending_latest) >= READY_LIMIT:
                 break
         if include_unindexed:
-            for idx, (sp, latest) in enumerate(
+            for idx, write in enumerate(
                 reversed(self._observed_unindexed_pending.values()), start=1
             ):
-                add_pending(sp, latest)
-                if paths is None and idx >= READY_LIMIT:
+                add_pending(write.path, write.observed_at)
+                if cut_observed and idx >= READY_LIMIT:
                     break
         for sp, latest in self._resolve_noticed_source_paths(
             paths=paths,
@@ -4971,12 +5064,11 @@ class RpcServer:
         self,
         *,
         paths: Sequence[SourcePath] | None = None,
-        source: str | None = None,
         include_unindexed: bool = True,
         exclude: frozenset[SourcePath] = frozenset(),
     ) -> int:
         being_saved, to_flush = self._collect_pending_write_stages(
-            paths=paths, source=source, include_unindexed=include_unindexed
+            paths=paths, include_unindexed=include_unindexed
         )
         if not exclude:
             return len(being_saved) + len(to_flush)
@@ -5000,59 +5092,111 @@ class RpcServer:
             return sum(1 for sp in waiting if sp.source == source)
         return len(waiting)
 
-    async def _resolve_project_coalesced_paths(
+    async def _noticed_newest_first(
+        self, runtime: LiveWatchRuntime, *, include_discovered: bool
+    ) -> list[str]:
+        """Read up to `NOTIFICATION_LIMIT` + 1 noticed paths away from the event loop."""
+        from recall.services.reconciler import NOTIFICATION_LIMIT
+
+        def _snapshot(_lease: DbLease) -> list[str]:
+            noticed = runtime.noticed_snapshot(
+                limit=NOTIFICATION_LIMIT + 1, include_discovered=include_discovered
+            )
+            return sorted(noticed, key=lambda path: noticed[path], reverse=True)
+
+        return await self._run_readonly_on(_snapshot)
+
+    async def _resolve_reader_scope(
         self,
-        project: str,
         *,
+        project: str | None = None,
         source: str | None = None,
         include_unindexed: bool = True,
-    ) -> list[SourcePath]:
-        from recall.services.reconciler import READY_LIMIT
+    ) -> _ReaderScope:
+        """Find the waiting sessions of one project or source before any cut.
 
+        Observed writes are read from memory. Noticed paths past `READY_LIMIT`
+        are matched by the catalog, so the event loop never resolves them.
+        """
+        from recall.services.reconciler import NOTIFICATION_LIMIT, READY_LIMIT
+
+        assert project is not None or source is not None
+        noticed: list[str] = []
+        runtime = self._watch_runtime
+        if runtime is not None and self._noticed_exceed_ready_limit(
+            include_discovered=include_unindexed
+        ):
+            # Read before the observed sets: a path leaving the queue meanwhile
+            # enters one of them, so it is seen at least once.
+            noticed = await self._noticed_newest_first(
+                runtime, include_discovered=include_unindexed
+            )
+        uninspected = self._observed_write_dropped or len(noticed) > NOTIFICATION_LIMIT
         being_saved, to_flush = self._collect_pending_write_stages(
-            source=source, include_unindexed=include_unindexed
+            source=source, include_unindexed=include_unindexed, all_observed=True
         )
-        candidates = list(dict.fromkeys((*being_saved, *to_flush)))[:READY_LIMIT]
-        if not candidates:
-            return []
-        candidate_paths = tuple(dict.fromkeys(sp.path for sp in candidates))
+        candidates = list(dict.fromkeys((*being_saved, *to_flush)))
+        if project is None and not noticed:
+            return _ReaderScope(candidates, [], uninspected)
+        if not candidates and not noticed:
+            return _ReaderScope([], [], uninspected)
 
-        def _query(lease: DbLease) -> list[SourcePath]:
+        def _query(lease: DbLease) -> _ReaderScope:
             from recall.db.queries import path_set_relation
             from recall.services.search import _project_match_sql
 
-            relation, binding = path_set_relation(candidate_paths)
+            candidate_paths = {sp.path for sp in candidates}
+            beyond_cut = [path for path in noticed if path not in candidate_paths]
+            relation, binding = path_set_relation((*candidate_paths, *beyond_cut))
+            params: list[object] = [binding]
+            in_project = "TRUE"
+            if project is not None:
+                in_project = _project_match_sql("ss")
+                params.insert(0, project)
             sql = (
-                "SELECT DISTINCT s.source, s.source_path, "
-                f"CASE WHEN {_project_match_sql('ss')} THEN 1 ELSE 0 END AS matched "
+                f"SELECT DISTINCT s.source, s.source_path, coalesce({in_project}, FALSE) "
                 "FROM sessions s "
                 "JOIN session_state ss ON ss.session_id = s.id "
                 f"WHERE s.source_path IN ({relation})"
             )
-            params: list[object] = [project, binding]
-            if source is not None:
-                sql += " AND s.source = ?"
-                params.append(source)
             rows = lease.call(
-                "coalesce:project_scope", lambda conn: conn.execute(sql, params).fetchall()
+                "coalesce:reader_scope", lambda conn: conn.execute(sql, params).fetchall()
             )
-            matched: set[SourcePath] = set()
-            known: set[SourcePath] = set()
-            for row in rows:
-                sp = SourcePath(str(row[0]), str(row[1]))
-                known.add(sp)
-                if row[2]:
-                    matched.add(sp)
-            # Project's own sessions first; brand-new unindexed sessions whose project is not yet
-            # in the catalog follow when allowed; sessions known to belong to other projects stay
-            # untouched.
+            known = {SourcePath(str(row[0]), str(row[1])) for row in rows}
+            in_scope = {
+                SourcePath(str(row[0]), str(row[1]))
+                for row in rows
+                if row[2] and (source is None or row[0] == source)
+            }
+            known_paths = {sp.path for sp in known}
+            stored_by_path = {sp.path: sp for sp in in_scope}
+            matched = [sp for sp in candidates if project is None or sp in in_scope]
+            matched += [stored_by_path[path] for path in beyond_cut if path in stored_by_path]
             if not include_unindexed:
-                return [sp for sp in candidates if sp in matched]
-            return [sp for sp in candidates if sp in matched] + [
-                sp for sp in candidates if sp not in known
-            ]
+                return _ReaderScope(matched, [], uninspected)
+            unknown = (
+                []
+                if project is None
+                else [
+                    sp
+                    for idx, sp in enumerate(candidates)
+                    if sp not in known
+                    and (idx < READY_LIMIT or self._was_written_recently(sp.path))
+                ]
+            )
+            unplaced = any(
+                path not in known_paths and self._was_written_recently(path) for path in beyond_cut
+            )
+            return _ReaderScope(matched, unknown, uninspected or unplaced)
 
         return await self._run_readonly_on(_query)
+
+    def _was_written_recently(self, path: str) -> bool:
+        try:
+            return self._is_recent_write(os.stat(path).st_mtime_ns)
+        except OSError:
+            # A departed or unreadable file has no line that a repeated read could add.
+            return False
 
     async def _filter_captured_paths(
         self, candidates: Sequence[SourcePath]
@@ -5091,26 +5235,32 @@ class RpcServer:
         return kept, skipped
 
     async def _notify_flush_incomplete(
-        self, client: ClientConnection | None, waiting_sessions: int
+        self,
+        client: ClientConnection | None,
+        waiting_sessions: int,
+        *,
+        unknown_scope_sessions: int = 0,
+        uninspected_waiting: bool = False,
     ) -> None:
-        if client is None or waiting_sessions <= 0:
+        if client is None or (waiting_sessions <= 0 and not uninspected_waiting):
             return
         window_seconds = max(1, round(self._commit_coalescer.max_seconds))
+        payload: dict[str, int | bool] = {
+            "waiting_sessions": max(0, waiting_sessions),
+            "window_seconds": window_seconds,
+        }
+        if unknown_scope_sessions > 0 and waiting_sessions > 0:
+            payload["unknown_scope_sessions"] = min(unknown_scope_sessions, waiting_sessions)
+        if uninspected_waiting:
+            payload["uninspected_waiting"] = True
         with suppress(TimeoutError):
             async with asyncio.timeout(0.05):
-                await client.send_notification(
-                    "flush_incomplete",
-                    {
-                        "waiting_sessions": waiting_sessions,
-                        "window_seconds": window_seconds,
-                    },
-                )
+                await client.send_notification("flush_incomplete", payload)
 
     async def _flush_coalesced(
         self,
         *,
         paths: Sequence[SourcePath] | None = None,
-        source: str | None = None,
         timeout: float,
         allow_during_shutdown: bool = False,
         include_unindexed: bool = True,
@@ -5127,15 +5277,15 @@ class RpcServer:
 
         if timeout <= 0 or (not allow_during_shutdown and self._shutdown_event.is_set()):
             return self._pending_writes_waiting_count(
-                paths=paths, source=source, include_unindexed=include_unindexed
+                paths=paths, include_unindexed=include_unindexed
             )
         if is_paused(self._load_runtime_config()):
             return self._pending_writes_waiting_count(
-                paths=paths, source=source, include_unindexed=include_unindexed
+                paths=paths, include_unindexed=include_unindexed
             )
 
         being_saved, to_flush = self._collect_pending_write_stages(
-            paths=paths, source=source, include_unindexed=include_unindexed
+            paths=paths, include_unindexed=include_unindexed
         )
         skipped_unindexed: frozenset[SourcePath] = frozenset()
         if not include_unindexed and to_flush:
@@ -5150,7 +5300,6 @@ class RpcServer:
             if remaining <= 0:
                 return self._pending_writes_waiting_count(
                     paths=paths,
-                    source=source,
                     include_unindexed=include_unindexed,
                     exclude=skipped_unindexed,
                 )
@@ -5168,7 +5317,6 @@ class RpcServer:
                 task.add_done_callback(self._consume_refresh_result)
                 return self._pending_writes_waiting_count(
                     paths=paths,
-                    source=source,
                     include_unindexed=include_unindexed,
                     exclude=skipped_unindexed,
                 )
@@ -5218,7 +5366,6 @@ class RpcServer:
 
         return self._pending_writes_waiting_count(
             paths=paths,
-            source=source,
             include_unindexed=include_unindexed,
             exclude=skipped_unindexed,
         )
@@ -5369,6 +5516,8 @@ class RpcServer:
                 )
                 if not selected:
                     if not self._raw_scheduler.last_has_more_due:
+                        if not self._raw_claims:
+                            self._observed_write_dropped = False
                         token_after = self._database.snapshot_token()
                         if token_after is not None and epoch == self._database_epoch:
                             self._empty_raw_schedule = (
@@ -5692,12 +5841,13 @@ class RpcServer:
                         lambda lease: resolve_session_header_on(lease, str(params["session"]))
                     )
                     live_flush_paths = [SourcePath(header.source, header.source_path)]
-            elif isinstance(project, str) and project:
-                live_flush_paths = await self._resolve_project_coalesced_paths(
-                    project,
+            elif project or source:
+                live_scope = await self._resolve_reader_scope(
+                    project=project or None,
                     source=source,
                     include_unindexed=False,
                 )
+                live_flush_paths = live_scope.paths
             budget = SERVER_READ_BUDGET.get()
             flush_timeout = (
                 min(
@@ -5709,7 +5859,6 @@ class RpcServer:
             )
             waiting_after_flush = await self._flush_coalesced(
                 paths=live_flush_paths,
-                source=source if live_flush_paths is None else None,
                 timeout=flush_timeout,
                 include_unindexed=False,
             )
@@ -7213,25 +7362,29 @@ class RpcServer:
                     settled_noticed.add(item.source_path)
         wake_needed = not coalesce
         captured_set = set(captured)
+        sig_by_path = {
+            SourcePath(item.source, item.source_path): (
+                item.signature.mtime_ns,
+                item.signature.size,
+            )
+            for item in batch.files
+        }
         if coalesce:
-            sig_by_path = {
-                SourcePath(item.source, item.source_path): (
-                    item.signature.mtime_ns,
-                    item.signature.size,
-                )
-                for item in batch.files
-            }
             for sp in pending_paths:
                 if sp in captured_set and self._coalesce_mark(
                     sp, config=config, fingerprint=sig_by_path.get(sp)
                 ):
                     continue
-                self._record_observed_pending(sp, captured=sp in captured_set)
+                self._record_observed_pending(
+                    sp, captured=sp in captured_set, file_mtime_ns=sig_by_path[sp][0]
+                )
                 wake_needed = True
         elif settled_noticed:
             for sp in pending_paths:
                 if sp.path in settled_noticed:
-                    self._record_observed_pending(sp, captured=sp in captured_set)
+                    self._record_observed_pending(
+                        sp, captured=sp in captured_set, file_mtime_ns=sig_by_path[sp][0]
+                    )
         if wake_needed:
             self._raw_wakeup.set()
         return changed, failures, refusals
@@ -7983,7 +8136,9 @@ class RpcServer:
                             immediate=sp.path in resumed,
                         ):
                             continue
-                        self._record_observed_pending(sp, captured=sp in captured_set)
+                        self._record_observed_pending(
+                            sp, captured=sp in captured_set, file_mtime_ns=sig_by_path[sp][0]
+                        )
                         wake_needed = True
                     if wake_needed:
                         self._empty_raw_schedule = None

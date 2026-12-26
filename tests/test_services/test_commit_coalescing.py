@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -1553,5 +1554,320 @@ def test_live_never_first_indexes_unindexed_transcript(lane: Lane) -> None:
             None,
         )
         assert any("unindexed_queued_needle_904" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())
+
+
+def test_search_project_scope_finds_older_session_behind_100_other_projects(
+    lane: Lane, tmp_path: Path
+) -> None:
+    """100 newer other-project sessions do not hide an older waiting session of project P."""
+    now = _inject_clock(lane)
+    alpha_repo = tmp_path / "repo-alpha"
+    (alpha_repo / ".git").mkdir(parents=True)
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(alpha_repo)),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        await lane.server._index_sessions_now(
+            (SourcePath("claude_code", str(lane.unwatched)),),
+            allow_stored_read=True,
+        )
+        # Write and hold P's session first at t=100.
+        lane.append(lane.unwatched, "alpha_behind_100_needle_901", uuid="alpha-behind-100")
+        now[0] = 100.0
+        await _observe_coalesced(lane, lane.unwatched)
+
+        # Register 100 other-project sessions written AFTER P (t=101..200).
+        other_paths: list[SourcePath] = []
+        for idx in range(100):
+            sp = SourcePath("claude_code", str(tmp_path / f"other-{idx}.jsonl"))
+            other_paths.append(sp)
+            now[0] = 101.0 + idx
+            key = source_key(sp.source, sp.path)
+            assert lane.server._commit_coalescer.mark(key, fingerprint=(idx, 1))
+            lane.server._commit_coalesced_paths[key] = sp
+
+        def insert_other_catalog(conn) -> None:
+            conn.executemany(
+                "INSERT INTO sessions (id, source, source_path, source_session_id) "
+                "VALUES (?, 'claude_code', ?, ?)",
+                [
+                    (f"other-sess-{idx}", sp.path, f"other-sess-{idx}")
+                    for idx, sp in enumerate(other_paths)
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO session_state (session_id, git_repo, file_mtime, file_size) "
+                "VALUES (?, ?, 0.0, 0)",
+                [(f"other-sess-{idx}", f"repo-other-{idx}") for idx in range(len(other_paths))],
+            )
+
+        await lane.server._writer_call(
+            lambda: lane.server._database.call("test:insert_others", insert_other_catalog),
+            "insert other projects",
+            affects_enrichment=False,
+        )
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {
+                "query": "alpha_behind_100_needle_901",
+                "project": "repo-alpha",
+                "mode": "keyword",
+            },
+            client.as_connection(),
+        )
+        assert any("alpha_behind_100_needle_901" in str(hit) for hit in hits)
+        assert client.notifications == []
+        # All 100 other-project sessions stay held in the coalescer.
+        assert len(lane.server._commit_coalesced_paths) == 100
+
+    asyncio.run(scenario())
+
+
+def test_search_source_scope_finds_older_session_behind_100_other_source(
+    lane: Lane, tmp_path: Path
+) -> None:
+    """100 newer sessions of another source do not hide an older waiting session of --source."""
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        # Write and hold a claude_code session first at t=100.
+        lane.append(lane.unwatched, "claude_behind_100_codex_902", uuid="claude-behind-100")
+        now[0] = 100.0
+        await _observe_coalesced(lane, lane.unwatched)
+
+        # Hold 100 newer codex sessions written AFTER claude_code (t=101..200).
+        for idx in range(100):
+            sp = SourcePath("codex", str(tmp_path / f"codex-{idx}.jsonl"))
+            now[0] = 101.0 + idx
+            key = source_key(sp.source, sp.path)
+            assert lane.server._commit_coalescer.mark(key, fingerprint=(idx, 1))
+            lane.server._commit_coalesced_paths[key] = sp
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {
+                "query": "claude_behind_100_codex_902",
+                "source": "claude_code",
+                "mode": "keyword",
+            },
+            client.as_connection(),
+        )
+        assert any("claude_behind_100_codex_902" in str(hit) for hit in hits)
+        assert client.notifications == []
+        assert len(lane.server._commit_coalesced_paths) == 100
+
+    asyncio.run(scenario())
+
+
+def _store_other_sessions(lane: Lane, outside: list[SourcePath]) -> None:
+    """Catalog `outside` as already-indexed sessions of another project."""
+    rows = "(SELECT unnest(?::VARCHAR[]) AS source, unnest(?::VARCHAR[]) AS path)"
+    values = [[sp.source for sp in outside], [sp.path for sp in outside]]
+
+    def insert(conn) -> None:
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path, source_session_id) "
+            f"SELECT path, source, path, path FROM {rows}",
+            values,
+        )
+        conn.execute(
+            "INSERT INTO session_state (session_id, git_repo, file_mtime, file_size) "
+            f"SELECT path, 'repo-other', 0.0, 0 FROM {rows}",
+            values,
+        )
+
+    lane.server._database.call("test:insert_others", insert)
+
+
+def _use_project(lane: Lane, directory: Path) -> None:
+    """Make the unwatched session belong to the repository at `directory`."""
+    (directory / ".git").mkdir(parents=True)
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(directory)),
+        encoding="utf-8",
+    )
+
+
+SCOPES = pytest.mark.parametrize(
+    ("scope", "other_source"),
+    [({"project": "repo-alpha"}, "claude_code"), ({"source": "claude_code"}, "codex")],
+    ids=["project", "source"],
+)
+WAITING_OTHERS = pytest.mark.parametrize("others", [100, 300, 4095])
+
+
+async def _search_scope(
+    lane: Lane, query: str, scope: dict[str, str]
+) -> tuple[bool, list[tuple[str, dict]]]:
+    client = _RecordingClient()
+    hits = await lane.server._handle_search(
+        {"query": query, "mode": "keyword", **scope}, client.as_connection()
+    )
+    return any(query in str(hit) for hit in hits), client.notifications
+
+
+@SCOPES
+@WAITING_OTHERS
+@pytest.mark.parametrize("captured", [True, False], ids=["stored", "never-stored"])
+def test_scoped_search_finds_its_observed_session_behind_newer_ones(
+    lane: Lane,
+    tmp_path: Path,
+    scope: dict[str, str],
+    other_source: str,
+    others: int,
+    captured: bool,
+) -> None:
+    """Newer observed sessions outside the scope neither hide nor replace the one inside it."""
+    _use_project(lane, tmp_path / "repo-alpha")
+    target = SourcePath("claude_code", str(lane.unwatched.resolve()))
+    outside = [SourcePath(other_source, str(tmp_path / f"o-{idx}.jsonl")) for idx in range(others)]
+
+    async def scenario() -> None:
+        await lane.server._index_sessions_now((target,), allow_stored_read=True)
+        _store_other_sessions(lane, outside)
+        lane.append(lane.unwatched, "observed_behind_needle", uuid="observed-behind")
+        now_ns = time.time_ns()
+        for sp in (target, *outside):
+            lane.server._record_observed_pending(sp, captured=captured, file_mtime_ns=now_ns)
+
+        assert await _search_scope(lane, "observed_behind_needle", scope) == (True, [])
+        # Sessions outside the scope keep waiting for their own turn.
+        waiting = (
+            lane.server._observed_captured_pending
+            if captured
+            else lane.server._observed_unindexed_pending
+        )
+        assert len(waiting) == others
+
+    asyncio.run(scenario())
+
+
+@SCOPES
+@WAITING_OTHERS
+def test_scoped_search_finds_its_noticed_session_behind_newer_ones(
+    lane: Lane, tmp_path: Path, scope: dict[str, str], other_source: str, others: int
+) -> None:
+    """Newer noticed writes outside the scope neither hide nor replace the one inside it."""
+    _use_project(lane, tmp_path / "repo-alpha")
+    target = SourcePath("claude_code", str(lane.unwatched.resolve()))
+    directory = (
+        lane.unwatched.parent if other_source == "claude_code" else tmp_path / ".codex/sessions"
+    )
+    outside = [
+        SourcePath(other_source, str(directory.resolve() / f"o-{idx}.jsonl"))
+        for idx in range(others)
+    ]
+
+    async def scenario() -> None:
+        await lane.server._index_sessions_now((target,), allow_stored_read=True)
+        _store_other_sessions(lane, outside)
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        lane.append(lane.unwatched, "noticed_behind_needle", uuid="noticed-behind")
+        for idx, sp in enumerate((target, *outside)):
+            runtime.queue.mark_canonical(sp.path, now=float(idx))
+
+        assert await _search_scope(lane, "noticed_behind_needle", scope) == (True, [])
+
+    asyncio.run(scenario())
+
+
+@SCOPES
+@pytest.mark.parametrize(
+    ("age_seconds", "expected"), [(0, True), (172_800, False)], ids=["recent", "old"]
+)
+def test_scoped_search_reports_only_recent_writes_it_could_not_place(
+    lane: Lane,
+    tmp_path: Path,
+    scope: dict[str, str],
+    other_source: str,
+    age_seconds: int,
+    expected: bool,
+) -> None:
+    """A never-stored noticed file behind the cut is reported when it was just written."""
+    unplaced = _seed_old_transcripts(lane.unwatched.parent, 1, age_seconds=age_seconds)[0]
+    stored = [
+        SourcePath(other_source, str(lane.unwatched.parent.resolve() / f"o-{idx}.jsonl"))
+        for idx in range(300)
+    ]
+
+    async def scenario() -> None:
+        _store_other_sessions(lane, stored)
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        runtime.queue.mark_canonical(str(unplaced.resolve()), now=0.0)
+        for idx, sp in enumerate(stored, start=1):
+            runtime.queue.mark_canonical(sp.path, now=float(idx))
+
+        _found, notes = await _search_scope(lane, "no_such_needle", scope)
+        reported = any(payload.get("uninspected_waiting") is True for _method, payload in notes)
+        assert reported is expected
+
+    asyncio.run(scenario())
+
+
+@SCOPES
+@pytest.mark.parametrize(
+    ("age_seconds", "expected"), [(0, True), (172_800, False)], ids=["recent", "old"]
+)
+def test_scoped_search_reports_recent_writes_dropped_from_the_full_waiting_set(
+    lane: Lane,
+    tmp_path: Path,
+    scope: dict[str, str],
+    other_source: str,
+    age_seconds: int,
+    expected: bool,
+) -> None:
+    from recall.services.reconciler import NOTIFICATION_LIMIT
+
+    outside = [
+        SourcePath(other_source, str(tmp_path / f"o-{idx}.jsonl"))
+        for idx in range(NOTIFICATION_LIMIT)
+    ]
+    dropped = SourcePath("claude_code", str(lane.unwatched.resolve()))
+
+    async def scenario() -> None:
+        _store_other_sessions(lane, outside)
+        mtime_ns = time.time_ns() - age_seconds * 10**9
+        for sp in (dropped, *outside):
+            lane.server._record_observed_pending(sp, captured=True, file_mtime_ns=mtime_ns)
+
+        _found, notes = await _search_scope(lane, "no_such_needle", scope)
+        reported = any(payload.get("uninspected_waiting") is True for _method, payload in notes)
+        assert reported is expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", [{}, {"project": "repo-alpha"}, {"source": "claude_code"}])
+def test_search_during_catch_up_of_old_files_prints_no_note(
+    lane: Lane, scope: dict[str, str]
+) -> None:
+    """Old files waiting their turn, and folders not yet walked, are not recent writes."""
+    old_paths = _seed_old_transcripts(lane.watched.parent, 300)
+
+    async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        runtime.topology.mark()
+        # One recent write makes every search look at what is waiting.
+        await lane.server._index_sessions_now(
+            (SourcePath("claude_code", str(lane.watched)),), allow_stored_read=True
+        )
+        lane.append(lane.watched, "recent_beside_backlog", uuid="recent-beside-backlog")
+        runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+        for start in range(0, len(old_paths), 100):
+            await lane.server._observe_known_sources(
+                lane.server._config,
+                tuple(SourcePath("claude_code", str(p)) for p in old_paths[start : start + 100]),
+                epoch=lane.server._database_epoch,
+            )
+        _found, notes = await _search_scope(lane, "no_such_needle", scope)
+        assert [method for method, _payload in notes if method == "flush_incomplete"] == []
 
     asyncio.run(scenario())
