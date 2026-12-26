@@ -19,7 +19,7 @@ dependencies = [
   "psutil>=7.2",
   "typer>=0.27.2",
   "click>=8.0",  # we import click.core.ParameterSource directly in cli/contract.py; typer 0.26 dropped its hard click dep
-  "toon-format>=0.9.0b1",
+  "toon-format>=1.2.0",
   # Filesystem watcher (required for active-session watch mode per REQ-DAEMON-040)
   # Linux moved-in directory watches use watchdog 6's private inotify API.
   "watchdog>=6,<7",
