@@ -96,6 +96,7 @@ from recall.core.telemetry import (
     count,
     measured_async,
 )
+from recall.core.transcripts import transcript_file
 from recall.core.types import (
     SearchMode,
     Source,
@@ -416,7 +417,7 @@ class _RawReservation:
         assert source.signature is not None
         # A compressed file's physical size cannot bound its normalized rows.
         # Reserve the decoded ceiling before it enters either preparation slot.
-        from recall.core.transcripts import MAX_COMPRESSED_CAPTURE_BYTES, transcript_file
+        from recall.core.transcripts import MAX_COMPRESSED_CAPTURE_BYTES
 
         size = source.signature.size
         if source.source == "codex":
@@ -484,6 +485,28 @@ class _LiveResponse(Mapping[str, Any]):
         # The page, coverage and every nested value are frozen dataclasses,
         # tuples or scalars. Both the view and its wire bytes are immutable.
         return self
+
+
+def _is_gone(path: str) -> bool:
+    """Whether a transcript no longer exists; one that cannot be reached may still."""
+    try:
+        transcript_file(Path(path)).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class _SaveSelection:
+    """What a read does with the sessions that have a recent write."""
+
+    to_save: list[SourcePath]
+    # Sessions the catalog has stored before.
+    stored: frozenset[SourcePath]
+    # Sessions the read must not count as waiting.
+    uncounted: frozenset[SourcePath] = frozenset()
 
 
 class _DatabaseReplaced(RpcError):
@@ -3295,23 +3318,10 @@ class RpcServer:
                     raise
 
         if self._has_pending_writes():
-            flush_paths: list[SourcePath] | None = None
-            if session:
-                from recall.services.sessions import resolve_session_header_on
-
-                with suppress(ValueError):
-                    header = await self._run_readonly_on(
-                        lambda lease: resolve_session_header_on(lease, session)
-                    )
-                    flush_paths = [SourcePath(header.source, header.source_path)]
-            elif filters.project is not None:
-                flush_paths = await self._resolve_project_coalesced_paths(
-                    filters.project,
-                    source=source.value if source is not None else None,
-                )
-            waiting_after_flush = await self._flush_coalesced(
-                paths=flush_paths,
-                source=source.value if source is not None and flush_paths is None else None,
+            waiting_after_flush = await self._save_before_read(
+                session=session,
+                project=filters.project,
+                source=source.value if source is not None else None,
                 timeout=_COALESCE_READER_FLUSH_SECONDS,
             )
             await self._notify_flush_incomplete(client, waiting_after_flush)
@@ -3403,13 +3413,12 @@ class RpcServer:
                 timeout=self._config.live.fresh_timeout,
             )
         elif self._has_pending_writes():
-            with suppress(ValueError):
-                header = await self._run_readonly_on(selection.header_on)
-                waiting_after_flush = await self._flush_coalesced(
-                    paths=[SourcePath(header.source, header.source_path)],
-                    timeout=_COALESCE_READER_FLUSH_SECONDS,
-                )
-                await self._notify_flush_incomplete(client, waiting_after_flush)
+            waiting_after_flush = await self._save_before_read(
+                session=selection.params.session_id,
+                session_required=True,
+                timeout=_COALESCE_READER_FLUSH_SECONDS,
+            )
+            await self._notify_flush_incomplete(client, waiting_after_flush)
         return await self._run_readonly_snapshot_on(
             lambda lease: selection.read_on(
                 self._config, lease, departed_paths=refresh.departed_paths
@@ -4806,8 +4815,13 @@ class RpcServer:
             return True
         return False
 
-    def _record_observed_pending(self, path: SourcePath, *, captured: bool) -> None:
-        """Track a recently observed pending write that is not held in the coalescer."""
+    def _record_observed_pending(
+        self, path: SourcePath, *, captured: bool, observed_at: float | None = None
+    ) -> tuple[SourcePath, float]:
+        """Track a recent pending write that is not held in the coalescer.
+
+        `observed_at` puts one back that could not be saved, without making it newer.
+        """
         from recall.services.reconciler import NOTIFICATION_LIMIT
 
         key = source_key(path.source, path.path)
@@ -4817,7 +4831,43 @@ class RpcServer:
         if key not in target and len(target) >= NOTIFICATION_LIMIT:
             target.pop(next(iter(target)))
         target.pop(key, None)
-        target[key] = (path, time.monotonic())
+        newest_at = next(reversed(target.values()))[1] if target else 0.0
+        entry = (path, time.monotonic() if observed_at is None else observed_at)
+        target[key] = entry
+        if entry[1] < newest_at:
+            by_age = sorted(target.items(), key=lambda item: item[1][1])
+            target.clear()
+            target.update(by_age)
+        return entry
+
+    def _observed_pending(self, key: str) -> tuple[SourcePath, float] | None:
+        return self._observed_captured_pending.get(key) or self._observed_unindexed_pending.get(key)
+
+    def _forget_observed(self, key: str, entry: tuple[SourcePath, float]) -> None:
+        """Drop one observed write, unless a newer one has replaced it."""
+        for pending in (self._observed_captured_pending, self._observed_unindexed_pending):
+            if pending.get(key) is entry:
+                del pending[key]
+
+    def _forget_aged_writes(self) -> None:
+        """Leave writes that are no longer recent to the catalog's own backlog."""
+        recent_since = time.monotonic() - self._config.daemon.live_idle_threshold
+        for pending in (self._observed_captured_pending, self._observed_unindexed_pending):
+            while pending:
+                key, (_, observed_at) = next(iter(pending.items()))
+                if observed_at >= recent_since:
+                    break
+                del pending[key]
+
+    def _release_unclaimed_holds(self) -> None:
+        """Stop holding due sessions that the scheduler does not offer, such as deleted ones.
+
+        A due hold wakes the raw loop until a turn claims it.
+        """
+        for key, path in tuple(self._commit_coalesced_paths.items()):
+            if self._commit_coalescer.ready(key):
+                self._coalesce_consume(key)
+                self._record_observed_pending(path, captured=True)
 
     def _coalesce_consume(self, key: str) -> None:
         self._commit_coalescer.consume(key)
@@ -4833,7 +4883,8 @@ class RpcServer:
         self._coalesce_scheduled_at = None
 
     def _has_pending_writes(self, *, include_unindexed: bool = True) -> bool:
-        """O(1) check for any recent write across noticed, observed, held, or saving stages."""
+        """Cheap check for any recent write across noticed, observed, held, or saving stages."""
+        self._forget_aged_writes()
         if (
             self._commit_coalesced_paths
             or self._flushing_coalesced
@@ -5055,40 +5106,49 @@ class RpcServer:
         return await self._run_readonly_on(_query)
 
     async def _filter_captured_paths(
-        self, candidates: Sequence[SourcePath]
-    ) -> tuple[list[SourcePath], frozenset[SourcePath]]:
-        """Partition `candidates` into (already_captured, never_stored) via one catalog check."""
-        known_captured: set[SourcePath] = set()
-        to_check: list[SourcePath] = []
-        for sp in candidates:
-            key = source_key(sp.source, sp.path)
-            if key in self._commit_coalesced_paths or key in self._observed_captured_pending:
-                known_captured.add(sp)
-            else:
-                to_check.append(sp)
-        if not to_check:
-            return list(candidates), frozenset()
+        self, candidates: Sequence[SourcePath], *, include_unindexed: bool
+    ) -> _SaveSelection:
+        """Decide with one catalog lookup which candidates a read saves now.
 
-        keys = tuple((sp.source, sp.path) for sp in to_check)
+        A session whose last save failed is not saved before its retry time comes,
+        so frequent reads cannot repeat a failing parse; it stays pending. One whose
+        file is gone by then has no line left to wait for.
+        """
+        unheld = [
+            sp
+            for sp in candidates
+            if source_key(sp.source, sp.path) not in self._commit_coalesced_paths
+        ]
+        if not unheld:
+            return _SaveSelection(list(candidates), stored=frozenset(candidates))
+        keys = tuple((sp.source, sp.path) for sp in unheld)
 
-        def _query(lease: DbLease) -> set[SourcePath]:
-            from recall.db.source_files import SourceCatalog
-
+        def _query(lease: DbLease) -> tuple[set[SourcePath], set[SourcePath], set[SourcePath]]:
             progress = lease.call(
                 "coalesce:captured_check",
                 lambda conn: SourceCatalog(conn, clock=time.time).progress(keys),
             )
-            return {
-                SourcePath(src, path)
-                for (src, path), item in progress.items()
-                if item.committed_generation > 0
-            }
+            now = time.time()
+            never_stored: set[SourcePath] = set()
+            backing_off: set[SourcePath] = set()
+            gone: set[SourcePath] = set()
+            for sp in unheld:
+                item = progress.get((sp.source, sp.path))
+                if item is None or item.committed_generation == 0:
+                    never_stored.add(sp)
+                if item is not None and item.next_retry_at > now:
+                    (gone if _is_gone(sp.path) else backing_off).add(sp)
+            return never_stored, backing_off, gone
 
-        stored = await self._run_readonly_on(_query)
-        allowed = known_captured | stored
-        kept = [sp for sp in candidates if sp in allowed]
-        skipped = frozenset(sp for sp in candidates if sp not in allowed)
-        return kept, skipped
+        never_stored, backing_off, gone = await self._run_readonly_on(_query)
+        for sp in gone:
+            self._coalesce_consume(source_key(sp.source, sp.path))
+        uncounted = gone if include_unindexed else gone | never_stored
+        return _SaveSelection(
+            [sp for sp in candidates if sp not in uncounted and sp not in backing_off],
+            stored=frozenset(sp for sp in candidates if sp not in never_stored),
+            uncounted=frozenset(uncounted),
+        )
 
     async def _notify_flush_incomplete(
         self, client: ClientConnection | None, waiting_sessions: int
@@ -5106,6 +5166,62 @@ class RpcServer:
                     },
                 )
 
+    async def _save_before_read(
+        self,
+        *,
+        session: str | None = None,
+        session_required: bool = False,
+        project: str | None = None,
+        source: str | None = None,
+        timeout: float,
+        include_unindexed: bool = True,
+    ) -> int:
+        """Save recent writes in a read's scope; return how many of its sessions still wait.
+
+        Finding the scope and saving share `timeout`. Neither decides whether the
+        read is answered: only a fatal database error is raised (REQ-RESIL-011).
+        A session no lookup knows widens the scope to every recent write, one of
+        which may be its first, unless `session_required`.
+        """
+        deadline = time.monotonic() + timeout
+        paths: list[SourcePath] | None = None
+        try:
+            async with asyncio.timeout(timeout):
+                if session:
+                    from recall.services.sessions import resolve_session_header_on
+
+                    try:
+                        header = await self._run_readonly_on(
+                            lambda lease: resolve_session_header_on(lease, session)
+                        )
+                    except ValueError:
+                        if session_required:
+                            return 0
+                    else:
+                        paths = [SourcePath(header.source, header.source_path)]
+                elif project:
+                    paths = await self._resolve_project_coalesced_paths(
+                        project, source=source, include_unindexed=include_unindexed
+                    )
+        except Exception as err:
+            self._report_unsaved(err, "looking up which sessions to save")
+            waiting = self._pending_writes_waiting_count(
+                source=source, include_unindexed=include_unindexed
+            )
+            return min(waiting, 1) if session else waiting
+        return await self._flush_coalesced(
+            paths=paths,
+            source=source if paths is None else None,
+            timeout=deadline - time.monotonic(),
+            include_unindexed=include_unindexed,
+        )
+
+    def _report_unsaved(self, err: Exception, operation: str) -> None:
+        """Log why a read goes on without some lines; raise `err` if the database is dead."""
+        if self._stop_on_fatal_db(err, "save before read"):
+            raise err
+        logger.warning("read continues without the newest lines: %s failed: %r", operation, err)
+
     async def _flush_coalesced(
         self,
         *,
@@ -5118,7 +5234,8 @@ class RpcServer:
         """Save recent pending writes for matching sessions within `timeout`.
 
         Covers noticed, observed, held, and in-flight writes under one shared
-        budget and returns the number of matching sessions still waiting.
+        budget and returns the number of matching sessions still waiting. A session
+        that cannot be saved stays pending and does not keep the others from being tried.
         When `include_unindexed` is False (e.g. `live`), transcripts the catalog
         has never stored are never indexed or counted.
         """
@@ -5134,15 +5251,19 @@ class RpcServer:
                 paths=paths, source=source, include_unindexed=include_unindexed
             )
 
+        deadline = time.monotonic() + timeout
         being_saved, to_flush = self._collect_pending_write_stages(
             paths=paths, source=source, include_unindexed=include_unindexed
         )
-        skipped_unindexed: frozenset[SourcePath] = frozenset()
-        if not include_unindexed and to_flush:
-            to_flush, skipped_unindexed = await self._filter_captured_paths(to_flush[:READY_LIMIT])
-        if not being_saved and not to_flush:
-            return 0
-        deadline = time.monotonic() + timeout
+        selection = _SaveSelection([], stored=frozenset())
+        if to_flush:
+            try:
+                async with asyncio.timeout(timeout):
+                    selection = await self._filter_captured_paths(
+                        to_flush[:READY_LIMIT], include_unindexed=include_unindexed
+                    )
+            except Exception as err:
+                self._report_unsaved(err, "looking up which sessions are stored")
 
         # First await any matching paths already being saved (in-flight flush or raw turn).
         if being_saved:
@@ -5152,7 +5273,7 @@ class RpcServer:
                     paths=paths,
                     source=source,
                     include_unindexed=include_unindexed,
-                    exclude=skipped_unindexed,
+                    exclude=selection.uncounted,
                 )
             wait_batch = tuple(dict.fromkeys(being_saved))[:READY_LIMIT]
             task = self._jobs.spawn(
@@ -5170,40 +5291,46 @@ class RpcServer:
                     paths=paths,
                     source=source,
                     include_unindexed=include_unindexed,
-                    exclude=skipped_unindexed,
+                    exclude=selection.uncounted,
                 )
             except asyncio.CancelledError:
                 task.add_done_callback(self._consume_refresh_result)
                 raise
+            except Exception as err:
+                self._report_unsaved(err, "waiting for sessions being saved")
 
         # Save remaining noticed, observed, and held paths one at a time, most recently
         # written first (or in requested project/session order), so budget expiry commits
         # the highest-priority sessions and leaves the rest untouched.
-        for path in to_flush[:READY_LIMIT]:
+        for path in selection.to_save:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 logger.debug("reader flush budget exhausted with paths still waiting")
                 break
             key = source_key(path.source, path.path)
-            is_captured = (
-                key in self._commit_coalesced_paths
-                or key in self._observed_captured_pending
-                or not include_unindexed
-            )
+            is_captured = path in selection.stored
+            # Off hold but still pending: a claimed turn, or this save, ends that.
             self._commit_coalescer.flush((key,))
             self._commit_coalesced_paths.pop(key, None)
-            self._observed_captured_pending.pop(key, None)
-            self._observed_unindexed_pending.pop(key, None)
+            entry = self._observed_pending(key) or self._record_observed_pending(
+                path, captured=is_captured
+            )
             flushing_set = self._flushing_coalesced if is_captured else self._flushing_unindexed
             flushing_set.add(path)
 
             async def run_one(
-                target: SourcePath = path, bucket: set[SourcePath] = flushing_set
+                target: SourcePath = path,
+                bucket: set[SourcePath] = flushing_set,
+                key: str = key,
+                entry: tuple[SourcePath, float] = entry,
             ) -> frozenset[SourcePath]:
                 try:
-                    return await self._index_sessions_now((target,), allow_stored_read=True)
+                    departed = await self._index_sessions_now((target,), allow_stored_read=True)
                 finally:
                     bucket.discard(target)
+                # No turn claimed it: it was already stored, or there is nothing to store.
+                self._forget_observed(key, entry)
+                return departed
 
             task = self._jobs.spawn("async:flush_coalesced", run_one)
             try:
@@ -5215,12 +5342,14 @@ class RpcServer:
             except asyncio.CancelledError:
                 task.add_done_callback(self._consume_refresh_result)
                 raise
+            except Exception as err:
+                self._report_unsaved(err, f"saving {path.path}")
 
         return self._pending_writes_waiting_count(
             paths=paths,
             source=source,
             include_unindexed=include_unindexed,
-            exclude=skipped_unindexed,
+            exclude=selection.uncounted,
         )
 
     async def _flush_coalesced_on_shutdown(self) -> None:
@@ -5293,6 +5422,7 @@ class RpcServer:
         from recall.parsers import all_parsers
         from recall.services.coordinator import (
             RawCommitResult,
+            UnsettledSource,
             is_paused,
             prepare_raw_sources_on,
             raw_eligible_roots,
@@ -5369,6 +5499,7 @@ class RpcServer:
                 )
                 if not selected:
                     if not self._raw_scheduler.last_has_more_due:
+                        self._release_unclaimed_holds()
                         token_after = self._database.snapshot_token()
                         if token_after is not None and epoch == self._database_epoch:
                             self._empty_raw_schedule = (
@@ -5387,15 +5518,17 @@ class RpcServer:
                 key = source_key(item.source, item.source_path)
                 assert key not in self._raw_claims and len(self._raw_claims) < 2
                 wake_after_turn = self._raw_scheduler.last_has_more_due or bool(self._raw_claims)
+                path = SourcePath(item.source, item.source_path)
                 in_captured = (
                     key in self._commit_coalesced_paths or key in self._observed_captured_pending
                 )
                 in_unindexed = key in self._observed_unindexed_pending
+                observed = self._observed_pending(key)
                 self._coalesce_consume(key)
                 if in_captured:
-                    self._saving_captured_paths[key] = SourcePath(item.source, item.source_path)
+                    self._saving_captured_paths[key] = path
                 elif in_unindexed:
-                    self._saving_unindexed_paths[key] = SourcePath(item.source, item.source_path)
+                    self._saving_unindexed_paths[key] = path
                 self._raw_claims[key] = self._reserve_raw_preparation(
                     item, historical=not selected[0].is_active
                 )
@@ -5404,6 +5537,7 @@ class RpcServer:
                     if request.config is not None:
                         config = request.config
                     parsers[item.source] = request.parser
+            still_waiting = True
             try:
                 prepared = await self._await_shared_conn_work(
                     self._jobs.start(
@@ -5432,6 +5566,10 @@ class RpcServer:
                     ),
                 )
                 result = await self._await_run_completion(worker, scope, "raw commit")
+                still_waiting = any(
+                    isinstance(outcome, UnsettledSource) and outcome.error != "unsupported"
+                    for outcome in result.sources
+                )
                 if epoch == self._database_epoch:
                     for receipt in result.receipts:
                         window = self._fresh_receipts.get(receipt.path)
@@ -5450,6 +5588,19 @@ class RpcServer:
                 self._release_raw_preparation(reservation)
                 self._saving_captured_paths.pop(key, None)
                 self._saving_unindexed_paths.pop(key, None)
+                if (
+                    still_waiting
+                    and (in_captured or in_unindexed)
+                    and key not in self._commit_coalesced_paths
+                    and self._observed_pending(key) is None
+                ):
+                    # Readers count it while it is recent; the catalog says when it
+                    # is tried again.
+                    self._record_observed_pending(
+                        path,
+                        captured=in_captured,
+                        observed_at=observed[1] if observed is not None else None,
+                    )
                 if wake_after_turn or self._raw_claims or self._fresh_jobs:
                     self._raw_wakeup.set()
 
@@ -5683,21 +5834,6 @@ class RpcServer:
                 if timeout > 0:
                     refresh = await self._refresh_now(behind, timeout=timeout)
         elif self._has_pending_writes(include_unindexed=False):
-            live_flush_paths: list[SourcePath] | None = None
-            if params.get("session") is not None:
-                from recall.services.sessions import resolve_session_header_on
-
-                with suppress(ValueError):
-                    header = await self._run_readonly_on(
-                        lambda lease: resolve_session_header_on(lease, str(params["session"]))
-                    )
-                    live_flush_paths = [SourcePath(header.source, header.source_path)]
-            elif isinstance(project, str) and project:
-                live_flush_paths = await self._resolve_project_coalesced_paths(
-                    project,
-                    source=source,
-                    include_unindexed=False,
-                )
             budget = SERVER_READ_BUDGET.get()
             flush_timeout = (
                 min(
@@ -5707,9 +5843,10 @@ class RpcServer:
                 if budget is not None
                 else _COALESCE_READER_FLUSH_SECONDS
             )
-            waiting_after_flush = await self._flush_coalesced(
-                paths=live_flush_paths,
-                source=source if live_flush_paths is None else None,
+            waiting_after_flush = await self._save_before_read(
+                session=params.get("session"),
+                project=project if isinstance(project, str) else None,
+                source=source,
                 timeout=flush_timeout,
                 include_unindexed=False,
             )
