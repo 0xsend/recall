@@ -859,10 +859,6 @@ def test_fleet_local_host_refusal_text(
     assert structured.stderr_bytes == warning + note
     assert b"\x1b" not in structured.stderr_bytes
     expected = message.replace("\n", "; ").replace("\r", "; ")
-    if output_format == "toon" and origin == "edge\x1b[31m":
-        # The existing redirected TOON stream loses literal SGR through Click;
-        # JSON/JSONL preserve it. Keep this delta's structured output unchanged.
-        expected = prefix + "edge" + suffix
     decoded = (
         toon_decode(structured.stdout) if output_format == "toon" else json.loads(structured.stdout)
     )
