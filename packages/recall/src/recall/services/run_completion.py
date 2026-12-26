@@ -357,9 +357,7 @@ class CompletionAdmissionChanged(RuntimeError):
     """A new instruction invalidated tentative completion; do not replay it."""
 
 
-def _completion_admission(
-    lease: DbLease, data_dir: Path, *, cached_row: RepairRow | None = None
-) -> tuple[Admission, RepairRow]:
+def _completion_admission(lease: DbLease, data_dir: Path) -> tuple[Admission, RepairRow]:
     from recall.services.self_repair import (
         DaemonStartupRefused,
         admitted_recovery_files,
@@ -368,13 +366,9 @@ def _completion_admission(
 
     try:
         batch = admitted_recovery_files(data_dir)
-        row = (
-            cached_row
-            if cached_row is not None
-            else lease.call(
-                "completion:admission_state",
-                lambda conn: load_repair_row(conn, verify_schema=False),
-            )
+        row = lease.call(
+            "completion:admission_state",
+            lambda conn: load_repair_row(conn, verify_schema=False),
         )
         state = Admission(row.durable_phase, batch.classify(row), Refusal.ABSENT, row.budget)
         if decide(state, Event.PARTIAL) != Action.PARTIAL:
@@ -416,13 +410,12 @@ def record_completion_on(
         if isinstance(completion, PreparedCompletion)
         else nullcontext()
     )
-    has_barrier = barrier is not _no_barrier
     with lease.completing(permit) as release, scope as evidence, serialized_events():
         admission, repair_row = _completion_admission(lease, data_dir)
         commit_started = False
         try:
             with lease.transaction("run_completion") as transaction:
-                result, current_repair_row = _apply_completion_in(
+                result = _apply_completion_in(
                     transaction,
                     completion,
                     timestamp,
@@ -431,14 +424,9 @@ def record_completion_on(
                     evidence,
                     release,
                     repair_row=repair_row,
-                    has_barrier=has_barrier,
                 )
                 barrier("before_completion_commit")
-                current, _ = _completion_admission(
-                    lease,
-                    data_dir,
-                    cached_row=None if has_barrier else current_repair_row,
-                )
+                current, _ = _completion_admission(lease, data_dir)
                 if (
                     isinstance(result.completion, Qualified)
                     and decide(current, Event.SUCCESS) != Action.SUCCESS
@@ -470,11 +458,8 @@ def _apply_completion_in(
     release: CompletionRelease,
     *,
     repair_row: RepairRow,
-    has_barrier: bool,
-) -> tuple[_Finalized, RepairRow]:
+) -> _Finalized:
     """Apply within the caller's active outer transaction; never begin/commit."""
-    if has_barrier:
-        transaction.call("completion:singleton_seed", _ensure_runtime_state_row)
     barrier("after_completion_seed")
     if isinstance(request, PreparedCompletion):
         assert evidence is not None, "prepared completion requires admitted scope evidence"
@@ -519,44 +504,16 @@ def _apply_completion_in(
                 context.model,
             ]
         )
-    if not has_barrier and record.counts is not None:
-        counts = record.counts
-        assignments.extend(
-            [
-                "last_index_total = ?",
-                "last_index_indexed = ?",
-                "last_index_skipped = ?",
-                "last_index_failed = ?",
-                "last_index_changed = ?",
-                "last_index_total_seconds = ?",
-            ]
-        )
-        values.extend(
-            [
-                counts.total,
-                counts.indexed,
-                counts.skipped,
-                counts.failed,
-                counts.changed,
-                counts.total_seconds,
-            ]
-        )
     history_sql = "UPDATE runtime_state SET " + ", ".join(assignments) + " WHERE singleton = TRUE"
-    if has_barrier:
-        transaction.call(
-            "completion:history",
-            lambda conn: conn.execute(history_sql, values).fetchone(),
-        )
-    else:
 
-        def update_history(conn: duckdb.DuckDBPyConnection) -> None:
-            if execute_count(conn, history_sql, values) == 0:
-                _ensure_runtime_state_row(conn)
-                conn.execute(history_sql, values).fetchone()
+    def update_history(conn: duckdb.DuckDBPyConnection) -> None:
+        if execute_count(conn, history_sql, values) == 0:
+            _ensure_runtime_state_row(conn)
+            conn.execute(history_sql, values).fetchone()
 
-        transaction.call("completion:history", update_history)
+    transaction.call("completion:history", update_history)
     barrier("after_completion_history")
-    if has_barrier and record.counts is not None:
+    if record.counts is not None:
         counts = record.counts
         transaction.call(
             "completion:counts",
@@ -575,26 +532,15 @@ def _apply_completion_in(
             ).fetchone(),
         )
     barrier("after_completion_counts")
-    current_repair_row = repair_row
     if isinstance(completion, Qualified):
-        row = (
-            transaction.call(
-                "completion:repair_state",
-                lambda conn: load_repair_row(conn, verify_schema=False),
-            )
-            if has_barrier
-            else repair_row
-        )
-        assert row.phase in {"idle", "verified"}, "unfinished recovery cannot complete a run"
-        if not (row.success_since_attempt and row.success_since_failure):
+        assert repair_row.phase in {"idle", "verified"}, "unfinished recovery cannot complete a run"
+        if not (repair_row.success_since_attempt and repair_row.success_since_failure):
             released = RepairRow.model_validate(
-                row.model_dump() | {"success_since_attempt": True, "success_since_failure": True}
+                repair_row.model_dump()
+                | {"success_since_attempt": True, "success_since_failure": True}
             )
             transaction.call(
                 "completion:repair_flags", lambda conn: save_repair_row(conn, released)
             )
-            current_repair_row = released
-        else:
-            current_repair_row = row
     barrier("after_completion_flags")
-    return _Finalized(completion, memberships), current_repair_row
+    return _Finalized(completion, memberships)

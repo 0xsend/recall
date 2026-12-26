@@ -8,12 +8,9 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, fields
-from threading import Lock
 from types import MappingProxyType
 from typing import NamedTuple, cast
-from weakref import WeakKeyDictionary
 
 import duckdb
 
@@ -344,8 +341,6 @@ def observation_identity(signature: SourceSignature) -> tuple[object, ...]:
 
 
 _LAST_SERVICED_SEQ = "SELECT COALESCE(MAX(last_serviced_seq), 0) FROM source_files"
-_serviced_seq_lock = Lock()
-_serviced_seq_cache: WeakKeyDictionary[duckdb.DuckDBPyConnection, int] = WeakKeyDictionary()
 
 # Up to this many known sources are updated by key, one statement each. On a
 # 10,000-row catalog with four DuckDB threads one costs 0.9 ms of process CPU
@@ -570,21 +565,6 @@ class SourceCatalog:
             [json.dumps(records, separators=(",", ":"))],
         )
 
-    def _next_serviced_seq(self, *, floor: int = 0) -> int:
-        with _serviced_seq_lock:
-            try:
-                cached = _serviced_seq_cache.get(self._conn)
-            except TypeError:
-                cached = None
-        if cached is None:
-            row = self._conn.execute(_LAST_SERVICED_SEQ).fetchone()
-            cached = int(row[0]) if row is not None else 0
-        seq = max(cached, floor) + 1
-        with _serviced_seq_lock, suppress(TypeError):
-            current = _serviced_seq_cache.get(self._conn, 0)
-            _serviced_seq_cache[self._conn] = max(current, seq)
-        return seq
-
     def bind_session(self, source: str, source_path: str, session_id: str) -> None:
         """Attach the source to the session committed by an ingestion transaction."""
         key = source_key(source, source_path)
@@ -662,8 +642,7 @@ class SourceCatalog:
         key = source_key(source, source_path)
         row = self._conn.execute(
             """SELECT desired_generation, committed_generation, committed_offset, last_error,
-                      size, first_pending_at, normalization_checkpoint IS NOT NULL,
-                      last_serviced_seq
+                      size, first_pending_at, normalization_checkpoint IS NOT NULL
                FROM source_files WHERE source_key = ?""",
             [key],
         ).fetchone()
@@ -677,7 +656,6 @@ class SourceCatalog:
             size,
             first_pending_at,
             has_checkpoint,
-            row_serviced_seq,
         ) = row
         if not (
             desired_gen >= generation
@@ -691,7 +669,6 @@ class SourceCatalog:
             if desired_gen == generation and size == offset
             else (first_pending_at if first_pending_at is not None else self._clock())
         )
-        next_seq = self._next_serviced_seq(floor=int(row_serviced_seq or 0))
         count = execute_count(
             self._conn,
             """UPDATE source_files SET committed_generation = ?, committed_offset = ?,
@@ -699,7 +676,8 @@ class SourceCatalog:
                    retry_count = 0, next_retry_at = 0,
                    last_error = NULL, diagnostics = NULL,
                    content_epoch = content_epoch + ?,
-                   last_serviced_seq = ?,
+                   last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
+                                        FROM source_files),
                    first_pending_at = ?
                WHERE source_key = ?
             """,
@@ -709,7 +687,6 @@ class SourceCatalog:
                 prefix,
                 stored_checkpoint,
                 1 if semantic_rewrite else 0,
-                next_seq,
                 next_pending_at,
                 key,
             ],
@@ -727,22 +704,21 @@ class SourceCatalog:
         present: bool = False,
     ) -> None:
         """Record a retryable failure; `present` also clears absence for a source that exists."""
-        key = source_key(source, source_path)
         row = self._conn.execute(
-            "SELECT retry_count, last_serviced_seq FROM source_files WHERE source_key = ?",
-            [key],
+            "SELECT retry_count FROM source_files WHERE source_key = ?",
+            [source_key(source, source_path)],
         ).fetchone()
         if row is None:
             raise KeyError(source_path)
         retries = min(int(row[0]) + 1, 8)
         delay = min(300.0, float(2**retries))
-        next_seq = self._next_serviced_seq(floor=int(row[1] or 0))
         self._conn.execute(
             """UPDATE source_files SET retry_count = ?, next_retry_at = ?,
                    last_error = ?, diagnostics = ?,
                    first_pending_at = COALESCE(first_pending_at, ?),
                    missing = missing AND NOT ?,
-                   last_serviced_seq = ?
+                   last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
+                                        FROM source_files)
                WHERE source_key = ?""",
             [
                 retries,
@@ -751,8 +727,7 @@ class SourceCatalog:
                 json.dumps(diagnostics or {}),
                 self._clock(),
                 present,
-                next_seq,
-                key,
+                source_key(source, source_path),
             ],
         )
 
@@ -792,42 +767,28 @@ class SourceCatalog:
         this returns False.
         """
         key = source_key(source, source_path)
-        row = self._conn.execute(
-            """SELECT desired_generation, committed_generation, committed_offset, size,
-                      first_pending_at, last_serviced_seq
-               FROM source_files WHERE source_key = ?""",
-            [key],
-        ).fetchone()
-        if row is None:
-            raise KeyError(key)
-        desired_gen, committed_gen, committed_off, size, first_pending_at, row_serviced_seq = row
-        if desired_gen != expected_generation:
-            return False
-        next_pending_at = (
-            None
-            if desired_gen == committed_gen and committed_off == size
-            else (first_pending_at if first_pending_at is not None else self._clock())
-        )
-        next_seq = self._next_serviced_seq(floor=int(row_serviced_seq or 0))
         count = execute_count(
             self._conn,
-            """UPDATE source_files SET last_error = ?, diagnostics = ?,
+            f"""UPDATE source_files SET last_error = ?, diagnostics = ?,
                    retry_count = 0,
-                   first_pending_at = ?,
+                   first_pending_at = CASE WHEN {_CAUGHT_UP} THEN NULL
+                                           ELSE COALESCE(first_pending_at, ?) END,
                    next_retry_at = ?,
-                   last_serviced_seq = ?
-               WHERE source_key = ?""",
+                   last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
+                                        FROM source_files)
+               WHERE source_key = ? AND desired_generation = ?""",
             [
                 error,
                 json.dumps(diagnostics),
-                next_pending_at,
+                self._clock(),
                 PARKED_RETRY_AT,
-                next_seq,
                 key,
+                expected_generation,
             ],
         )
-        assert count == 1
-        return True
+        if count == 0 and self.get(source, source_path) is None:
+            raise KeyError(key)
+        return count > 0
 
     def force_reconcile(self, source: str, source_path: str) -> None:
         """Record an explicit full reparse as a new desired generation."""
