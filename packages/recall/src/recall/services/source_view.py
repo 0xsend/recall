@@ -432,25 +432,10 @@ def look_at(
             # Only a walk may give a transcript to another root.
             return Unexplained(f"transcript cataloged under another root: {path}", view)
     if isinstance(held, SourceHeld):
-        if not files:
-            plan = _LookPlan(scope, view.scans, tuple(missing_from_catalog))
-            held.set_plan(plan)
-            return Explained(view, scope, held, plan.missing_from_catalog)
-        plain_checks, sidecar_checks, mismatches = _build_file_checks(
-            view.parser, scope, held, listed
-        )
-        plan = _LookPlan(
-            scope,
-            view.scans,
-            tuple(missing_from_catalog),
-            plain_checks,
-            sidecar_checks,
-            mismatches,
-        )
+        plan = _LookPlan(scope, view.scans, tuple(missing_from_catalog))
         held.set_plan(plan)
-        due = list(plan.missing_from_catalog)
-        _run_file_checks(view.parser, held, plain_checks, sidecar_checks, mismatches, due)
-        return Explained(view, scope, held, tuple(due))
+        if not files:
+            return Explained(view, scope, held, plan.missing_from_catalog)
     due = list(missing_from_catalog)
     if files:
         for path in listed:
