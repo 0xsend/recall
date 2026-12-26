@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -1155,11 +1156,14 @@ def test_search_flushes_noticed_write_before_reading(lane: Lane) -> None:
 
 
 def test_search_flushes_observed_unheld_write_before_reading(lane: Lane) -> None:
-    """A write observed into source_files (not held in coalescer) is saved before search reads."""
+    """A recent write observed into source_files (not held in coalescer) is saved before search."""
     _inject_clock(lane)
     lane.append(lane.watched, "observed_stage_needle_772", uuid="observed-stage-1")
 
     async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
         await lane.server._observe_known_sources(
             lane.server._config,
             (SourcePath("claude_code", str(lane.watched)),),
@@ -1179,21 +1183,17 @@ def test_search_flushes_observed_unheld_write_before_reading(lane: Lane) -> None
 def test_search_waits_for_in_flight_raw_turn_before_reading(
     lane: Lane, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write already claimed by _serve_raw_turn is awaited before search reads."""
+    """A recent write already claimed by _serve_raw_turn is awaited before search reads."""
     import threading
 
     from recall.services import coordinator
 
-    _inject_clock(lane)
+    now = _inject_clock(lane)
     lane.append(lane.watched, "being_saved_stage_needle_773", uuid="being-saved-stage-1")
 
     async def scenario() -> None:
-        await lane.server._observe_known_sources(
-            lane.server._config,
-            (SourcePath("claude_code", str(lane.watched)),),
-            epoch=lane.server._database_epoch,
-            coalesce=False,
-        )
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 109.0
         entered_prepare = asyncio.Event()
         release_prepare = threading.Event()
         loop = asyncio.get_running_loop()
@@ -1208,7 +1208,7 @@ def test_search_waits_for_in_flight_raw_turn_before_reading(
 
         turn_task = asyncio.create_task(lane.server._serve_raw_turn())
         await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
-        assert lane.server._raw_claims
+        assert lane.server._saving_captured_paths
 
         search_task = asyncio.create_task(
             lane.server._handle_search(
@@ -1273,6 +1273,287 @@ def test_search_project_scope_flushes_noticed_matching_project_first(
         assert any("alpha_noticed_project_needle_88" in str(hit) for hit in hits)
         assert client.notifications == []
         assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.watched)))
+
+    asyncio.run(scenario())
+
+
+def _seed_old_transcripts(
+    directory: Path, count: int, *, age_seconds: float = 172_800.0
+) -> list[Path]:
+    """Create `count` valid Claude Code transcripts with mtime `age_seconds` in the past."""
+    import json
+    import os
+    import time
+
+    old_mtime = time.time() - age_seconds
+    paths: list[Path] = []
+    for idx in range(count):
+        sid = f"hist-session-{idx:04d}"
+        path = directory / f"{sid}.jsonl"
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": f"hist-u-{idx}",
+                "sessionId": sid,
+                "cwd": "/home/dev/project",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"role": "user", "content": f"historical transcript payload {idx}"},
+            }
+        )
+        path.write_text(line + "\n", encoding="utf-8")
+        os.utime(path, (old_mtime, old_mtime))
+        paths.append(path)
+    return paths
+
+
+def test_search_does_not_wait_or_warn_for_historical_backlog(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Historical catch-up pending or being saved must not stall search or emit flush_incomplete."""
+    import threading
+    import time
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 250)
+    targets = tuple(SourcePath("claude_code", str(p)) for p in old_paths)
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            targets,
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+
+        def paused_prepare(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_prepare.set)
+            assert release_prepare.wait(10.0)
+            return orig_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+        try:
+            assert not lane.server._has_pending_writes()
+
+            client = _RecordingClient()
+            t0 = time.monotonic()
+            await lane.server._handle_search(
+                {"query": "no_such_historical_needle_900", "mode": "keyword"},
+                client.as_connection(),
+            )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.8, f"search waited {elapsed:.3f}s on historical backlog"
+            assert client.notifications == []
+
+            project_client = _RecordingClient()
+            t1 = time.monotonic()
+            await lane.server._handle_search(
+                {"query": "no_such_historical_needle_900", "project": "project", "mode": "keyword"},
+                project_client.as_connection(),
+            )
+            elapsed_project = time.monotonic() - t1
+            assert elapsed_project < 0.8, (
+                f"--project search waited {elapsed_project:.3f}s on historical backlog"
+            )
+            assert project_client.notifications == []
+        finally:
+            release_prepare.set()
+            await turn_task
+
+    asyncio.run(scenario())
+
+
+def test_search_finds_one_fresh_line_amid_historical_backlog(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One fresh noticed line amid hundreds of old pending transcripts is found on first search."""
+    import threading
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 250)
+    targets = tuple(SourcePath("claude_code", str(p)) for p in old_paths)
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            targets,
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+        first_old_paused = False
+
+        def paused_prepare(sources, *args, **kwargs):
+            nonlocal first_old_paused
+            if not first_old_paused and any("hist-session-" in s.source_path for s in sources):
+                first_old_paused = True
+                loop.call_soon_threadsafe(entered_prepare.set)
+                assert release_prepare.wait(10.0)
+            return orig_prepare(sources, *args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+        try:
+            runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+            lane.server._watch_runtime = runtime
+            lane.append(lane.watched, "fresh_amid_history_needle_901", uuid="fresh-hist-1")
+            runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+
+            client = _RecordingClient()
+            hits = await lane.server._handle_search(
+                {"query": "fresh_amid_history_needle_901", "mode": "keyword"},
+                client.as_connection(),
+            )
+            assert any("fresh_amid_history_needle_901" in str(hit) for hit in hits)
+            assert client.notifications == []
+        finally:
+            release_prepare.set()
+            await turn_task
+
+    asyncio.run(scenario())
+
+
+def test_session_with_history_and_recent_write_counts_as_recent(lane: Lane) -> None:
+    """A session observed via inventory while also having a noticed write counts as recent."""
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 2)
+    target_path = old_paths[0]
+    other_old = old_paths[1]
+
+    async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        lane.append(target_path, "both_history_and_recent_needle_902", uuid="both-902")
+        runtime.queue.mark_canonical(str(target_path.resolve()), resumed=True)
+
+        # Inventory look observes both files and settles the noticed mark on target_path.
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            (
+                SourcePath("claude_code", str(target_path)),
+                SourcePath("claude_code", str(other_old)),
+            ),
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {"query": "both_history_and_recent_needle_902", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert any("both_history_and_recent_needle_902" in str(hit) for hit in hits)
+        assert client.notifications == []
+
+    asyncio.run(scenario())
+
+
+def test_noticed_resolution_is_bounded_on_large_arrival(lane: Lane) -> None:
+    """Even with 25,000 noticed arrivals, event-loop resolution stays bounded to READY_LIMIT."""
+    import time
+
+    from recall.services.reconciler import READY_LIMIT
+
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+    base = str(lane.watched.parent.resolve())
+    for idx in range(25_000):
+        runtime.discovered.mark_canonical(f"{base}/arrival-{idx:05d}.jsonl", now=float(idx))
+
+    t0 = time.monotonic()
+    resolved = lane.server._resolve_noticed_source_paths(limit=READY_LIMIT)
+    elapsed = time.monotonic() - t0
+    assert len(resolved) <= READY_LIMIT
+    assert elapsed < 0.5, f"bounded noticed resolution took {elapsed:.3f}s"
+    newest = SourcePath("claude_code", f"{base}/arrival-24999.jsonl")
+    assert newest in resolved
+
+
+def test_live_never_first_indexes_unindexed_transcript(lane: Lane) -> None:
+    """Neither plain `live` nor `live --fresh` indexes a transcript never stored; `search` may."""
+    import json
+
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+
+    discovered_path = lane.watched.parent / "brand-new-discovered.jsonl"
+    queued_path = lane.watched.parent / "brand-new-queued.jsonl"
+    for path, sid, needle in (
+        (discovered_path, "brand-new-discovered", "unindexed_discovered_needle_903"),
+        (queued_path, "brand-new-queued", "unindexed_queued_needle_904"),
+    ):
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": f"u-{sid}",
+                "sessionId": sid,
+                "cwd": "/home/dev/project",
+                "timestamp": "2026-12-26T00:00:00Z",
+                "message": {"role": "user", "content": f"fresh content {needle}"},
+            }
+        )
+        path.write_text(line + "\n", encoding="utf-8")
+
+    runtime.discovered.mark_canonical(str(discovered_path.resolve()), now=200.0)
+    runtime.queue.mark_canonical(str(queued_path.resolve()), now=201.0, resumed=True)
+
+    async def scenario() -> None:
+        client = _RecordingClient()
+        await lane.server._handle_live({"all": True}, client.as_connection())
+        assert client.notifications == []
+
+        # Neither unindexed transcript was first-indexed by plain `live`.
+        stored = await lane.server._run_readonly(
+            lambda conn: {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_path FROM sessions WHERE source_path IN (?, ?)",
+                    [str(discovered_path.resolve()), str(queued_path.resolve())],
+                ).fetchall()
+            }
+        )
+        assert stored == set()
+
+        # `live --fresh` also does not first-index them.
+        await lane.server._handle_live({"all": True, "fresh": True}, None)
+        stored_after_fresh = await lane.server._run_readonly(
+            lambda conn: {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_path FROM sessions WHERE source_path IN (?, ?)",
+                    [str(discovered_path.resolve()), str(queued_path.resolve())],
+                ).fetchall()
+            }
+        )
+        assert stored_after_fresh == set()
+
+        # `search` may index a freshly written transcript and find it on the first try.
+        hits = await lane.server._handle_search(
+            {"query": "unindexed_queued_needle_904", "mode": "keyword"},
+            None,
+        )
+        assert any("unindexed_queued_needle_904" in str(hit) for hit in hits)
 
     asyncio.run(scenario())
 
@@ -1383,170 +1664,193 @@ def test_search_source_scope_finds_older_session_behind_100_other_source(
     asyncio.run(scenario())
 
 
-def test_search_project_scope_notifies_when_pending_overflow_cuts_candidates(
-    lane: Lane, tmp_path: Path
+def _store_other_sessions(lane: Lane, outside: list[SourcePath]) -> None:
+    """Catalog `outside` as already-indexed sessions of another project."""
+    rows = "(SELECT unnest(?::VARCHAR[]) AS source, unnest(?::VARCHAR[]) AS path)"
+    values = [[sp.source for sp in outside], [sp.path for sp in outside]]
+
+    def insert(conn) -> None:
+        conn.execute(
+            "INSERT INTO sessions (id, source, source_path, source_session_id) "
+            f"SELECT path, source, path, path FROM {rows}",
+            values,
+        )
+        conn.execute(
+            "INSERT INTO session_state (session_id, git_repo, file_mtime, file_size) "
+            f"SELECT path, 'repo-other', 0.0, 0 FROM {rows}",
+            values,
+        )
+
+    lane.server._database.call("test:insert_others", insert)
+
+
+def _use_project(lane: Lane, directory: Path) -> None:
+    """Make the unwatched session belong to the repository at `directory`."""
+    (directory / ".git").mkdir(parents=True)
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(directory)),
+        encoding="utf-8",
+    )
+
+
+SCOPES = pytest.mark.parametrize(
+    ("scope", "other_source"),
+    [({"project": "repo-alpha"}, "claude_code"), ({"source": "claude_code"}, "codex")],
+    ids=["project", "source"],
+)
+WAITING_OTHERS = pytest.mark.parametrize("others", [100, 300, 4095])
+
+
+async def _search_scope(
+    lane: Lane, query: str, scope: dict[str, str]
+) -> tuple[bool, list[tuple[str, dict]]]:
+    client = _RecordingClient()
+    hits = await lane.server._handle_search(
+        {"query": query, "mode": "keyword", **scope}, client.as_connection()
+    )
+    return any(query in str(hit) for hit in hits), client.notifications
+
+
+@SCOPES
+@WAITING_OTHERS
+def test_scoped_search_finds_its_observed_session_behind_newer_ones(
+    lane: Lane, tmp_path: Path, scope: dict[str, str], other_source: str, others: int
 ) -> None:
-    """When _observed_pending_paths overflows NOTIFICATION_LIMIT, --project must not stay silent."""
-    from recall.services.reconciler import NOTIFICATION_LIMIT
+    """Newer observed sessions outside the scope neither hide nor replace the one inside it."""
+    _use_project(lane, tmp_path / "repo-alpha")
+    target = SourcePath("claude_code", str(lane.unwatched.resolve()))
+    outside = [SourcePath(other_source, str(tmp_path / f"o-{idx}.jsonl")) for idx in range(others)]
 
     async def scenario() -> None:
-        other_paths = [
-            SourcePath("claude_code", str(tmp_path / f"other-{idx}.jsonl"))
-            for idx in range(NOTIFICATION_LIMIT)
-        ]
+        await lane.server._index_sessions_now((target,), allow_stored_read=True)
+        _store_other_sessions(lane, outside)
+        lane.append(lane.unwatched, "observed_behind_needle", uuid="observed-behind")
+        now_ns = time.time_ns()
+        for sp in (target, *outside):
+            lane.server._record_observed_pending(sp, captured=True, file_mtime_ns=now_ns)
 
-        def insert_other_catalog(conn) -> None:
-            conn.executemany(
-                "INSERT INTO sessions (id, source, source_path, source_session_id) "
-                "VALUES (?, 'claude_code', ?, ?)",
-                [
-                    (f"ovf-sess-{idx}", sp.path, f"ovf-sess-{idx}")
-                    for idx, sp in enumerate(other_paths)
-                ],
-            )
-            conn.executemany(
-                "INSERT INTO session_state (session_id, git_repo, file_mtime, file_size) "
-                "VALUES (?, 'repo-other', 0.0, 0)",
-                [(f"ovf-sess-{idx}",) for idx in range(len(other_paths))],
-            )
-
-        await lane.server._writer_call(
-            lambda: lane.server._database.call("test:insert_ovf_others", insert_other_catalog),
-            "insert overflow other projects",
-            affects_enrichment=False,
-        )
-        for sp in other_paths:
-            lane.server._record_observed_pending(sp)
-        # One more session (belonging to project P) is dropped by NOTIFICATION_LIMIT.
-        lane.server._record_observed_pending(SourcePath("claude_code", str(lane.unwatched)))
-
-        client = _RecordingClient()
-        await lane.server._handle_search(
-            {
-                "query": "missing_after_overflow",
-                "project": "repo-alpha",
-                "mode": "keyword",
-            },
-            client.as_connection(),
-        )
-        flush_notes = [
-            payload for method, payload in client.notifications if method == "flush_incomplete"
-        ]
-        assert flush_notes, "scoped search must notify when pending writes were cut"
-        assert flush_notes[-1].get("uninspected_waiting") is True
+        assert await _search_scope(lane, "observed_behind_needle", scope) == (True, [])
+        # Sessions outside the scope keep waiting for their own turn.
+        assert len(lane.server._observed_captured_pending) == others
 
     asyncio.run(scenario())
 
 
-def test_search_source_scope_notifies_when_pending_overflow_cuts_candidates(
-    lane: Lane, tmp_path: Path
+@SCOPES
+@WAITING_OTHERS
+def test_scoped_search_finds_its_noticed_session_behind_newer_ones(
+    lane: Lane, tmp_path: Path, scope: dict[str, str], other_source: str, others: int
 ) -> None:
-    """When _observed_pending_paths overflows NOTIFICATION_LIMIT, --source must not stay silent."""
-    from recall.services.reconciler import NOTIFICATION_LIMIT
+    """Newer noticed writes outside the scope neither hide nor replace the one inside it."""
+    _use_project(lane, tmp_path / "repo-alpha")
+    target = SourcePath("claude_code", str(lane.unwatched.resolve()))
+    directory = (
+        lane.unwatched.parent if other_source == "claude_code" else tmp_path / ".codex/sessions"
+    )
+    outside = [
+        SourcePath(other_source, str(directory.resolve() / f"o-{idx}.jsonl"))
+        for idx in range(others)
+    ]
 
     async def scenario() -> None:
-        for idx in range(NOTIFICATION_LIMIT):
-            sp = SourcePath("claude_code", str(tmp_path / f"cc-{idx}.jsonl"))
-            lane.server._record_observed_pending(sp)
-        # A codex session is dropped by NOTIFICATION_LIMIT.
-        lane.server._record_observed_pending(SourcePath("codex", str(tmp_path / "dropped.jsonl")))
-
-        client = _RecordingClient()
-        await lane.server._handle_search(
-            {
-                "query": "missing_codex_after_overflow",
-                "source": "codex",
-                "mode": "keyword",
-            },
-            client.as_connection(),
-        )
-        flush_notes = [
-            payload for method, payload in client.notifications if method == "flush_incomplete"
-        ]
-        assert flush_notes, "source-scoped search must notify when pending writes were cut"
-        assert flush_notes[-1].get("uninspected_waiting") is True
-
-    asyncio.run(scenario())
-
-
-def test_search_scoped_notifies_when_noticed_queue_exceeds_notification_limit(
-    lane: Lane, tmp_path: Path
-) -> None:
-    """Noticed queue past NOTIFICATION_LIMIT is capped on the event loop and reports uninspected."""
-    from recall.services.reconciler import NOTIFICATION_LIMIT
-
-    async def scenario() -> None:
+        await lane.server._index_sessions_now((target,), allow_stored_read=True)
+        _store_other_sessions(lane, outside)
         runtime = build_live_watch_runtime(config=lane.server._config, source=None)
         lane.server._watch_runtime = runtime
-        base = lane.unwatched.parent
-        burst_paths = [
-            str((base / f"burst-{idx}.jsonl").resolve()) for idx in range(NOTIFICATION_LIMIT)
-        ]
+        lane.append(lane.unwatched, "noticed_behind_needle", uuid="noticed-behind")
+        for idx, sp in enumerate((target, *outside)):
+            runtime.queue.mark_canonical(sp.path, now=float(idx))
 
-        def insert_burst_catalog(conn) -> None:
-            conn.executemany(
-                "INSERT INTO sessions (id, source, source_path, source_session_id) "
-                "VALUES (?, 'claude_code', ?, ?)",
-                [
-                    (f"burst-sess-{idx}", path, f"burst-sess-{idx}")
-                    for idx, path in enumerate(burst_paths)
-                ],
-            )
-            conn.executemany(
-                "INSERT INTO session_state (session_id, git_repo, file_mtime, file_size) "
-                "VALUES (?, 'repo-other', 0.0, 0)",
-                [(f"burst-sess-{idx}",) for idx in range(len(burst_paths))],
-            )
-
-        await lane.server._writer_call(
-            lambda: lane.server._database.call("test:insert_burst_others", insert_burst_catalog),
-            "insert burst other projects",
-            affects_enrichment=False,
-        )
-        # Mark an older session first, then NOTIFICATION_LIMIT newer paths so the oldest is cut.
-        runtime.queue.mark_canonical(str(lane.unwatched.resolve()), now=10.0)
-        for idx, path in enumerate(burst_paths):
-            runtime.queue.mark_canonical(path, now=20.0 + idx)
-
-        client = _RecordingClient()
-        await lane.server._handle_search(
-            {
-                "query": "missing_beyond_noticed_cap",
-                "project": "repo-alpha",
-                "mode": "keyword",
-            },
-            client.as_connection(),
-        )
-        flush_notes = [
-            payload for method, payload in client.notifications if method == "flush_incomplete"
-        ]
-        assert flush_notes, "scoped search must notify when noticed paths were capped"
-        assert flush_notes[-1].get("uninspected_waiting") is True
+        assert await _search_scope(lane, "noticed_behind_needle", scope) == (True, [])
 
     asyncio.run(scenario())
 
 
-def test_search_scoped_notifies_when_watch_topology_is_pending(lane: Lane) -> None:
-    """An unwalked new directory in watch mode must not stay silent for scoped searches."""
+@SCOPES
+@pytest.mark.parametrize(
+    ("age_seconds", "expected"), [(0, True), (172_800, False)], ids=["recent", "old"]
+)
+def test_scoped_search_reports_only_recent_writes_it_could_not_place(
+    lane: Lane,
+    tmp_path: Path,
+    scope: dict[str, str],
+    other_source: str,
+    age_seconds: int,
+    expected: bool,
+) -> None:
+    """A never-stored noticed file behind the cut is reported when it was just written."""
+    unplaced = _seed_old_transcripts(lane.unwatched.parent, 1, age_seconds=age_seconds)[0]
+    stored = [
+        SourcePath(other_source, str(lane.unwatched.parent.resolve() / f"o-{idx}.jsonl"))
+        for idx in range(300)
+    ]
+
+    async def scenario() -> None:
+        _store_other_sessions(lane, stored)
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        runtime.queue.mark_canonical(str(unplaced.resolve()), now=0.0)
+        for idx, sp in enumerate(stored, start=1):
+            runtime.queue.mark_canonical(sp.path, now=float(idx))
+
+        _found, notes = await _search_scope(lane, "no_such_needle", scope)
+        reported = any(payload.get("uninspected_waiting") is True for _method, payload in notes)
+        assert reported is expected
+
+    asyncio.run(scenario())
+
+
+@SCOPES
+@pytest.mark.parametrize(
+    ("age_seconds", "expected"), [(0, True), (172_800, False)], ids=["recent", "old"]
+)
+def test_scoped_search_reports_recent_writes_dropped_from_the_full_waiting_set(
+    lane: Lane,
+    tmp_path: Path,
+    scope: dict[str, str],
+    other_source: str,
+    age_seconds: int,
+    expected: bool,
+) -> None:
+    from recall.services.reconciler import NOTIFICATION_LIMIT
+
+    outside = [
+        SourcePath(other_source, str(tmp_path / f"o-{idx}.jsonl"))
+        for idx in range(NOTIFICATION_LIMIT)
+    ]
+    dropped = SourcePath("claude_code", str(lane.unwatched.resolve()))
+
+    async def scenario() -> None:
+        _store_other_sessions(lane, outside)
+        mtime_ns = time.time_ns() - age_seconds * 10**9
+        for sp in (dropped, *outside):
+            lane.server._record_observed_pending(sp, captured=True, file_mtime_ns=mtime_ns)
+
+        _found, notes = await _search_scope(lane, "no_such_needle", scope)
+        reported = any(payload.get("uninspected_waiting") is True for _method, payload in notes)
+        assert reported is expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", [{}, {"project": "repo-alpha"}, {"source": "claude_code"}])
+def test_search_during_catch_up_of_old_files_prints_no_note(
+    lane: Lane, scope: dict[str, str]
+) -> None:
+    """Old files waiting their turn, and folders not yet walked, are not recent writes."""
+    old_paths = _seed_old_transcripts(lane.watched.parent, 300)
 
     async def scenario() -> None:
         runtime = build_live_watch_runtime(config=lane.server._config, source=None)
         lane.server._watch_runtime = runtime
         runtime.topology.mark()
-
-        client = _RecordingClient()
-        await lane.server._handle_search(
-            {
-                "query": "missing_in_new_dir",
-                "project": "repo-alpha",
-                "mode": "keyword",
-            },
-            client.as_connection(),
-        )
-        flush_notes = [
-            payload for method, payload in client.notifications if method == "flush_incomplete"
-        ]
-        assert flush_notes, "scoped search must notify when new directories are unwalked"
-        assert flush_notes[-1].get("uninspected_waiting") is True
+        for start in range(0, len(old_paths), 100):
+            await lane.server._observe_known_sources(
+                lane.server._config,
+                tuple(SourcePath("claude_code", str(p)) for p in old_paths[start : start + 100]),
+                epoch=lane.server._database_epoch,
+            )
+        _found, notes = await _search_scope(lane, "no_such_needle", scope)
+        assert [method for method, _payload in notes if method == "flush_incomplete"] == []
 
     asyncio.run(scenario())
