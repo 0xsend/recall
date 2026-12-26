@@ -254,15 +254,18 @@ def test_configured_root_errors_remain_visible_and_block_readiness(
 
         monkeypatch.setattr(Path, "resolve", deny_resolve)
     if kind == "denied":
+        from recall.parsers import discovery
+
         root.mkdir()
-        original_stat = Path.stat
+        root_str = str(root.resolve())
+        original_stat = discovery._stat_directory
 
-        def deny_selected(path, *args, **kwargs):
-            if path == root:
+        def deny_selected(path: str):
+            if path == root_str:
                 raise PermissionError("injected configured-root denial")
-            return original_stat(path, *args, **kwargs)
+            return original_stat(path)
 
-        monkeypatch.setattr(Path, "stat", deny_selected)
+        monkeypatch.setattr(discovery, "_stat_directory", deny_selected)
     lane.server._config = replace(
         lane.server._config, sources={"codex": SourceConfig(roots=(root,))}
     )
