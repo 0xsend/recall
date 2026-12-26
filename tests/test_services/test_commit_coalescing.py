@@ -1713,8 +1713,14 @@ async def _search_scope(
 
 @SCOPES
 @WAITING_OTHERS
+@pytest.mark.parametrize("captured", [True, False], ids=["stored", "never-stored"])
 def test_scoped_search_finds_its_observed_session_behind_newer_ones(
-    lane: Lane, tmp_path: Path, scope: dict[str, str], other_source: str, others: int
+    lane: Lane,
+    tmp_path: Path,
+    scope: dict[str, str],
+    other_source: str,
+    others: int,
+    captured: bool,
 ) -> None:
     """Newer observed sessions outside the scope neither hide nor replace the one inside it."""
     _use_project(lane, tmp_path / "repo-alpha")
@@ -1727,11 +1733,16 @@ def test_scoped_search_finds_its_observed_session_behind_newer_ones(
         lane.append(lane.unwatched, "observed_behind_needle", uuid="observed-behind")
         now_ns = time.time_ns()
         for sp in (target, *outside):
-            lane.server._record_observed_pending(sp, captured=True, file_mtime_ns=now_ns)
+            lane.server._record_observed_pending(sp, captured=captured, file_mtime_ns=now_ns)
 
         assert await _search_scope(lane, "observed_behind_needle", scope) == (True, [])
         # Sessions outside the scope keep waiting for their own turn.
-        assert len(lane.server._observed_captured_pending) == others
+        waiting = (
+            lane.server._observed_captured_pending
+            if captured
+            else lane.server._observed_unindexed_pending
+        )
+        assert len(waiting) == others
 
     asyncio.run(scenario())
 
@@ -1844,6 +1855,12 @@ def test_search_during_catch_up_of_old_files_prints_no_note(
         runtime = build_live_watch_runtime(config=lane.server._config, source=None)
         lane.server._watch_runtime = runtime
         runtime.topology.mark()
+        # One recent write makes every search look at what is waiting.
+        await lane.server._index_sessions_now(
+            (SourcePath("claude_code", str(lane.watched)),), allow_stored_read=True
+        )
+        lane.append(lane.watched, "recent_beside_backlog", uuid="recent-beside-backlog")
+        runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
         for start in range(0, len(old_paths), 100):
             await lane.server._observe_known_sources(
                 lane.server._config,
