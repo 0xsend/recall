@@ -3229,11 +3229,17 @@ class RpcServer:
                         lambda lease: resolve_session_header_on(lease, session)
                     )
                     flush_paths = [SourcePath(header.source, header.source_path)]
-            await self._flush_coalesced(
+            elif filters.project is not None:
+                flush_paths = await self._resolve_project_coalesced_paths(
+                    filters.project,
+                    source=source.value if source is not None else None,
+                )
+            waiting_after_flush = await self._flush_coalesced(
                 paths=flush_paths,
                 source=source.value if source is not None and flush_paths is None else None,
                 timeout=_COALESCE_READER_FLUSH_SECONDS,
             )
+            await self._notify_flush_incomplete(client, waiting_after_flush)
 
         read_started_at = time.monotonic()
         try:
@@ -3324,10 +3330,11 @@ class RpcServer:
         elif self._commit_coalesced_paths or self._flushing_coalesced:
             with suppress(ValueError):
                 header = await self._run_readonly_on(selection.header_on)
-                await self._flush_coalesced(
+                waiting_after_flush = await self._flush_coalesced(
                     paths=[SourcePath(header.source, header.source_path)],
                     timeout=_COALESCE_READER_FLUSH_SECONDS,
                 )
+                await self._notify_flush_incomplete(client, waiting_after_flush)
         return await self._run_readonly_snapshot_on(
             lambda lease: selection.read_on(
                 self._config, lease, departed_paths=refresh.departed_paths
@@ -3705,6 +3712,7 @@ class RpcServer:
         reconciliation: ReconciliationStatus = {
             **coverage,
             "noticed_pending": noticed_pending,
+            "coalesced_pending": self._coalesced_waiting_count(),
             "raw_indexing_ready": raw_indexing_ready,
             "keyword_search_ready": keyword_search_state is KeywordSearchState.READY,
             "keyword_search_state": keyword_search_state,
@@ -4723,6 +4731,75 @@ class RpcServer:
         self._commit_coalesced_paths.clear()
         self._coalesce_scheduled_at = None
 
+    def _coalesced_waiting_count(
+        self,
+        *,
+        paths: Sequence[SourcePath] | None = None,
+        source: str | None = None,
+    ) -> int:
+        waiting = set(self._commit_coalesced_paths.values()) | self._flushing_coalesced
+        if not waiting:
+            return 0
+        if paths is not None:
+            requested = set(paths)
+            return sum(1 for sp in waiting if sp in requested)
+        if source is not None:
+            return sum(1 for sp in waiting if sp.source == source)
+        return len(waiting)
+
+    async def _resolve_project_coalesced_paths(
+        self,
+        project: str,
+        *,
+        source: str | None = None,
+    ) -> list[SourcePath]:
+        candidates = set(self._commit_coalesced_paths.values()) | self._flushing_coalesced
+        if source is not None:
+            candidates = {sp for sp in candidates if sp.source == source}
+        if not candidates:
+            return []
+        candidate_paths = tuple(dict.fromkeys(sp.path for sp in candidates))
+
+        def _query(lease: DbLease) -> list[SourcePath]:
+            from recall.db.queries import path_set_relation
+            from recall.services.search import _project_match_sql
+
+            relation, binding = path_set_relation(candidate_paths)
+            sql = (
+                "SELECT DISTINCT s.source, s.source_path "
+                "FROM sessions s "
+                "JOIN session_state ss ON ss.session_id = s.id "
+                f"WHERE s.source_path IN ({relation}) "
+                f"AND {_project_match_sql('ss')}"
+            )
+            params: list[object] = [binding, project]
+            if source is not None:
+                sql += " AND s.source = ?"
+                params.append(source)
+            rows = lease.call(
+                "coalesce:project_scope", lambda conn: conn.execute(sql, params).fetchall()
+            )
+            matched = {SourcePath(str(row[0]), str(row[1])) for row in rows}
+            return [sp for sp in candidates if sp in matched]
+
+        return await self._run_readonly_on(_query)
+
+    async def _notify_flush_incomplete(
+        self, client: ClientConnection | None, waiting_sessions: int
+    ) -> None:
+        if client is None or waiting_sessions <= 0:
+            return
+        window_seconds = max(1, round(self._commit_coalescer.max_seconds))
+        with suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await client.send_notification(
+                    "flush_incomplete",
+                    {
+                        "waiting_sessions": waiting_sessions,
+                        "window_seconds": window_seconds,
+                    },
+                )
+
     async def _flush_coalesced(
         self,
         *,
@@ -4730,15 +4807,18 @@ class RpcServer:
         source: str | None = None,
         timeout: float,
         allow_during_shutdown: bool = False,
-    ) -> None:
-        """Commit currently coalesced updates for matching sessions within `timeout`."""
+    ) -> int:
+        """Commit currently coalesced updates for matching sessions within `timeout`.
+
+        Returns the number of matching sessions still waiting when the flush ends.
+        """
         from recall.services.coordinator import is_paused
         from recall.services.reconciler import READY_LIMIT
 
         if timeout <= 0 or (not allow_during_shutdown and self._shutdown_event.is_set()):
-            return
+            return self._coalesced_waiting_count(paths=paths, source=source)
         if is_paused(self._load_runtime_config()):
-            return
+            return self._coalesced_waiting_count(paths=paths, source=source)
         if paths is not None:
             requested_set = set(paths)
             target_keys = tuple(source_key(p.source, p.path) for p in paths)
@@ -4753,13 +4833,13 @@ class RpcServer:
             in_flight = tuple(self._flushing_coalesced)
         ordered_keys = self._commit_coalescer.ordered_keys(target_keys) if target_keys else ()
         if not ordered_keys and not in_flight:
-            return
+            return 0
         deadline = time.monotonic() + timeout
         # First await any already-flushing matching paths within the remaining budget.
         if in_flight:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
+                return self._coalesced_waiting_count(paths=paths, source=source)
             wait_batch = tuple(dict.fromkeys(in_flight))[:READY_LIMIT]
             task = self._jobs.spawn(
                 "async:flush_coalesced_wait",
@@ -4772,7 +4852,7 @@ class RpcServer:
                     "coalesced flush timed out waiting on %d in-flight paths", len(wait_batch)
                 )
                 task.add_done_callback(self._consume_refresh_result)
-                return
+                return self._coalesced_waiting_count(paths=paths, source=source)
             except asyncio.CancelledError:
                 task.add_done_callback(self._consume_refresh_result)
                 raise
@@ -4808,6 +4888,8 @@ class RpcServer:
             except asyncio.CancelledError:
                 task.add_done_callback(self._consume_refresh_result)
                 raise
+
+        return self._coalesced_waiting_count(paths=paths, source=source)
 
     async def _flush_coalesced_on_shutdown(self) -> None:
         """Commit coalesced updates on graceful shutdown within a bounded window."""
@@ -5217,6 +5299,20 @@ class RpcServer:
                 if timeout > 0:
                     refresh = await self._refresh_now(behind, timeout=timeout)
         elif self._commit_coalesced_paths or self._flushing_coalesced:
+            live_flush_paths: list[SourcePath] | None = None
+            if params.get("session") is not None:
+                from recall.services.sessions import resolve_session_header_on
+
+                with suppress(ValueError):
+                    header = await self._run_readonly_on(
+                        lambda lease: resolve_session_header_on(lease, str(params["session"]))
+                    )
+                    live_flush_paths = [SourcePath(header.source, header.source_path)]
+            elif isinstance(project, str) and project:
+                live_flush_paths = await self._resolve_project_coalesced_paths(
+                    project,
+                    source=source,
+                )
             budget = SERVER_READ_BUDGET.get()
             flush_timeout = (
                 min(
@@ -5226,8 +5322,12 @@ class RpcServer:
                 if budget is not None
                 else _COALESCE_READER_FLUSH_SECONDS
             )
-            if flush_timeout > 0:
-                await self._flush_coalesced(source=source, timeout=flush_timeout)
+            waiting_after_flush = await self._flush_coalesced(
+                paths=live_flush_paths,
+                source=source if live_flush_paths is None else None,
+                timeout=flush_timeout,
+            )
+            await self._notify_flush_incomplete(client, waiting_after_flush)
 
         return await self._cohort_snapshot((*key, "final", refresh.departed_paths), epoch, read)
 

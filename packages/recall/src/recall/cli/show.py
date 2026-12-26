@@ -28,6 +28,7 @@ from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import rpc_call_or_error
 from recall.cli.utils import (
     format_datetime,
+    render_flush_incomplete_notice,
     source_unreadable_note,
     stale_after_fresh_note,
     with_fleet_host,
@@ -370,7 +371,13 @@ def command(
                 rpc_params["after"] = after
             if fresh:
                 rpc_params["fresh"] = True
-            session_raw = rpc_call_or_error("recall.show", rpc_params)
+            session_raw = rpc_call_or_error(
+                "recall.show",
+                rpc_params,
+                on_notification=lambda method, payload: render_flush_incomplete_notice(
+                    method, payload, action="show"
+                ),
+            )
         if windowed or fresh:
             _validate_live_read_response(session_raw, windowed=windowed, tail=tail)
         # Validation reads the daemon's answer; rendering reads what was asked
