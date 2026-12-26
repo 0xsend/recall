@@ -322,10 +322,26 @@ def test_render_surfaces_drift_and_bloat_together() -> None:
         "bloat_auto_trigger": True,
         "runtime_status": {},  # required non-null for the renderer to proceed
     }
-    notice = _render_status_notice_from_status(status, interval_seconds=300)
-    assert notice is not None
-    assert "0.21.3" in notice  # drift part
-    assert "22.8x" in notice  # bloat part
+    daemon_notice = _render_status_notice_from_status(
+        status, interval_seconds=300, include_auto_bloat=True
+    )
+    assert daemon_notice is not None
+    assert "0.21.3" in daemon_notice  # drift part
+    assert "22.8x" in daemon_notice  # bloat part shown on daemon status
+
+    # Ordinary read commands suppress non-actionable auto-trigger bloat warnings.
+    read_notice = _render_status_notice_from_status(status, interval_seconds=300)
+    assert read_notice is not None
+    assert "0.21.3" in read_notice
+    assert "22.8x" not in read_notice
+
+    # Manual-only bloat still warns on ordinary commands so the operator can act.
+    manual_notice = _render_status_notice_from_status(
+        {**status, "bloat_auto_trigger": False}, interval_seconds=300
+    )
+    assert manual_notice is not None
+    assert "22.8x" in manual_notice
+    assert "recall compact --yes" in manual_notice
 
 
 def test_daemon_status_manifest_exposes_bloat_fields() -> None:

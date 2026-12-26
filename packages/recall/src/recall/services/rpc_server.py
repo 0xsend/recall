@@ -6663,12 +6663,15 @@ class RpcServer:
         # scans or public requests can reach a canonical database writer.
         await self._run_startup_self_repair()
 
-        def estimate_bloat() -> float:
+        def estimate_bloat() -> float | None:
             with self._database.exclusive() as database:
-                return database.run(
+                stats = database.run(
                     "startup_bloat",
                     lambda lease: estimate_bloat_ratio_on(lease, self._config.db_path),
-                ).ratio
+                )
+            if stats.file_size < self._config.compaction.min_bytes:
+                return None
+            return stats.ratio
 
         try:
             async with self._write_lock:

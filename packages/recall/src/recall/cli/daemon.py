@@ -1647,6 +1647,7 @@ def status_command(
             status_dict,
             interval_seconds=config.daemon.interval,
             include_informational=False,
+            include_auto_bloat=True,
         )
         if health_notice:
             typer.echo(health_notice, err=True)
@@ -2112,10 +2113,11 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
     paused = " paused=true" if reconciliation.get("paused") is True else ""
     if isinstance(pending, int):
         typer.echo(
-            f"  reconciliation: pending={pending} "
+            f"  reconciliation: pending={pending}"
+            f"{_coalesced_text(reconciliation.get('coalesced_pending'))} "
             f"{_noticed_text(reconciliation.get('noticed_pending'))}"
             f"catalog_scan_complete={_status_bool(reconciliation.get('catalog_scan_complete'))} "
-            f"keyword_search_ready={_status_bool(reconciliation.get('keyword_search_ready'))}"
+            f"{_keyword_search_reconciliation_text(reconciliation)}"
             f"{_index_only_text(reconciliation.get('index_only_sessions'))}{paused}"
         )
     else:
@@ -2166,8 +2168,66 @@ def _parse_limitation_notice(
     )
 
 
+def _raw_indexing_readiness_text(reconciliation: dict[str, Any]) -> str:
+    """Distinguish healthy catch-up or pause from a broken or incomplete raw index."""
+    raw_ready = reconciliation.get("raw_indexing_ready")
+    if raw_ready is True:
+        return "true"
+    if raw_ready is False:
+        if reconciliation.get("paused") is True:
+            return "paused"
+        coverage = reconciliation.get("coverage")
+        walked_since_start = isinstance(coverage, list) and all(
+            row.get("scan_current_process") is not False
+            for row in coverage
+            if isinstance(row, dict)
+        )
+        pending = reconciliation.get("pending")
+        noticed = reconciliation.get("noticed_pending")
+        has_work = (isinstance(pending, int) and not isinstance(pending, bool) and pending > 0) or (
+            isinstance(noticed, int) and not isinstance(noticed, bool) and noticed > 0
+        )
+        if (
+            reconciliation.get("catalog_scan_complete") is True
+            and walked_since_start
+            and not reconciliation.get("error")
+            and has_work
+        ):
+            return "catching_up"
+        return "false"
+    return _status_bool(raw_ready)
+
+
+def _keyword_search_readiness_text(reconciliation: dict[str, Any]) -> str:
+    """Report active-write catch-up separately from an unready keyword index."""
+    state = reconciliation.get("keyword_search_state")
+    if state == "ready":
+        return "true"
+    if state == "recent_writes":
+        return "catching_up"
+    if state == "unready":
+        return "false"
+    return _status_bool(reconciliation.get("keyword_search_ready"))
+
+
+def _keyword_search_reconciliation_text(reconciliation: dict[str, Any]) -> str:
+    state = reconciliation.get("keyword_search_state")
+    if state == "ready":
+        return "keyword_search=ready"
+    if state == "recent_writes":
+        return "keyword_search=catching_up"
+    if state == "unready":
+        return "keyword_search=unready"
+    ready = reconciliation.get("keyword_search_ready")
+    if ready is True:
+        return "keyword_search=ready"
+    if ready is False:
+        return "keyword_search=unready"
+    return "keyword_search=unknown"
+
+
 def _readiness_text(reconciliation: dict[str, Any]) -> str:
-    """The three readiness flags, or why they are unknown.
+    """The three readiness states, or why they are unknown.
 
     Readiness is runtime state: without a daemon's answer the flags are
     placeholders, so the headline says unknown rather than repeating them.
@@ -2175,15 +2235,25 @@ def _readiness_text(reconciliation: dict[str, Any]) -> str:
     if reconciliation.get("rpc_ready") is not True:
         reason = reconciliation.get("error") or "daemon RPC did not report readiness"
         return f"unknown ({reason})"
-    return " ".join(
-        f"{name}={_status_bool(reconciliation.get(f'{name}_ready'))}"
-        for name in ("raw_indexing", "keyword_search", "enrichment")
+    return (
+        f"raw_indexing={_raw_indexing_readiness_text(reconciliation)} "
+        f"keyword_search={_keyword_search_readiness_text(reconciliation)} "
+        f"enrichment={_status_bool(reconciliation.get('enrichment_ready'))}"
     )
+
+
+def _coalesced_text(coalesced: object) -> str:
+    """Portion of `pending` currently held in the commit coalescer."""
+    if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > 0:
+        return f" ({coalesced} coalesced)"
+    return ""
 
 
 def _noticed_text(noticed: object) -> str:
     """Writes the watcher reported and nothing has observed yet; absent offline."""
-    return f"noticed={noticed} " if isinstance(noticed, int) else ""
+    if isinstance(noticed, int) and not isinstance(noticed, bool):
+        return f"unobserved_writes={noticed} "
+    return ""
 
 
 def _fresh_pending_text(s: dict[str, Any]) -> str:
@@ -2213,15 +2283,15 @@ def _print_daemon_status_text(
         )
         # Without a daemon's answer the readiness flags are placeholders.
         answered = reconciliation.get("rpc_ready") is True
-        typer.echo(
-            "Reconciliation: "
-            + ", ".join(
-                f"{flag}={reconciliation.get(flag, 'unknown')}"
-                if answered or flag == "rpc_ready"
-                else f"{flag}=unknown"
-                for flag in flags
-            )
-        )
+        detail_parts = [
+            f"{flag}={reconciliation.get(flag, 'unknown')}"
+            if answered or flag == "rpc_ready"
+            else f"{flag}=unknown"
+            for flag in flags
+        ]
+        if answered and isinstance(reconciliation.get("keyword_search_state"), str):
+            detail_parts.append(f"keyword_search_state={reconciliation['keyword_search_state']}")
+        typer.echo("Reconciliation: " + ", ".join(detail_parts))
         if reconciliation.get("error"):
             typer.echo(f"Reconciliation error: {reconciliation['error']}")
         for root in reconciliation.get("coverage") or []:
@@ -2556,7 +2626,9 @@ def _print_daemon_status_text(
                 typer.echo(f"  {path}")
 
     notice = _render_status_notice_from_status(
-        s, interval_seconds=current_invocation().local_config().daemon.interval
+        s,
+        interval_seconds=current_invocation().local_config().daemon.interval,
+        include_auto_bloat=True,
     )
     if notice:
         # Human-only advisory belongs on stderr (REQ-CLI-012), keeping stdout for
