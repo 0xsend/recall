@@ -558,6 +558,43 @@ def test_cancel_waits_for_maintenance_reopen(
     asyncio.run(run())
 
 
+@_requires_duckdb_lock
+@pytest.mark.parametrize(
+    ("monitored", "retry"),
+    [(False, "the next daemon run will try again"), (True, "retrying in 300s")],
+)
+def test_run_cycle_warns_when_the_next_compact_check_will_run(
+    socket_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    monitored: bool,
+    retry: str,
+) -> None:
+    config = _config(socket_dir, monkeypatch, compaction=CompactionConfig(min_bytes=0))
+    server = RpcServer(config=config)
+
+    def failed_estimate(*args: Any) -> None:
+        raise duckdb.OutOfMemoryException("simulated pressure")
+
+    monkeypatch.setattr(daemon_module, "estimate_bloat_ratio_on", failed_estimate)
+
+    async def run() -> None:
+        monitor = asyncio.create_task(server._compact_monitor()) if monitored else None
+        try:
+            await server.run_cycle({"once": True, "embed": False})
+        finally:
+            if monitor is not None:
+                server._shutdown_event.set()
+                await monitor
+
+    asyncio.run(run())
+    assert [
+        record.message
+        for record in caplog.records
+        if record.levelname == "WARNING" and "auto-compact: check did not finish" in record.message
+    ] == [f"auto-compact: check did not finish; {retry}"]
+
+
 @pytest.mark.parametrize("ending", ["client_leaves", "writer_fails", "estimate_fails", "refused"])
 def test_unfinished_check_is_retried_before_the_next_interval(
     tmp_path: Path,
@@ -602,6 +639,7 @@ def test_unfinished_check_is_retried_before_the_next_interval(
 
     async def run() -> None:
         nonlocal clock
+        monitor = asyncio.create_task(server._compact_monitor())
         try:
             with monkeypatch.context() as broken:
                 broken.setattr(daemon_module, "estimate_bloat_ratio_on", interrupted_estimate)
@@ -643,6 +681,8 @@ def test_unfinished_check_is_retried_before_the_next_interval(
                 for record in caplog.records
             )
         finally:
+            server._shutdown_event.set()
+            await monitor
             await server.stop()
 
     asyncio.run(run())
