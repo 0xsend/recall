@@ -637,7 +637,7 @@ def test_daemon_status_text_leads_with_an_operator_summary(
         "last_batch=2026-09-17T22:08:04 (3m ago) deferred=load 20.3 > threshold 5.4"
     )
     assert summary[3] == (
-        "  reconciliation: pending=27196 catalog_scan_complete=false keyword_search_ready=false"
+        "  reconciliation: pending=27196 catalog_scan_complete=false keyword_search=unready"
     )
     assert summary[4] == "  health: version_drift=no bloat=1.33/1.50"
     assert summary[5] == ""
@@ -705,9 +705,82 @@ def test_daemon_status_summary_counts_index_only_sessions(
 
     assert result.exit_code == 0, result.output
     assert (
-        "  reconciliation: pending=27196 catalog_scan_complete=false keyword_search_ready=false"
+        "  reconciliation: pending=27196 catalog_scan_complete=false keyword_search=unready"
         + suffix
     ) in result.stdout.splitlines()
+
+
+def test_daemon_status_distinguishes_catching_up_and_coalesced_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active writes show catching_up, coalesced subset, and unobserved_writes separately."""
+    status = _base_status()
+    status["reconciliation"] = _reconciliation(
+        runtime_mode="watch",
+        pending=7,
+        coalesced_pending=6,
+        noticed_pending=1,
+        catalog_scan_complete=True,
+        raw_indexing_ready=False,
+        keyword_search_ready=False,
+        keyword_search_state="recent_writes",
+        enrichment_ready=True,
+        coverage=[
+            {
+                "source": "claude_code",
+                "root_path": "/tmp/a",
+                "scan_complete": True,
+                "pending": 7,
+                "scan_current_process": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "recall.cli.daemon.rpc_call_or_error",
+        lambda *_args, **_kwargs: status,
+    )
+
+    result = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert (
+        lines[1] == "  ready: raw_indexing=catching_up keyword_search=catching_up enrichment=true"
+    )
+    assert (
+        lines[3] == "  reconciliation: pending=7 (6 coalesced) unobserved_writes=1 "
+        "catalog_scan_complete=true keyword_search=catching_up"
+    )
+    assert "keyword_search_state=recent_writes" in result.stdout
+
+
+def test_daemon_status_shows_paused_raw_indexing_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status = _base_status()
+    status["reconciliation"] = _reconciliation(
+        runtime_mode="watch",
+        pending=3,
+        noticed_pending=0,
+        catalog_scan_complete=True,
+        raw_indexing_ready=False,
+        keyword_search_ready=True,
+        keyword_search_state="ready",
+        enrichment_ready=True,
+        paused=True,
+    )
+    monkeypatch.setattr(
+        "recall.cli.daemon.rpc_call_or_error",
+        lambda *_args, **_kwargs: status,
+    )
+
+    result = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        result.stdout.splitlines()[1]
+        == "  ready: raw_indexing=paused keyword_search=true enrichment=true"
+    )
 
 
 def test_daemon_status_summary_names_unavailable_coverage(

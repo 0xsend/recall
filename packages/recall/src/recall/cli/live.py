@@ -292,16 +292,55 @@ def _render_row(session: dict[str, Any]) -> str:
     ]
     if running.get("name"):
         parts.append(f"tool={running['name']}")
-    lag_bytes = freshness.get("lag_bytes")
     source_note = source_unreadable_note(session)
     parts.append(
         source_note
         if source_note is not None
         else "fresh"
         if freshness.get("current")
-        else f"lag={lag_bytes if lag_bytes else '?'}"
+        else _format_lag(freshness)
     )
     return " ".join(parts)
+
+
+def _format_lag_bytes(total: int) -> str:
+    size = float(total)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.0f}{unit}" if unit == "B" else f"{size:.1f}{unit}"
+        size /= 1024
+    raise AssertionError("unreachable: the GiB branch always returns")
+
+
+def _format_lag_age(seconds: float) -> str:
+    if seconds < 1.0:
+        return "<1s"
+    if seconds < 60.0:
+        return f"{seconds:.0f}s"
+    if seconds < 3600.0:
+        return f"{seconds / 60.0:.0f}m"
+    if seconds < 86400.0:
+        return f"{seconds / 3600.0:.0f}h"
+    return f"{seconds / 86400.0:.0f}d"
+
+
+def _format_lag(freshness: dict[str, Any]) -> str:
+    """Format behind-disk byte count and age with explicit units."""
+    lag_bytes = freshness.get("lag_bytes")
+    lag_seconds = freshness.get("lag_seconds")
+    has_bytes = isinstance(lag_bytes, int) and not isinstance(lag_bytes, bool) and lag_bytes > 0
+    has_age = (
+        isinstance(lag_seconds, int | float)
+        and not isinstance(lag_seconds, bool)
+        and lag_seconds >= 0
+    )
+    if has_bytes and has_age:
+        return f"lag={_format_lag_bytes(lag_bytes)} ({_format_lag_age(float(lag_seconds))})"
+    if has_bytes:
+        return f"lag={_format_lag_bytes(lag_bytes)}"
+    if has_age:
+        return f"lag={_format_lag_age(float(lag_seconds))}"
+    return "lag=?"
 
 
 # A mark is enrichment (REQ-LIVE-008): the harness hook that writes one runs

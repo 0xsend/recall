@@ -748,10 +748,8 @@ def _maybe_run_auto_compact(state: RpcServer, config: AppConfig) -> None:
             logger.exception("auto-compact: failed to estimate bloat ratio")
             return
 
-        # Cache for CLI health notices regardless of whether we compact below.
-        state._last_bloat_ratio = stats.ratio
-
         if stats.file_size < cfg.min_bytes:
+            state._last_bloat_ratio = None
             logger.debug(
                 "auto-compact: file_size=%d below min_bytes=%d, skipping "
                 "(ratio %.2f of used_bytes=%d is block-granularity noise at this size)",
@@ -761,6 +759,9 @@ def _maybe_run_auto_compact(state: RpcServer, config: AppConfig) -> None:
                 stats.used_bytes,
             )
             return
+
+        # Cache for CLI health notices once the database clears the size floor.
+        state._last_bloat_ratio = stats.ratio
 
         if stats.ratio < cfg.bloat_ratio_threshold:
             logger.debug(

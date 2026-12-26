@@ -161,7 +161,7 @@ def test_text_output_names_the_turn_and_the_running_tool(
     assert "active" in result.stdout
     assert "turn=working" in result.stdout
     assert "tool=Bash" in result.stdout
-    assert "lag=2048" in result.stdout
+    assert "lag=2.0KiB (1m)" in result.stdout
 
 
 def test_text_output_says_so_when_nothing_is_live(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,7 +478,7 @@ def test_text_live_names_unreadable_transcript(
         )
 
 
-@pytest.mark.parametrize("current, label", [(False, "lag=2048"), (True, "fresh")])
+@pytest.mark.parametrize("current, label", [(False, "lag=2.0KiB (1m)"), (True, "fresh")])
 def test_text_live_readable_transcript_keeps_output(
     monkeypatch: pytest.MonkeyPatch, current: bool, label: str
 ) -> None:
@@ -493,6 +493,29 @@ def test_text_live_readable_transcript_keeps_output(
         f"turn=working tool=Bash {label}\n"
     )
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("freshness", "expected"),
+    [
+        ({"current": False, "lag_bytes": 606, "lag_seconds": 4.2}, "lag=606B (4s)"),
+        ({"current": False, "lag_bytes": 606, "lag_seconds": 0.3}, "lag=606B (<1s)"),
+        ({"current": False, "lag_bytes": 2048, "lag_seconds": None}, "lag=2.0KiB"),
+        ({"current": False, "lag_bytes": None, "lag_seconds": 125.0}, "lag=2m"),
+        ({"current": False, "lag_bytes": None, "lag_seconds": None}, "lag=?"),
+    ],
+)
+def test_text_live_formats_lag_units_and_age(
+    monkeypatch: pytest.MonkeyPatch, freshness: dict[str, Any], expected: str
+) -> None:
+    row = _row()
+    row["freshness"] = {**row["freshness"], **freshness}
+    _install_rpc(monkeypatch, {"watching": True, "sessions": [row]})
+
+    result = CliRunner().invoke(app, ["live", "--format", "text"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip().endswith(expected)
 
 
 @pytest.mark.parametrize(
