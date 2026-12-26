@@ -638,6 +638,8 @@ def _normalize_session_identity(
 
 def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) -> None:
     """Transfer catalog ownership and publish native identity inside the content transaction."""
+    from recall.db.source_files import source_key as catalog_key
+
     lineage = session.lineage
     lineage_values = (
         (None, None, None, None)
@@ -650,20 +652,23 @@ def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) 
         )
     )
     identity = (session.source_session_id, *lineage_values)
-    row = conn.execute(
-        """SELECT f.source_key, f.session_id, s.source_session_id, s.root_source_session_id,
-               s.agent_id, s.agent_type, s.agent_description
-           FROM sessions s LEFT JOIN source_files f ON f.source = ? AND f.source_path = ?
-           WHERE s.id = ?""",
-        [session.source.value, session.source_path, session.id],
+    stored = conn.execute(
+        """SELECT source_session_id, root_source_session_id,
+               agent_id, agent_type, agent_description
+           FROM sessions WHERE id = ?""",
+        [session.id],
     ).fetchone()
-    if row is None:
+    if stored is None:
         return
-    source_key, bound_session, *stored = row
-    if source_key is not None and bound_session != session.id:
+    key = catalog_key(session.source.value, session.source_path)
+    sf_row = conn.execute(
+        "SELECT session_id FROM source_files WHERE source_key = ?",
+        [key],
+    ).fetchone()
+    if sf_row is not None and sf_row[0] != session.id:
         conn.execute(
             "UPDATE source_files SET session_id = ? WHERE source_key = ?",
-            [session.id, source_key],
+            [session.id, key],
         )
     # Only a changed identity rewrites its row (REQ-SCHEMA-007).
     if tuple(stored) != identity:

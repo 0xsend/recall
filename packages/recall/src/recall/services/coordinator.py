@@ -1330,7 +1330,7 @@ def _commit_raw_content(
             break
         item = capture.item
         try:
-            current = catalog.get(item.source, item.source_path)
+            current = catalog.get(item.source, item.source_path, include_payload=False)
             if current is None or (
                 current.committed_generation != item.committed_generation
                 or current.session_id != item.session_id
@@ -1415,7 +1415,8 @@ def _commit_raw_content(
                 # was judged on.
                 if checkpoint is not None and isinstance(result.claude_usage, ClaudeUsageFull):
                     checkpoint = claude_usage.bind_checkpoint(conn, session.id, checkpoint)
-                catalog.bind_session(source.source, source.source_path, session.id)
+                if source.session_id != session.id:
+                    catalog.bind_session(source.source, source.source_path, session.id)
                 if not catalog.acknowledge(
                     source.source,
                     source.source_path,
@@ -1509,11 +1510,12 @@ def _commit_raw_content(
 
 
 def _raw_source_outcome(catalog: SourceCatalog, prepared: SourceFile) -> RawSourceOutcome:
-    item = catalog.get(prepared.source, prepared.source_path)
-    if item is None:
+    outcome = catalog.outcome(prepared.source, prepared.source_path)
+    if outcome is None:
         return UnsettledSource(prepared, "source disappeared from catalog")
-    if item.committed_generation >= prepared.desired_generation:
+    committed_generation, last_error = outcome
+    if committed_generation >= prepared.desired_generation:
         # Published. A park the acknowledgement recorded (an unsupported
         # record, a torn tail) describes the source, not this attempt.
         return SettledSource(prepared)
-    return UnsettledSource(prepared, item.last_error)
+    return UnsettledSource(prepared, last_error)
