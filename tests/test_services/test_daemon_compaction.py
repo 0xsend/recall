@@ -361,3 +361,33 @@ def test_auto_compact_releases_and_reopens_db_connection(
         assert server._database._connection.execute("SELECT 1").fetchone() == (1,)
     finally:
         _close_server(server)
+
+
+@_requires_duckdb_lock
+def test_auto_compact_clears_bloat_ratio_below_min_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Databases below min_bytes are skipped by auto-compact, so they must not
+    cache a block-granularity ratio that triggers false auto-compact notices."""
+    config = _config(
+        tmp_path,
+        monkeypatch,
+        compaction=CompactionConfig(
+            min_bytes=256 * 1024 * 1024, bloat_ratio_threshold=1.5, check_interval_hours=1
+        ),
+    )
+    conn = _connect_schema(config)
+    conn.close()
+    server = RpcServer(config=config)
+    server._last_bloat_ratio = 3.1
+
+    def estimate_spy(_db_path: Path, _config: AppConfig, *, lifetime) -> Any:
+        return SimpleNamespace(ratio=3.1, file_size=16 * 1024 * 1024, used_bytes=5 * 1024 * 1024)
+
+    monkeypatch.setattr(daemon_module, "estimate_bloat_ratio_owned", estimate_spy)
+
+    try:
+        daemon_module._maybe_run_auto_compact(server, config)
+        assert server._last_bloat_ratio is None
+    finally:
+        _close_server(server)

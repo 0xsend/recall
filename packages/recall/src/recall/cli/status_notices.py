@@ -125,6 +125,7 @@ def _render_status_notice_from_status(
     interval_seconds: int,
     include_informational: bool = True,
     include_pending_coverage: bool = True,
+    include_auto_bloat: bool = False,
 ) -> str | None:
     if not isinstance(status, dict):
         return None
@@ -158,7 +159,7 @@ def _render_status_notice_from_status(
     # (version drift) or sitting on a bloated database. Both silently went
     # unnoticed until they caused visible failures, so they always show.
     version_drift = _version_drift_notice(status)
-    bloat = _bloat_notice(status)
+    bloat = _bloat_notice(status, include_auto_trigger=include_auto_bloat)
     index_divergence = _index_divergence_notice(status)
     startup_refusal = _startup_refusal_notice(status)
     legacy_launchd_label = _legacy_launchd_label_notice(status)
@@ -353,13 +354,15 @@ def _version_drift_notice(status: dict[str, Any]) -> str | None:
     )
 
 
-def _bloat_notice(status: dict[str, Any]) -> str | None:
+def _bloat_notice(status: dict[str, Any], *, include_auto_trigger: bool = True) -> str | None:
     """Warn when the daemon's last bloat estimate exceeds the compaction threshold.
 
     Database bloat (dead row-versions DuckDB has not reclaimed) is otherwise
     invisible until it degrades queries or trips an out-of-memory failure. The
-    daemon caches its most recent `estimate_bloat_ratio` in `bloat_ratio`; when
-    it clears the threshold the CLI names the fix so it cannot silently grow.
+    daemon caches its most recent `estimate_bloat_ratio` in `bloat_ratio` once
+    the database clears `compaction.min_bytes`; when auto-compaction is enabled
+    the notice stays on `daemon status` rather than repeating on every search,
+    list, or stats command.
     """
     ratio = status.get("bloat_ratio")
     threshold = status.get("bloat_ratio_threshold")
@@ -369,6 +372,8 @@ def _bloat_notice(status: dict[str, Any]) -> str | None:
         return None
     detail = f"database is ~{ratio:.1f}x bloated (compaction threshold {threshold:.1f}x)"
     if status.get("bloat_auto_trigger"):
+        if not include_auto_trigger:
+            return None
         return f"Warning: {detail}; the daemon will auto-compact on its next check."
     return f"Warning: {detail}; run `recall compact --yes` to reclaim space."
 
