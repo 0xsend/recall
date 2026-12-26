@@ -355,7 +355,7 @@ class DiscoveryScope:
             return
         dir_str = str(path) if path_str is None else path_str
         try:
-            status = os.stat(dir_str)
+            status = path.stat() if top else os.stat(dir_str)
         except FileNotFoundError as error:
             if not top:
                 self.fail(root, error)
