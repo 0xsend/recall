@@ -3497,7 +3497,8 @@ TurnState
   resume and inventory. The wait is bounded by the lesser of
   `live.fresh_timeout` and the responsive-read floor (2 s). On timeout the
   listing still answers, with `freshness.current = false` and a `note:` on
-  stderr for rows that were eligible to catch up.
+  stderr that counts the rows still behind and says to run the command again in
+  about 10 seconds, when recent writes are saved (REQ-RECON-034).
 
   `--fresh` on `show` asks the daemon to index that one already-known
   session's pending bytes synchronously before answering, bounded by
@@ -4181,7 +4182,10 @@ The following clauses replace the conflicting behavior in earlier sections and t
   never a successful local fallback. Admission pressure follows `REQ-RPC-027`; such an error does not satisfy the successful-read latency floor.
 - `REQ-LIVE-014`: For `live --fresh`, the same deadline covers membership probe,
   optional captured-generation catch-up, and mandatory final snapshot. Catch-up
-  waits at most 0.25 s, bounded also by `live.fresh_timeout` and the remaining
+  waits at most 1 s, as long as `live` spends saving recent writes
+  (REQ-RECON-034): the note of `live` advises this command, and each session is
+  its own commit, so a shorter wait left rows below the size `live` had just
+  reported. The wait is bounded also by `live.fresh_timeout` and the remaining
   budget after reserving 0.85 s for final hydration and serialization. If that
   reserve leaves no time, the request skips catch-up submission and waiting;
   ordinary coordinator discovery still owns pending raw work. Submitted shared

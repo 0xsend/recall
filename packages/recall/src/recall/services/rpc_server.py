@@ -154,7 +154,6 @@ _MAX_CONNECTIONS = 64
 # Contended populated snapshot workers measured up to 0.73 s. Reserve their
 # completion and caller-local copying; raw work continues after this wait.
 _FINAL_SNAPSHOT_RESERVE_SECONDS = 0.85
-_ROSTER_CATCH_UP_SECONDS = 0.25
 _ACTIVITY_HINT_LIMIT = 4096
 # The complete walk is how old-mtime imports are discovered, so its rescan period
 # stays inside the 45 s discovery floor (BRIEF) whatever `daemon.interval` says.
@@ -169,6 +168,7 @@ _INVENTORY_WALK_SECONDS = 3600.0
 _ACTIVE_OBSERVATION_SECONDS = 1.0
 _ACTIVE_PAGE_CACHE_MAX_AGE_SECONDS = 60.0
 # Bounded flush budgets when a reader or graceful shutdown commits coalesced updates.
+# `live --fresh` waits as long as `live`, whose note sends people to it.
 _COALESCE_READER_FLUSH_SECONDS = 1.0
 _COALESCE_SHUTDOWN_FLUSH_SECONDS = 5.0
 # With nothing due, only an edge or a retry deadline needs a scheduling turn.
@@ -6024,7 +6024,7 @@ class RpcServer:
                 assert budget is not None
                 timeout = min(
                     self._config.live.fresh_timeout,
-                    _ROSTER_CATCH_UP_SECONDS,
+                    _COALESCE_READER_FLUSH_SECONDS,
                     budget.remaining(reserve=_FINAL_SNAPSHOT_RESERVE_SECONDS),
                 )
                 if timeout > 0:

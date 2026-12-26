@@ -99,7 +99,8 @@ def stale_after_fresh_note(rows: list[dict[str, Any]]) -> str | None:
         else:
             explanation = (
                 " are still behind the transcript;"
-                " inspect freshness for remaining lag or source limitations"
+                f" run this again in about {RECENT_WRITE_WINDOW_SECONDS} seconds,"
+                " and inspect freshness if any stay behind"
             )
         parts.append(prefix + explanation)
     sentences = [part.removesuffix(".") + "." for part in parts[:-1]]
