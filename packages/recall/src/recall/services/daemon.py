@@ -1159,7 +1159,7 @@ def _read_beside_daemon(
             None,
             None,
             _pending_split(config, conn),
-            repair_phase=_durable_repair_phase(conn) if snapshot else None,
+            repair_phase=_durable_repair_phase(conn),
             snapshot=snapshot,
         )
     try:
@@ -1614,6 +1614,7 @@ def _daemon_status(
         config_path=str(config.config_path),
         artifact_paths=service.artifact_paths,
         runtime_status=runtime_status,
+        index_repair_phase=reads.repair_phase,
         startup_refusal=startup_refusal,
         daemon_pid=reads.daemon_pid,
         runtime_unavailable_reason=unavailable_reason,
