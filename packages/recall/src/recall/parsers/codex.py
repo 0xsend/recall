@@ -49,6 +49,7 @@ from recall.parsers.common import (
     summarize_tool_result,
 )
 from recall.parsers.compressed import CompressedCapture
+from recall.parsers.discovery import ALL_DIRECTORIES, DirectoryRule
 from recall.parsers.js_object import parse_exec_wrapper
 from recall.parsers.protocol import (
     default_discover,
@@ -244,6 +245,10 @@ class CodexParser:
     @property
     def file_pattern(self) -> str:
         return "rollout*.jsonl"
+
+    @property
+    def directory_rule(self) -> DirectoryRule:
+        return ALL_DIRECTORIES
 
     def default_roots(self) -> list[Path]:
         return [resolve_home() / ".codex/sessions"]

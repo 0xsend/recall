@@ -16,7 +16,7 @@ import pytest
 from lane_harness import Lane, build_lane
 from recall.core.config import SourceConfig
 from recall.db import open_sidecar, sidecar_path
-from recall.db.source_files import DueWork, SourceCatalog, SourceSignature
+from recall.db.source_files import SourceCatalog, SourceSignature
 
 
 @pytest.fixture
@@ -323,13 +323,13 @@ def test_active_capture_reports_unreadable_paths_and_keeps_other_observations(la
 def count_scheduling_turns(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record when each raw scheduling turn queries the catalog."""
     turns: list[float] = []
-    due_work = SourceCatalog.due_work
+    schedule_lanes = SourceCatalog.schedule_lanes
 
-    def counted(catalog: SourceCatalog, **scope: Any) -> DueWork:
+    def counted(catalog: SourceCatalog, *args: Any, **kwargs: Any) -> Any:
         turns.append(time.monotonic())
-        return due_work(catalog, **scope)
+        return schedule_lanes(catalog, *args, **kwargs)
 
-    monkeypatch.setattr(SourceCatalog, "due_work", counted)
+    monkeypatch.setattr(SourceCatalog, "schedule_lanes", counted)
     return turns
 
 

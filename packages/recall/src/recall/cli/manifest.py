@@ -1068,6 +1068,8 @@ COMMANDS: dict[str, dict[str, Any]] = {
             "discovery finds new or rewritten files, so read it twice before calling it "
             "stuck. `catalog_scan_complete` says whether every root finished a scan, "
             "`noticed_pending` counts files with reported writes awaiting observation. "
+            "`coalesced_pending` counts already-captured sessions whose recent writes are "
+            "held in the commit coalescer or an in-flight reader flush. "
             "A mark leaves after observation commits or after three failed captures; "
             "give-up lists the path in `reconciliation.error`. All enabled readiness "
             "flags stay false while `noticed_pending` is nonzero; disabled embedding "

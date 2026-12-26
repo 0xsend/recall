@@ -339,10 +339,10 @@ def test_captured_retry_keeps_active_admission_outside_the_active_roster(tmp_pat
         scheduler = FairScheduler(clock=lambda: 101.0)
         before_retry = SourceCatalog(conn, clock=lambda: 101.0)
         assert len(scheduler.select(before_retry, active_paths, limit=6)) == 6
-        # The active and recent queries run before the retry deadline; the
-        # oldest query runs after it. The retry is absent from the active roster.
-        query_times = iter((101.0, 101.0, 103.0))
-        catalog = SourceCatalog(conn, clock=lambda: next(query_times, 103.0))
+        # All three lanes now read one consistent snapshot at one clock read;
+        # once the retry deadline elapses, the oldest slot selects the retry
+        # and retains its captured-live admission.
+        catalog = SourceCatalog(conn, clock=lambda: 103.0)
         server = RpcServer(lane_config(tmp_path))
         server._checkpoint_contention_retries = 1
         selected = scheduler.select(

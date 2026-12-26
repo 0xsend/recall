@@ -29,6 +29,7 @@ from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import DaemonBusyError, DaemonUnreachableError, rpc_call_or_error
 from recall.cli.utils import (
     format_datetime,
+    render_flush_incomplete_notice,
     source_unreadable_note,
     stale_after_fresh_note,
     with_fleet_host,
@@ -219,7 +220,16 @@ def command(
 
             # A distinct method fails closed on daemons that ignore unknown filters.
             method = "recall.live" if session is None else "recall.live_by_session"
-            result = cast(dict[str, Any], rpc_call_or_error(method, rpc_params))
+            result = cast(
+                dict[str, Any],
+                rpc_call_or_error(
+                    method,
+                    rpc_params,
+                    on_notification=lambda m, p: render_flush_incomplete_notice(
+                        m, p, action="live"
+                    ),
+                ),
+            )
             sessions = cast(list[dict[str, Any]], result.get("sessions", []))
             if not result.get("watching", False):
                 typer.echo(NOT_WATCHING_NOTE, err=True)

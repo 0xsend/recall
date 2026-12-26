@@ -29,7 +29,7 @@ def test_live_preserves_coverage_continuation_and_projects_only_sessions(monkeyp
 
     calls = []
 
-    def rpc(method, params):
+    def rpc(method, params, **_kwargs):
         calls.append((method, params))
         return _page()
 

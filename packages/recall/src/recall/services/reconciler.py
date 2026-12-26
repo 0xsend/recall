@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISLNK
 from typing import Literal, Protocol
@@ -173,12 +173,15 @@ def begin_inventory_scan(
     return catalog.start_scan(source, root_path, started_at)
 
 
-def unobserved(batch: InventoryBatch, present: Mapping[str, PresentSource]) -> InventoryBatch:
+def unobserved(
+    batch: InventoryBatch, present: Mapping[str, PresentSource | tuple[object, ...]]
+) -> InventoryBatch:
     """Keep the captured sources whose observation would change the catalog.
 
-    `present` contains the root census entries for the batch's root. A source
-    it lacks is new, missing, or catalogued under another root, and is kept; the
-    writer's own comparison stays authoritative for everything kept.
+    `present` contains the root census entries (or raw observation identities)
+    for the batch's root. A source it lacks is new, missing, or catalogued
+    under another root, and is kept; the writer's own comparison stays
+    authoritative for everything kept.
     """
     return InventoryBatch(
         tuple(item for item in batch.files if not is_observed(item, present)),
@@ -187,10 +190,15 @@ def unobserved(batch: InventoryBatch, present: Mapping[str, PresentSource]) -> I
     )
 
 
-def is_observed(item: CapturedSource, present: Mapping[str, PresentSource]) -> bool:
+def is_observed(
+    item: CapturedSource, present: Mapping[str, PresentSource | tuple[object, ...]]
+) -> bool:
     """Whether the root's catalog already holds exactly this observation."""
     known = present.get(item.source_path)
-    return known is not None and known.identity == observation_identity(item.signature)
+    if known is None:
+        return False
+    identity = known.identity if isinstance(known, PresentSource) else known
+    return identity == observation_identity(item.signature)
 
 
 def persist_inventory_batch(
@@ -397,7 +405,7 @@ def iter_inventory_batches(
                 physical = item.physical
                 if not item.listed and str(physical).endswith(".jsonl.zst"):
                     physical = transcript_file(item.path)
-                after = physical.stat()
+                after = os.stat(str(physical))
                 status = item.status
                 if (status.st_dev, status.st_ino, status.st_ctime_ns, status.st_size) != (
                     after.st_dev,
@@ -446,13 +454,18 @@ def inventory_root(
     source = str(getattr(raw_source, "value", raw_source))
     root_path = str(root.resolve(strict=False))
     begin_inventory_scan(catalog, source, root_path, clock())
+    present = catalog.root_identities(source, root_path)
     count = 0
+    confirmed_count = 0
     for event in iter_inventory_batches(parser, root, clock=clock, chunk_size=chunk_size):
         if isinstance(event, InventoryBatch):
-            persist_inventory_batch(catalog, event)
             count += len(event.files)
+            filtered = unobserved(event, present)
+            confirmed_count += len(event.files) - len(filtered.files)
+            if filtered.has_updates:
+                persist_inventory_batch(catalog, filtered)
             continue
-        finish_inventory_scan(catalog, event)
+        finish_inventory_scan(catalog, event, confirmed_count=confirmed_count)
     return count
 
 
@@ -489,6 +502,8 @@ class FairScheduler:
     def __init__(self, *, clock: Callable[[], float]) -> None:
         self._clock = clock
         self._sequence = 0
+        self.last_next_retry_at: float | None = None
+        self.last_has_more_due: bool = False
 
     def select(
         self,
@@ -504,14 +519,30 @@ class FairScheduler:
     ) -> list[ScheduledSource]:
         if not 1 <= limit <= READY_LIMIT:
             raise ValueError(f"limit must be between 1 and {READY_LIMIT}")
-        active, recent, oldest = catalog.priority_pending(
-            active_paths,
-            limit=READY_LIMIT,
-            eligible_roots=eligible_roots,
-            requested_paths=requested_paths,
-            active_since_ns=active_since_ns,
-            excluded_keys=excluded_keys,
-        )
+        if type(catalog).priority_pending is not SourceCatalog.priority_pending:
+            active, recent, oldest = catalog.priority_pending(
+                active_paths,
+                limit=READY_LIMIT,
+                eligible_roots=eligible_roots,
+                requested_paths=requested_paths,
+                active_since_ns=active_since_ns,
+                excluded_keys=excluded_keys,
+            )
+            claimed_by_key: dict[str, SourceFile] = {}
+            self.last_next_retry_at = None
+        else:
+            lanes = catalog.schedule_lanes(
+                active_paths,
+                limit=READY_LIMIT,
+                eligible_roots=eligible_roots,
+                requested_paths=requested_paths,
+                active_since_ns=active_since_ns,
+                excluded_keys=excluded_keys,
+            )
+            self.last_next_retry_at = lanes.next_retry_at
+            active, recent, oldest = lanes.active, lanes.recent, lanes.oldest
+            claimed_by_key = lanes.claimed_by_key
+        all_due_keys = {item.key for item in (*active, *recent, *oldest)}
         reserved_oldest = oldest[0].key if oldest and not oldest[0].is_active else None
         selected: list[ScheduledSource] = []
         used: set[str] = set()
@@ -532,7 +563,10 @@ class FairScheduler:
                 if key in used:
                     continue
                 if key not in claims:
-                    claims[key] = catalog.claimable(candidate)
+                    if key in claimed_by_key:
+                        claims[key] = claimed_by_key[key]
+                    else:
+                        claims[key] = catalog.claimable(candidate)
                 claimed = claims[key]
                 if claimed is None:
                     used.add(key)
@@ -559,6 +593,7 @@ class FairScheduler:
             else:
                 break
         self._sequence = sequence
+        self.last_has_more_due = bool(all_due_keys - used) or bool(refused)
         return selected
 
 
@@ -585,44 +620,150 @@ def capture_source_observation(
         require_regular_source(physical, status)
     except NonRegularSourceError as error:
         return SpecialEntry(source, str(path), error)
-    transcript = CapturedSource(source, str(root), str(path), _stat_signature(status))
+    root_str = str(root)
+    path_str = str(path)
     try:
         newest, signature = capture_sidecars(parser, path)
     except OSError as error:
+        transcript = CapturedSource(source, root_str, path_str, _stat_signature(status))
         return UnreadableSidecars(transcript, error)
-    return replace(
-        transcript,
-        signature=replace(
-            transcript.signature, sidecar_mtime_ns=newest, sidecar_signature=signature
+    return CapturedSource(
+        source,
+        root_str,
+        path_str,
+        SourceSignature(
+            dev=status.st_dev,
+            inode=status.st_ino,
+            ctime_ns=status.st_ctime_ns,
+            mtime_ns=status.st_mtime_ns,
+            size=status.st_size,
+            sidecar_mtime_ns=newest,
+            sidecar_signature=signature,
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _CommitWindow:
+    first: float
+    latest: float
+    fingerprint: object
+    immediate: bool
 
 
 class Coalescer:
     """Injected-clock quiet/max debounce without resetting a source's durable age."""
 
-    def __init__(self, *, clock: Callable[[], float]) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float],
+        quiet_seconds: float = QUIET_SECONDS,
+        max_seconds: float = COALESCE_SECONDS,
+    ) -> None:
+        if quiet_seconds < 0 or max_seconds < 0:
+            raise ValueError("coalescer windows must be non-negative")
         self._clock = clock
-        self._marks: dict[str, tuple[float, float]] = {}
+        self._quiet_seconds = min(quiet_seconds, QUIET_SECONDS)
+        self._max_seconds = min(max_seconds, COALESCE_SECONDS)
+        self._marks: dict[str, _CommitWindow] = {}
 
-    def mark(self, source_path: str) -> bool:
+    @property
+    def enabled(self) -> bool:
+        return self._quiet_seconds > 0 and self._max_seconds > 0
+
+    @property
+    def max_seconds(self) -> float:
+        return self._max_seconds
+
+    def configure(self, *, quiet_seconds: float, max_seconds: float) -> None:
+        if quiet_seconds < 0 or max_seconds < 0:
+            raise ValueError("coalescer windows must be non-negative")
+        self._quiet_seconds = min(quiet_seconds, QUIET_SECONDS)
+        self._max_seconds = min(max_seconds, COALESCE_SECONDS)
+        if not self.enabled:
+            self._marks.clear()
+
+    def mark(
+        self, source_path: str, *, fingerprint: object = None, immediate: bool = False
+    ) -> bool:
+        if not self.enabled:
+            return True
         if len(self._marks) >= NOTIFICATION_LIMIT and source_path not in self._marks:
             return False
         now = self._clock()
-        first, _ = self._marks.get(source_path, (now, now))
-        self._marks[source_path] = (first, now)
+        existing = self._marks.get(source_path)
+        if existing is None:
+            self._marks[source_path] = _CommitWindow(now, now, fingerprint, immediate)
+        elif immediate or fingerprint is None or fingerprint != existing.fingerprint:
+            # An active poll can see a second write before the first raw turn.
+            # It must not take eligibility away from a resumed session.
+            self._marks[source_path] = _CommitWindow(
+                existing.first, now, fingerprint, immediate or existing.immediate
+            )
         return True
 
-    def ready(self, source_path: str) -> bool:
+    def _deadline(self, mark: _CommitWindow) -> float:
+        if mark.immediate:
+            return mark.first
+        return min(mark.first + self._max_seconds, mark.latest + self._quiet_seconds)
+
+    def is_held(self, source_path: str) -> bool:
+        return source_path in self._marks
+
+    def latest_at(self, source_path: str) -> float | None:
+        mark = self._marks.get(source_path)
+        return mark.latest if mark is not None else None
+
+    def ready_at(self, source_path: str) -> float | None:
         mark = self._marks.get(source_path)
         if mark is None:
-            return True
-        first, latest = mark
+            return None
+        return self._deadline(mark)
+
+    def ready(self, source_path: str) -> bool:
+        due = self.ready_at(source_path)
+        return due is None or self._clock() >= due
+
+    def waiting(self, *, bypass: Collection[str] = ()) -> tuple[str, ...]:
+        """Keys currently held back by their quiet/max window."""
         now = self._clock()
-        return now - first >= COALESCE_SECONDS or now - latest >= QUIET_SECONDS
+        return tuple(
+            key
+            for key, mark in self._marks.items()
+            if key not in bypass and now < self._deadline(mark)
+        )
+
+    def next_ready_at(self, *, bypass: Collection[str] = ()) -> float | None:
+        """Earliest monotonic time at which a held key becomes ready, or None."""
+        deadlines = [self._deadline(mark) for key, mark in self._marks.items() if key not in bypass]
+        return min(deadlines) if deadlines else None
+
+    def flush(self, keys: Iterable[str] | None = None) -> tuple[str, ...]:
+        """Release held keys most-recently-written first; return the keys that were held."""
+        if keys is None:
+            ordered = sorted(self._marks, key=lambda key: self._marks[key].latest, reverse=True)
+            self._marks.clear()
+            return tuple(ordered)
+        present = [key for key in dict.fromkeys(keys) if key in self._marks]
+        present.sort(key=lambda key: self._marks[key].latest, reverse=True)
+        for key in present:
+            self._marks.pop(key)
+        return tuple(present)
+
+    def ordered_keys(self, keys: Iterable[str] | None = None) -> tuple[str, ...]:
+        """Return held keys ordered most-recently-written first without releasing them."""
+        if keys is None:
+            return tuple(sorted(self._marks, key=lambda key: self._marks[key].latest, reverse=True))
+        present = [key for key in dict.fromkeys(keys) if key in self._marks]
+        present.sort(key=lambda key: self._marks[key].latest, reverse=True)
+        return tuple(present)
 
     def consume(self, source_path: str) -> None:
         self._marks.pop(source_path, None)
+
+    def clear(self) -> None:
+        self._marks.clear()
 
 
 def stat_signature(path: Path) -> SourceSignature:
@@ -650,16 +791,18 @@ SidecarIdentity = tuple[str, int, int, int, int, int] | tuple[str, None]
 def sidecar_identities(paths: Iterable[Path]) -> tuple[SidecarIdentity, ...]:
     """Stat sidecars in the given order, recording the absent ones as absent."""
     identities: list[SidecarIdentity] = []
+    stat_fn = os.stat
     for sidecar in paths:
+        sidecar_str = str(sidecar)
         try:
-            stat = sidecar.stat()
+            stat = stat_fn(sidecar_str)
         except FileNotFoundError:
-            identities.append((str(sidecar), None))
+            identities.append((sidecar_str, None))
         else:
             require_regular_source(sidecar, stat)
             identities.append(
                 (
-                    str(sidecar),
+                    sidecar_str,
                     stat.st_dev,
                     stat.st_ino,
                     stat.st_ctime_ns,
@@ -678,8 +821,14 @@ def sidecar_digest(identities: Iterable[SidecarIdentity]) -> str:
     return digest.hexdigest()
 
 
+_EMPTY_SIDECAR_DIGEST = sidecar_digest(())
+
+
 def capture_sidecars(parser: InventoryParser, path: Path) -> tuple[int, str]:
     """Fingerprint every declared sidecar, including disappearance and replacement."""
-    identities = sidecar_identities(sorted(parser.sidecar_paths(path)))
+    declared = parser.sidecar_paths(path)
+    if not declared:
+        return 0, _EMPTY_SIDECAR_DIGEST
+    identities = sidecar_identities(sorted(declared))
     newest = max((identity[4] for identity in identities if len(identity) == 6), default=0)
     return newest, sidecar_digest(identities)

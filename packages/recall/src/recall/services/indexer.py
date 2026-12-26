@@ -58,6 +58,7 @@ from recall.db.fts_sidecar import ensure_sidecar
 from recall.db.fts_sidecar_stage import KeywordStage, KeywordTurn, OwnedKeywordTurn, Publication
 from recall.db.lease import DbLease, StandaloneLifetime, TransactionCapability
 from recall.db.mutations import execute_count
+from recall.db.pending_embeds import batch_pending_embeds
 from recall.db.queries import (
     delete_removed_messages,
     delete_removed_tool_calls,
@@ -565,14 +566,29 @@ def _normalize_session_identity(
     keep their positional identity in the adopted session's namespace.
     """
     from recall.core.types import default_session_host
+    from recall.db.source_files import source_key
 
-    bound = conn.execute(
-        "SELECT s.id FROM sessions s LEFT JOIN source_files f"
-        " ON f.source = s.source AND f.source_path = s.source_path"
-        " WHERE s.source = ? AND s.source_path = ?"
-        " AND (f.session_id IS NULL OR f.session_id = s.id)",
-        [session.source.value, session.source_path],
+    catalog_row = conn.execute(
+        "SELECT session_id FROM source_files WHERE source_key = ?",
+        [source_key(session.source.value, session.source_path)],
     ).fetchone()
+    if catalog_row is not None and catalog_row[0] is not None:
+        session_row = conn.execute(
+            "SELECT id, source, source_path FROM sessions WHERE id = ?",
+            [str(catalog_row[0])],
+        ).fetchone()
+        bound = (
+            (session_row[0],)
+            if session_row is not None
+            and session_row[1] == session.source.value
+            and session_row[2] == session.source_path
+            else None
+        )
+    else:
+        bound = conn.execute(
+            "SELECT id FROM sessions WHERE source = ? AND source_path = ?",
+            [session.source.value, session.source_path],
+        ).fetchone()
     predecessors: tuple[str, ...] = ()
     if bound is not None:
         identity = str(bound[0])
@@ -623,6 +639,8 @@ def _normalize_session_identity(
 
 def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) -> None:
     """Transfer catalog ownership and publish native identity inside the content transaction."""
+    from recall.db.source_files import source_key as catalog_key
+
     lineage = session.lineage
     lineage_values = (
         (None, None, None, None)
@@ -635,20 +653,23 @@ def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) 
         )
     )
     identity = (session.source_session_id, *lineage_values)
-    row = conn.execute(
-        """SELECT f.source_key, f.session_id, s.source_session_id, s.root_source_session_id,
-               s.agent_id, s.agent_type, s.agent_description
-           FROM sessions s LEFT JOIN source_files f ON f.source = ? AND f.source_path = ?
-           WHERE s.id = ?""",
-        [session.source.value, session.source_path, session.id],
+    stored = conn.execute(
+        """SELECT source_session_id, root_source_session_id,
+               agent_id, agent_type, agent_description
+           FROM sessions WHERE id = ?""",
+        [session.id],
     ).fetchone()
-    if row is None:
+    if stored is None:
         return
-    source_key, bound_session, *stored = row
-    if source_key is not None and bound_session != session.id:
+    key = catalog_key(session.source.value, session.source_path)
+    sf_row = conn.execute(
+        "SELECT session_id FROM source_files WHERE source_key = ?",
+        [key],
+    ).fetchone()
+    if sf_row is not None and sf_row[0] != session.id:
         conn.execute(
             "UPDATE source_files SET session_id = ? WHERE source_key = ?",
-            [session.id, source_key],
+            [session.id, key],
         )
     # Only a changed identity rewrites its row (REQ-SCHEMA-007).
     if tuple(stored) != identity:
@@ -2370,20 +2391,21 @@ def _incremental_write_session(
         assert merged == 1, "session changed outside its transaction owner"
         if host is None or host != row[5]:
             _set_session_host(conn, session.id, host)
-        if session.messages:
-            _insert_messages(
-                conn,
-                session.messages,
-                stage=stage,
-                context_text=context_text,
-                context_mode=context_mode,
-            )
-        tool_calls = list(_collect_tool_calls(session))
-        if tool_calls:
-            insert_tool_calls(stage.transaction, tool_calls)
-            _stage_tool_calls(stage, tool_calls)
-        _write_tail_facts(conn, session.id, tool_calls, tail_facts)
-        _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
+        with batch_pending_embeds(stage.transaction):
+            if session.messages:
+                _insert_messages(
+                    conn,
+                    session.messages,
+                    stage=stage,
+                    context_text=context_text,
+                    context_mode=context_mode,
+                )
+            tool_calls = list(_collect_tool_calls(session))
+            if tool_calls:
+                insert_tool_calls(stage.transaction, tool_calls)
+                _stage_tool_calls(stage, tool_calls)
+            _write_tail_facts(conn, session.id, tool_calls, tail_facts)
+            _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
         _publish_session_binding(conn, session)
         if on_commit is not None:
             on_commit()
@@ -2471,18 +2493,19 @@ def _insert_new_session(
         ),
     ) as stage:
         insert_session(conn, session, last_byte_offset=last_byte_offset)
-        _insert_messages(
-            conn,
-            session.messages,
-            stage=stage,
-            context_text=context_text,
-            context_mode=context_mode,
-        )
-        tool_calls = list(_collect_tool_calls(session))
-        insert_tool_calls(stage.transaction, tool_calls)
-        _stage_tool_calls(stage, tool_calls)
-        _write_tail_facts(conn, session.id, tool_calls, tail_facts)
-        _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
+        with batch_pending_embeds(stage.transaction):
+            _insert_messages(
+                conn,
+                session.messages,
+                stage=stage,
+                context_text=context_text,
+                context_mode=context_mode,
+            )
+            tool_calls = list(_collect_tool_calls(session))
+            insert_tool_calls(stage.transaction, tool_calls)
+            _stage_tool_calls(stage, tool_calls)
+            _write_tail_facts(conn, session.id, tool_calls, tail_facts)
+            _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
         _publish_session_binding(conn, session)
         if on_commit is not None:
             on_commit()
@@ -2519,23 +2542,36 @@ def _write_tail_facts(
     mapped = {
         tool_call.id: tool_call.tool_use_id for tool_call in tool_calls if tool_call.tool_use_id
     }
-    stored = fetch_tool_use_ids(conn, list(mapped))
-    delete_tool_call_tail_facts(
-        conn,
-        sorted(
-            tool_call_id
-            for tool_call_id, tool_use_id in stored.items()
-            if mapped[tool_call_id] != tool_use_id
-        ),
-    )
-    insert_tool_use_ids(
-        conn,
-        ((tool_call_id, session_id, tool_use_id) for tool_call_id, tool_use_id in mapped.items()),
-    )
+    if mapped:
+        stored = fetch_tool_use_ids(conn, list(mapped))
+        delete_tool_call_tail_facts(
+            conn,
+            sorted(
+                tool_call_id
+                for tool_call_id, tool_use_id in stored.items()
+                if mapped[tool_call_id] != tool_use_id
+            ),
+        )
+        insert_tool_use_ids(
+            conn,
+            (
+                (tool_call_id, session_id, tool_use_id)
+                for tool_call_id, tool_use_id in mapped.items()
+                if stored.get(tool_call_id) != tool_use_id
+            ),
+            assume_absent=True,
+        )
     if not tail_facts.tool_results:
         return
+    # A call's result usually arrives in the same chunk; resolve against the
+    # chunk's just-inserted mappings first (last-write-wins, matching
+    # `resolve_tool_call_ids`) and query DuckDB only for earlier chunks.
+    local_resolved = {tool_use_id: tool_call_id for tool_call_id, tool_use_id in mapped.items()}
     wanted = [tool_result.tool_use_id for tool_result in tail_facts.tool_results]
-    resolved = resolve_tool_call_ids(conn, session_id, wanted)
+    unresolved = [tool_use_id for tool_use_id in wanted if tool_use_id not in local_resolved]
+    resolved = dict(local_resolved)
+    if unresolved:
+        resolved.update(resolve_tool_call_ids(conn, session_id, unresolved))
     insert_tool_results(
         conn,
         (
@@ -2658,37 +2694,38 @@ def _sync_existing_session(
                 f"UPDATE sessions SET {assignments} WHERE id = ?",
                 [*(value for _, value in changed_identity), session.id],
             )
-        _delete_removed_rows(
-            conn,
-            "tool_calls",
-            existing_tool_call_rows.keys(),
-            desired_tool_calls.keys(),
-            stage=stage,
-        )
-        _delete_removed_rows(
-            conn,
-            "messages",
-            existing_message_rows.keys(),
-            desired_messages.keys(),
-            stage=stage,
-        )
-        _update_session_row(
-            conn, previous_rows.session_row, session, last_byte_offset=last_byte_offset
-        )
-        _upsert_messages(
-            conn,
-            existing_message_rows,
-            desired_messages,
-            stage=stage,
-            context_text=context_text,
-            context_mode=context_mode,
-        )
-        _upsert_tool_calls(
-            conn,
-            existing_tool_call_rows,
-            desired_tool_calls,
-            stage=stage,
-        )
+        with batch_pending_embeds(stage.transaction):
+            _delete_removed_rows(
+                conn,
+                "tool_calls",
+                existing_tool_call_rows.keys(),
+                desired_tool_calls.keys(),
+                stage=stage,
+            )
+            _delete_removed_rows(
+                conn,
+                "messages",
+                existing_message_rows.keys(),
+                desired_messages.keys(),
+                stage=stage,
+            )
+            _update_session_row(
+                conn, previous_rows.session_row, session, last_byte_offset=last_byte_offset
+            )
+            _upsert_messages(
+                conn,
+                existing_message_rows,
+                desired_messages,
+                stage=stage,
+                context_text=context_text,
+                context_mode=context_mode,
+            )
+            _upsert_tool_calls(
+                conn,
+                existing_tool_call_rows,
+                desired_tool_calls,
+                stage=stage,
+            )
         # This parse replaces the session, so positions its predecessor left
         # behind go with the messages `_delete_removed_rows` just retired.
         retire_stop_markers(conn, session.id, tail_facts.stop_markers)

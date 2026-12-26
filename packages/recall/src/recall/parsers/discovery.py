@@ -16,6 +16,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import Protocol
 
 from recall.core.transcripts import (
+    CODEX_PATTERN,
     DIRECTORY_ENTRY_LIMIT,
     physical_leaf_spelling,
     physical_transcript_path,
@@ -25,6 +26,26 @@ from recall.core.transcripts import (
     transcript_identity,
     transcript_name_matches,
 )
+
+
+def _name_matcher(pattern: str) -> Callable[[str], bool]:
+    """Fast equivalent of `transcript_name_matches(name, pattern)` for one scope."""
+    if pattern == CODEX_PATTERN:
+        return lambda name: (
+            name.startswith("rollout") and (name.endswith(".jsonl") or name.endswith(".jsonl.zst"))
+        )
+    if "*" not in pattern and "?" not in pattern and "[" not in pattern:
+        return lambda name: name == pattern
+    if (
+        pattern.startswith("*")
+        and "*" not in pattern[1:]
+        and "?" not in pattern
+        and "[" not in pattern
+    ):
+        suffix = pattern[1:]
+        return lambda name: name.endswith(suffix)
+    return lambda name: transcript_name_matches(name, pattern)
+
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +68,11 @@ _CANCELLED: ContextVar[Callable[[], bool]] = ContextVar(
 )
 
 
+def _stat_directory(path: str) -> os.stat_result:
+    """Return a directory's stat result via one seam for listing and revalidation."""
+    return os.stat(path)
+
+
 @contextmanager
 def discovery_cancellation(cancelled: Callable[[], bool]) -> Generator[None, None, None]:
     token = _CANCELLED.set(cancelled)
@@ -56,10 +82,45 @@ def discovery_cancellation(cancelled: Callable[[], bool]) -> Generator[None, Non
         _CANCELLED.reset(token)
 
 
+@dataclass(frozen=True)
+class DirectoryRule:
+    """Which subdirectories below a root a discovery walk skips.
+
+    Matches on folder names, never on depth from the root, so relocated roots
+    and future deeper layouts keep working. `skip_names` names folders that
+    never hold transcripts anywhere under the source. `only_in_parent` maps a
+    parent folder name to the only child folder names to enter directly inside
+    it (used only for Antigravity's `.system_generated`, where only `logs`
+    holds transcripts).
+    """
+
+    skip_names: frozenset[str] = frozenset()
+    only_in_parent: tuple[tuple[str, frozenset[str]], ...] = ()
+
+    def enters(self, parent_name: str, child_name: str) -> bool:
+        if child_name in self.skip_names:
+            return False
+        for parent, allowed in self.only_in_parent:
+            if parent_name == parent:
+                return child_name in allowed
+        return True
+
+
+ALL_DIRECTORIES = DirectoryRule()
+
+
+def directory_rule_for(parser: DiscoveryFacts) -> DirectoryRule:
+    rule = getattr(parser, "directory_rule", ALL_DIRECTORIES)
+    assert isinstance(rule, DirectoryRule), f"invalid directory_rule: {rule!r}"
+    return rule
+
+
 _SCOPE_LOCK = threading.Lock()
 # One entry per source: every capture walks all sources in turn, so a cache
 # smaller than the source set evicts each entry before its next use.
-_SCOPE_CACHE: dict[str, tuple[tuple[str, tuple[Path, ...]], float, DiscoveryScope]] = {}
+_SCOPE_CACHE: dict[
+    str, tuple[tuple[str, DirectoryRule, tuple[Path, ...]], float, DiscoveryScope]
+] = {}
 
 
 class DiscoveryFacts(Protocol):
@@ -144,11 +205,14 @@ class DiscoveryScope:
         pattern: str,
         roots: tuple[Path, ...],
         *,
+        directory_rule: DirectoryRule = ALL_DIRECTORIES,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
         assert "/" not in pattern, "discovery patterns match encountered filenames"
         self.source = source
         self.pattern = pattern
+        self._matches_name = _name_matcher(pattern)
+        self.directory_rule = directory_rule
         self.roots = roots
         self.directories: dict[Path, Directory] = {}
         self.discovered_counts: dict[str, int] = {}
@@ -176,6 +240,10 @@ class DiscoveryScope:
         # any directory here, so a scope that met one cannot be refreshed.
         self.irregular: str | None = None
         self._configured: tuple[Path, ...] = ()
+        self._listed: dict[str, str] | None = None
+        self._dir_checks: (
+            tuple[bool, tuple[tuple[str, int, int, int, int, bool, Directory], ...]] | None
+        ) = None
 
     @property
     def complete(self) -> bool:
@@ -220,8 +288,9 @@ class DiscoveryScope:
             configured = configured_parser.roots
             raw_roots = configured_parser.default_roots() if configured is None else configured
         source = str(getattr(parser.source, "value", parser.source))
+        rule = directory_rule_for(parser)
         # Bound before canonicalization, including duplicate spellings.
-        scope = cls(source, parser.file_pattern, (), cancelled=cancelled)
+        scope = cls(source, parser.file_pattern, (), directory_rule=rule, cancelled=cancelled)
         scope.source_wide = roots is None
         scope._configured = tuple(raw_roots)
         if len(raw_roots) > ROOT_LIMIT:
@@ -242,13 +311,13 @@ class DiscoveryScope:
         if scope.source_wide:
             with _SCOPE_LOCK:
                 _SCOPE_CACHE[source] = (
-                    (parser.file_pattern, tuple(raw_roots)),
+                    (parser.file_pattern, rule, tuple(raw_roots)),
                     time.monotonic(),
                     scope,
                 )
         return scope
 
-    def _entries(self, path: Path, root: Path) -> list[os.DirEntry[str]] | None:
+    def _entries(self, path: Path | str, root: Path) -> list[os.DirEntry[str]] | None:
         entries: list[os.DirEntry[str]] = []
         try:
             with os.scandir(path) as iterator:
@@ -266,7 +335,8 @@ class DiscoveryScope:
         except OSError as error:
             self.fail(root, error)
             return None
-        return sorted(entries, key=lambda entry: entry.name)
+        entries.sort(key=lambda entry: entry.name)
+        return entries
 
     def _visit(
         self,
@@ -277,6 +347,8 @@ class DiscoveryScope:
         top: bool = False,
         parent: Path | None = None,
         entrance: Path | None = None,
+        path_str: str | None = None,
+        parent_name: str | None = None,
     ) -> None:
         if self._stopped(root) or path in self.directories:
             return
@@ -286,8 +358,9 @@ class DiscoveryScope:
         if len(self.directories) == DIRECTORY_LIMIT:
             self._limit(root, "canonical_directories")
             return
+        dir_str = str(path) if path_str is None else path_str
         try:
-            status = path.stat()
+            status = _stat_directory(dir_str)
         except FileNotFoundError as error:
             if not top:
                 self.fail(root, error)
@@ -302,42 +375,69 @@ class DiscoveryScope:
         entries = self._entries(path, root)
         if entries is None:
             return
-        transcripts, subdirectories = self._names(path, entries)
+        name_of_dir = path.name if parent_name is None else parent_name
+        matches_name = self._matches_name
+        enters = self.directory_rule.enters
+        transcripts: set[str] = set()
+        subdirectories: set[str] = set()
+        unread: list[os.DirEntry[str]] = []
+        to_visit: list[tuple[os.DirEntry[str], bool, bool]] = []
+        for entry in entries:
+            entry_name = entry.name
+            named_like_transcript = matches_name(entry_name)
+            if named_like_transcript:
+                unread.append(entry)
+            may_enter = enters(name_of_dir, entry_name)
+            if not may_enter and not named_like_transcript:
+                continue
+            irregular: str | None = None
+            try:
+                if entry.is_symlink():
+                    irregular = "symbolic link"
+                    to_visit.append((entry, named_like_transcript, may_enter))
+                elif entry.is_dir(follow_symlinks=False):
+                    if may_enter:
+                        subdirectories.add(entry_name)
+                        to_visit.append((entry, named_like_transcript, may_enter))
+                    if named_like_transcript:
+                        irregular = "directory named like a transcript"
+                elif named_like_transcript:
+                    transcripts.add(entry_name)
+            except OSError as error:
+                irregular = f"unreadable entry ({type(error).__name__})"
+                to_visit.append((entry, named_like_transcript, may_enter))
+            if irregular is not None and self.irregular is None:
+                self.irregular = f"{irregular}: {path / entry_name}"
+        identity = _identity(status)
+        self._listed = None
+        self._dir_checks = None
         self.directories[path] = Directory(
             path,
             root,
-            _identity(status),
+            identity,
             parent,
             entrance or path,
-            transcripts,
-            subdirectories,
-            settled=_settled(_identity(status), listed_at_ns),
+            frozenset(transcripts),
+            frozenset(subdirectories),
+            settled=_settled(identity, listed_at_ns),
         )
-        self._unread[path] = [
-            entry for entry in entries if transcript_name_matches(entry.name, self.pattern)
-        ]
-        for entry in entries:
+        self._unread[path] = unread
+        for entry, named_like_transcript, may_enter in to_visit:
             if self._stopped(root):
                 return
             try:
-                # d_type supplies ordinary entry kinds on APFS and common Linux
-                # filesystems; DirEntry falls back to stat when it is unknown.
-                # File contents are independently observed on every inventory.
                 if entry.is_symlink():
-                    child = path / entry.name
-                    status = entry.stat(follow_symlinks=False)
-                    selected = (
-                        transcript_file(child)
-                        if transcript_name_matches(entry.name, self.pattern)
-                        else child
-                    )
+                    child = Path(entry.path)
+                    link_status = entry.stat(follow_symlinks=False)
+                    selected = transcript_file(child) if named_like_transcript else child
                     target = Path(os.path.realpath(selected, strict=True))
                     target_status = target.stat()
                     if S_ISDIR(target_status.st_mode):
-                        if target not in self.directories:
-                            self.links.append(Link(child, target, root, _identity(status)))
-                        self._visit(target, root, depth + 1, parent=path, entrance=child)
-                    elif transcript_name_matches(entry.name, self.pattern):
+                        if may_enter:
+                            if target not in self.directories:
+                                self.links.append(Link(child, target, root, _identity(link_status)))
+                            self._visit(target, root, depth + 1, parent=path, entrance=child)
+                    elif named_like_transcript:
                         target = physical_leaf_spelling(target)
                         canonical = transcript_identity(child)
                         if canonical in self.file_links:
@@ -345,28 +445,40 @@ class DiscoveryScope:
                         if len(self.file_links) == FILE_LINK_LIMIT:
                             self._limit(root, "file_link_targets")
                             return
-                        self.links.append(Link(child, target, root, _identity(status)))
+                        self.links.append(Link(child, target, root, _identity(link_status)))
                         self.file_links.setdefault(canonical, root)
-                elif entry.is_dir(follow_symlinks=False):
-                    child = path / entry.name
-                    self._visit(child, root, depth + 1, parent=path)
+                elif may_enter and entry.is_dir(follow_symlinks=False):
+                    child_str = entry.path
+                    self._visit(
+                        Path(child_str),
+                        root,
+                        depth + 1,
+                        parent=path,
+                        path_str=child_str,
+                        parent_name=entry.name,
+                    )
             except (OSError, RuntimeError) as error:
                 self.fail(root, error)
 
     def _names(
         self, path: Path, entries: list[os.DirEntry[str]]
     ) -> tuple[frozenset[str], frozenset[str]]:
-        """The transcripts and directories in one listing; note the first irregular entry."""
+        """Transcripts and entered directories in one listing; note the first irregular entry."""
         transcripts: set[str] = set()
         subdirectories: set[str] = set()
+        parent_name = path.name
         for entry in entries:
             named_like_transcript = transcript_name_matches(entry.name, self.pattern)
+            may_enter = self.directory_rule.enters(parent_name, entry.name)
+            if not may_enter and not named_like_transcript:
+                continue
             irregular: str | None = None
             try:
                 if entry.is_symlink():
                     irregular = "symbolic link"
                 elif entry.is_dir(follow_symlinks=False):
-                    subdirectories.add(entry.name)
+                    if may_enter:
+                        subdirectories.add(entry.name)
                     if named_like_transcript:
                         irregular = "directory named like a transcript"
                 elif named_like_transcript:
@@ -380,15 +492,21 @@ class DiscoveryScope:
     def covers(self, parser: DiscoveryParser) -> bool:
         """Whether this scope was built for the parser's present configuration."""
         roots = parser.default_roots() if parser.roots is None else parser.roots
-        return self.pattern == parser.file_pattern and self._configured == tuple(roots)
+        return (
+            self.pattern == parser.file_pattern
+            and self.directory_rule == directory_rule_for(parser)
+            and self._configured == tuple(roots)
+        )
 
     def listed(self) -> dict[str, str]:
         """The owning root of every transcript in the listings held here, by its path."""
-        return {
-            os.path.join(directory.path, plain_transcript_name(name)): str(directory.root)
-            for directory in self.directories.values()
-            for name in directory.transcripts
-        }
+        if self._listed is None:
+            self._listed = {
+                os.path.join(str(directory.path), plain_transcript_name(name)): str(directory.root)
+                for directory in self.directories.values()
+                for name in directory.transcripts
+            }
+        return self._listed
 
     def refreshed(self) -> DiscoveryScope:
         """The scope as the filesystem now stands.
@@ -409,18 +527,71 @@ class DiscoveryScope:
                 except FileNotFoundError:
                     continue
                 raise WalkRequired(f"configured root appeared: {root}")
+        cached_checks = self._dir_checks
+        if cached_checks is None:
+            entries_checks = tuple(
+                (
+                    str(directory.path),
+                    directory.identity[0],
+                    directory.identity[1],
+                    directory.identity[2],
+                    directory.identity[3],
+                    directory.settled,
+                    directory,
+                )
+                for directory in self.directories.values()
+            )
+            cached_checks = (all(item[5] for item in entries_checks), entries_checks)
+            self._dir_checks = cached_checks
+        all_settled, checks = cached_checks
+        stat = _stat_directory
         changed: list[tuple[Directory, tuple[int, int, int, int]]] = []
-        for directory in self.directories.values():
-            status = os.stat(directory.path)
-            identity = _identity(status)
-            if identity == directory.identity and directory.settled:
-                continue
-            if not S_ISDIR(status.st_mode) or identity[:2] != directory.identity[:2]:
-                raise WalkRequired(f"directory replaced: {directory.path}")
-            changed.append((directory, identity))
+        if all_settled:
+            for path_str, dev, ino, ctime_ns, mtime_ns, _settled, directory in checks:
+                status = stat(path_str)
+                if (
+                    status.st_mtime_ns == mtime_ns
+                    and status.st_ctime_ns == ctime_ns
+                    and status.st_ino == ino
+                    and status.st_dev == dev
+                ):
+                    continue
+                if not S_ISDIR(status.st_mode) or status.st_dev != dev or status.st_ino != ino:
+                    raise WalkRequired(f"directory replaced: {directory.path}")
+                changed.append(
+                    (
+                        directory,
+                        (status.st_dev, status.st_ino, status.st_ctime_ns, status.st_mtime_ns),
+                    )
+                )
+        else:
+            for path_str, dev, ino, ctime_ns, mtime_ns, settled, directory in checks:
+                status = stat(path_str)
+                if (
+                    settled
+                    and status.st_mtime_ns == mtime_ns
+                    and status.st_ctime_ns == ctime_ns
+                    and status.st_ino == ino
+                    and status.st_dev == dev
+                ):
+                    continue
+                if not S_ISDIR(status.st_mode) or status.st_dev != dev or status.st_ino != ino:
+                    raise WalkRequired(f"directory replaced: {directory.path}")
+                changed.append(
+                    (
+                        directory,
+                        (status.st_dev, status.st_ino, status.st_ctime_ns, status.st_mtime_ns),
+                    )
+                )
         if not changed:
             return self
-        scope = DiscoveryScope(self.source, self.pattern, self.roots, cancelled=self._cancelled)
+        scope = DiscoveryScope(
+            self.source,
+            self.pattern,
+            self.roots,
+            directory_rule=self.directory_rule,
+            cancelled=self._cancelled,
+        )
         scope.directories = dict(self.directories)
         scope.discovered_counts = self.discovered_counts
         scope.root_spellings = self.root_spellings
@@ -444,6 +615,8 @@ class DiscoveryScope:
         gone = (directory.transcripts - transcripts) | (directory.subdirectories - subdirectories)
         if gone:
             raise WalkRequired(f"entry removed: {directory.path / min(gone)}")
+        self._listed = None
+        self._dir_checks = None
         self.directories[directory.path] = replace(
             directory,
             identity=identity,
@@ -618,11 +791,19 @@ class DiscoveryScope:
                     self.fail(canonical, f"configured root changed during scan: {spelling}")
             except (OSError, RuntimeError) as error:
                 self.fail(canonical, error)
+        stat = _stat_directory
         for directory in self.directories.values():
             if self._stopped(directory.root):
                 return False
             try:
-                changed = _identity(directory.path.stat()) != directory.identity
+                status = stat(str(directory.path))
+                dev, ino, ctime_ns, mtime_ns = directory.identity
+                changed = (
+                    status.st_mtime_ns != mtime_ns
+                    or status.st_ctime_ns != ctime_ns
+                    or status.st_ino != ino
+                    or status.st_dev != dev
+                )
             except OSError as error:
                 self.fail(directory.root, error)
                 continue
@@ -679,7 +860,7 @@ def renew_scope(scope: DiscoveryScope) -> None:
     assert scope.source_wide and scope.complete
     with _SCOPE_LOCK:
         _SCOPE_CACHE[scope.source] = (
-            (scope.pattern, scope._configured),
+            (scope.pattern, scope.directory_rule, scope._configured),
             time.monotonic(),
             scope,
         )
@@ -693,11 +874,12 @@ def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> Disco
     """
     roots = parser.default_roots() if parser.roots is None else parser.roots
     source = str(getattr(parser.source, "value", parser.source))
+    rule = directory_rule_for(parser)
     with _SCOPE_LOCK:
         cached = _SCOPE_CACHE.get(source)
     if (
         cached is not None
-        and cached[0] == (parser.file_pattern, tuple(roots))
+        and cached[0] == (parser.file_pattern, rule, tuple(roots))
         and time.monotonic() - cached[1] < _SCOPE_MAX_AGE_SECONDS
     ):
         scope = cached[2]

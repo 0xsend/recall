@@ -161,6 +161,19 @@ class ConnectionOwner:
         self._closed = False
         self._reads: dict[ReadToken, _ReadExecution] = {}
         self._reads_lock = threading.Lock()
+        self._write_gen_lock = threading.Lock()
+        self._write_generation = 0
+        self._active_writers = 0
+
+    @property
+    def write_generation(self) -> int:
+        with self._write_gen_lock:
+            return self._write_generation
+
+    def snapshot_token(self) -> int | None:
+        """Stable write generation when no writer turn is active; None while one runs."""
+        with self._write_gen_lock:
+            return self._write_generation if self._active_writers == 0 else None
 
     def _observed[T](self, operation: str, work: Callable[[], T]) -> T:
         outcome = self._jobs.inline(operation, work)
@@ -178,7 +191,21 @@ class ConnectionOwner:
                 self._connection = self._jobs.call_db("database_open", opener or self._opener)
             return self._connection
 
+    @contextmanager
+    def _writing(self) -> Generator[None, None, None]:
+        with self._write_gen_lock:
+            self._active_writers += 1
+            self._write_generation += 1
+        try:
+            yield
+        finally:
+            with self._write_gen_lock:
+                self._active_writers -= 1
+                self._write_generation += 1
+
     def _close(self) -> None:
+        with self._write_gen_lock:
+            self._write_generation += 2
         if self._connection is not None:
             connection = self._connection
             self._connection = None
@@ -194,7 +221,7 @@ class ConnectionOwner:
             self._gate.release_read()
 
     def _run[T](self, operation: str, work: Callable[[DbLease], T]) -> T:
-        with self._jobs.lease(self._open()) as lease:
+        with self._writing(), self._jobs.lease(self._open()) as lease:
             return self._observed(operation, lambda: work(lease))
 
     def run[T](self, operation: str, work: Callable[[DbLease], T]) -> T:
@@ -263,7 +290,7 @@ class ConnectionOwner:
         with self._shared():
             if self._connection is None:
                 return None
-            with self._jobs.lease(self._connection) as lease:
+            with self._writing(), self._jobs.lease(self._connection) as lease:
                 return lease.call(operation, work)
 
     def cleanup_if_open[T](
@@ -273,11 +300,13 @@ class ConnectionOwner:
         with self._shared():
             if self._connection is None:
                 return None
-            with self._jobs.lease(self._connection) as lease:
+            with self._writing(), self._jobs.lease(self._connection) as lease:
                 return lease.cleanup_call(operation, work)
 
     def recover(self, *, discard: bool) -> str:
         with self.exclusive():
+            with self._write_gen_lock:
+                self._write_generation += 2
             connection = self._connection
             if connection is None:
                 return "close_clear"

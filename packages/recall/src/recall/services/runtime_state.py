@@ -11,6 +11,7 @@ from recall.core.daemon_status import IndexRunCounts, RuntimeStatus
 from recall.core.time import to_naive_utc, utcnow_naive
 from recall.core.types import RunKind, SchedulerKind
 from recall.db.lease import DbLease, StandaloneLifetime
+from recall.db.mutations import execute_count
 from recall.db.read_snapshot import SCHEMA_MISMATCH_ERRORS
 
 
@@ -162,15 +163,15 @@ def record_run_attempt(
     attempted_at: datetime | None = None,
 ) -> datetime:
     timestamp = to_naive_utc(attempted_at) if attempted_at is not None else utcnow_naive()
-    _ensure_runtime_state_row(conn)
-    conn.execute(
-        """
+    sql = """
         UPDATE runtime_state
         SET last_attempted_at = ?, last_run_kind = ?
         WHERE singleton = TRUE
-        """,
-        [timestamp, run_kind.value],
-    )
+        """
+    params = [timestamp, run_kind.value]
+    if execute_count(conn, sql, params) == 0:
+        _ensure_runtime_state_row(conn)
+        conn.execute(sql, params)
     return timestamp
 
 

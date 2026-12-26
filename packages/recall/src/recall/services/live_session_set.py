@@ -92,6 +92,19 @@ class LiveSessionSet:
                     log_promote=False,
                 )
 
+    def record_write(self, path: Path, mtime: float, monotonic_now: float) -> bool:
+        """Refresh activity and report whether this write brought the path into the set."""
+        with self._lock:
+            resumed = path not in self._members
+            self._promote_unlocked(
+                path=path,
+                mtime=mtime,
+                monotonic_now=monotonic_now,
+                bump_event=True,
+                log_promote=True,
+            )
+            return resumed
+
     def promote(
         self,
         path: Path,
@@ -235,7 +248,7 @@ class LiveSessionSet:
             )
             self._members[path] = refreshed
             if log_promote:
-                logger.info(
+                logger.debug(
                     "refreshed live session path=%s mtime=%s bump_event=%s",
                     path,
                     mtime,

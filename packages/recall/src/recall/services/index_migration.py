@@ -166,7 +166,10 @@ def migration_status(conn: duckdb.DuckDBPyConnection) -> IndexMigrationStatus:
 
 def migration_running(conn: duckdb.DuckDBPyConnection) -> bool:
     """Whether captured sources still owe a reparse; `migration_status` has the detail."""
-    return _job(conn)["phase"] == "running"
+    row = conn.execute("SELECT phase FROM index_migration_jobs WHERE singleton").fetchone()
+    if row is None:
+        return _job(conn)["phase"] == "running"
+    return row[0] == "running"
 
 
 def captured_keys(conn: duckdb.DuckDBPyConnection) -> tuple[str, ...]:

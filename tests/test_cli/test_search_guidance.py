@@ -437,10 +437,18 @@ def test_search_notes_recent_writes_and_keeps_its_guidance(
     assert ready.exit_code == recent.exit_code == 0
     assert ready.stdout == recent.stdout
     assert "keyword index is not ready" not in recent.stderr
-    assert recent.stderr == (
+    expected_note = (
         "note: active sessions may be missing their latest messages; "
-        "recent writes are still being indexed.\n" + ready.stderr
+        "recent writes are still being indexed. "
+        "Run the search again, or run `recall show SESSION --fresh` for one session.\n"
     )
+    if not rows:
+        # When recent writes may be missing and nothing was found, omit the generic zero-hit advice.
+        assert recent.stderr == expected_note
+        assert "no matches for" not in recent.stderr
+        assert "Widen the query" not in recent.stderr
+    else:
+        assert recent.stderr == expected_note + ready.stderr
 
 
 @pytest.mark.parametrize("format_args", [["--json"], ["--format", "text"]])

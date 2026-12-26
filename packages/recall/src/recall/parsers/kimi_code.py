@@ -46,6 +46,7 @@ from recall.parsers.common import (
     resolve_home,
     summarize_tool_result,
 )
+from recall.parsers.discovery import DirectoryRule
 from recall.parsers.protocol import (
     default_discover,
     default_live_candidates,
@@ -57,6 +58,11 @@ from recall.parsers.revision import parser_revision
 # value it emits (`tool_calls`, `length`) stops the step for a reason that
 # leaves the agent owing the conversation another message.
 _TURN_ENDING_FINISH_REASON = "stop"
+# Harness directories that hold notifications, logs, tasks, tool output, or
+# file history rather than `wire.jsonl` transcripts.
+_DIRECTORY_RULE = DirectoryRule(
+    skip_names=frozenset({"notify", "logs", "tasks", "tool-results", "file-history"})
+)
 
 # Control and telemetry records. Acknowledged without diagnostics; they are
 # not conversation content. turn.prompt / turn.steer / prompt.steered
@@ -284,6 +290,10 @@ class KimiCodeParser:
     @property
     def file_pattern(self) -> str:
         return "wire.jsonl"
+
+    @property
+    def directory_rule(self) -> DirectoryRule:
+        return _DIRECTORY_RULE
 
     def default_roots(self) -> list[Path]:
         return [_sessions_root()]

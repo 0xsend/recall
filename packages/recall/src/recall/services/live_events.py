@@ -123,13 +123,19 @@ class SessionIndexedNotifier:
 
     def publish(self, event: SessionIndexed) -> None:
         """Wake every subscriber on the event's path. Never blocks."""
+        if not self._subscriptions:
+            return
         for subscription in self._subscriptions.get(live_path_key(event.path), ()):
             subscription._offer(event)
 
     def has_subscribers(self, path: str) -> bool:
+        if not self._subscriptions:
+            return False
         return bool(self._subscriptions.get(live_path_key(path)))
 
     def subscriber_count(self, path: str) -> int:
+        if not self._subscriptions:
+            return 0
         return len(self._subscriptions.get(live_path_key(path), ()))
 
     @property

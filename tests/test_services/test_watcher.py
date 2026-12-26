@@ -325,6 +325,165 @@ class TestSessionFileHandler:
         handler.on_modified(event)
         assert queue.pending_count() == 0
 
+    def test_known_file_modification_skips_path_resolution(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, tmp_path)
+        transcript = tmp_path / "s1" / "rollout-known.jsonl"
+        event = self._event(transcript)
+        handler.on_modified(event)
+        canonical = str(transcript.resolve())
+        assert queue.ready() == [canonical]
+        assert queue.settle(canonical, observed_from=time.monotonic() + 1.0)
+
+        resolutions: list[object] = []
+        original_realpath = os.path.realpath
+
+        def spy_realpath(path: Any, *args: Any, **kwargs: Any) -> Any:
+            resolutions.append(path)
+            return original_realpath(path, *args, **kwargs)
+
+        monkeypatch.setattr(os.path, "realpath", spy_realpath)
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        handler.on_modified(event)
+        assert queue.ready() == [canonical]
+        assert resolutions == []
+
+    def test_known_file_replaced_in_place_and_by_rename_is_noticed(self, tmp_path: Path) -> None:
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, tmp_path)
+        transcript = tmp_path / "s1" / "rollout-replaced.jsonl"
+        event = self._event(transcript)
+        handler.on_modified(event)
+        canonical = str(transcript.resolve())
+        assert queue.settle(canonical, observed_from=time.monotonic() + 1.0)
+
+        # In-place truncation/overwrite (same inode).
+        transcript.write_text('{"in_place": true}\n', encoding="utf-8")
+        handler.on_modified(event)
+        assert queue.ready() == [canonical]
+        assert queue.settle(canonical, observed_from=time.monotonic() + 1.0)
+
+        # Atomic rename replacement (new inode).
+        replacement = tmp_path / "s1" / "rollout-replaced.jsonl.tmp"
+        replacement.write_text('{"replaced": true}\n', encoding="utf-8")
+        replacement.replace(transcript)
+
+        handler.on_modified(event)
+        assert queue.ready() == [canonical]
+
+    def test_known_file_replaced_by_symlink_resolves_to_new_target(self, tmp_path: Path) -> None:
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, tmp_path)
+        original = tmp_path / "s1" / "rollout-orig.jsonl"
+        target = tmp_path / "s1" / "rollout-target.jsonl"
+        event = self._event(original)
+        self._event(target)
+        handler.on_modified(event)
+        orig_canonical = str(original.resolve())
+        target_canonical = str(target.resolve())
+        assert queue.ready() == [orig_canonical]
+        assert queue.settle(orig_canonical, observed_from=time.monotonic() + 1.0)
+
+        original.unlink()
+        original.symlink_to(target)
+
+        handler.on_modified(event)
+        assert queue.ready() == [target_canonical]
+
+    def test_known_file_under_moved_folder_replaced_by_link_or_dir_is_noticed(
+        self, tmp_path: Path
+    ) -> None:
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, tmp_path)
+        folder = tmp_path / "s1"
+        transcript = folder / "rollout-moved-dir.jsonl"
+        event = self._event(transcript)
+        handler.on_modified(event)
+        old_canonical = str(transcript.resolve())
+        assert queue.settle(old_canonical, observed_from=time.monotonic() + 1.0)
+
+        # Rename folder away and put a new real directory with a fresh file in its place.
+        relocated = tmp_path / "s2"
+        folder.rename(relocated)
+        folder.mkdir()
+        transcript.write_text('{"new_dir": true}\n', encoding="utf-8")
+        handler.on_modified(event)
+        assert queue.ready() == [old_canonical]
+        assert queue.settle(old_canonical, observed_from=time.monotonic() + 1.0)
+
+        # Now replace the folder with a symlink to the relocated directory.
+        transcript.unlink()
+        folder.rmdir()
+        folder.symlink_to(relocated, target_is_directory=True)
+
+        handler.on_modified(event)
+        assert queue.ready() == [str((relocated / "rollout-moved-dir.jsonl").resolve())]
+
+    def test_root_reached_through_symlink_is_noticed(self, tmp_path: Path) -> None:
+        real_root = tmp_path / "real-root"
+        real_root.mkdir()
+        link_root = tmp_path / "link-root"
+        link_root.symlink_to(real_root, target_is_directory=True)
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, link_root)
+        transcript = link_root / "s1" / "rollout-via-link.jsonl"
+        event = self._event(transcript)
+        handler.on_modified(event)
+        canonical = str((real_root / "s1" / "rollout-via-link.jsonl").resolve())
+        assert queue.ready() == [canonical]
+        assert queue.settle(canonical, observed_from=time.monotonic() + 1.0)
+
+        # Second write via the symlinked root still resolves and queues cleanly.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write('{"second": true}\n')
+        handler.on_modified(event)
+        assert queue.ready() == [canonical]
+
+    def test_case_variant_spelling_resolves_to_physical_canonical_key(self, tmp_path: Path) -> None:
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, tmp_path)
+        transcript = tmp_path / "s1" / "rollout-Case.jsonl"
+        event_exact = self._event(transcript)
+        handler.on_modified(event_exact)
+        canonical = str(transcript.resolve())
+        assert queue.ready() == [canonical]
+        assert queue.settle(canonical, observed_from=time.monotonic() + 1.0)
+
+        # On case-insensitive filesystems (macOS APFS), a differently-cased spelling
+        # refers to the same file and must still resolve to the physical spelling.
+        alt_spelling = tmp_path / "s1" / "rollout-case.jsonl"
+        alt_event = MagicMock(is_directory=False)
+        alt_event.src_path = str(alt_spelling)
+        handler.on_modified(alt_event)
+        if alt_spelling.exists():
+            assert queue.ready() == [canonical]
+        else:
+            assert queue.pending_count() == 0
+
+    def test_known_file_leaves_and_returns(self, tmp_path: Path) -> None:
+        queue = DebouncedIndexQueue(debounce=0.0)
+        handler = self._make_codex_handler(queue, tmp_path)
+        transcript = tmp_path / "s1" / "rollout-return.jsonl"
+        event = self._event(transcript)
+        handler.on_modified(event)
+        canonical = str(transcript.resolve())
+        assert queue.settle(canonical, observed_from=time.monotonic() + 1.0)
+
+        # File leaves: event must not be queued.
+        transcript.unlink()
+        handler.on_modified(event)
+        assert queue.pending_count() == 0
+
+        # File returns: event must be noticed and queued again.
+        transcript.write_text('{"returned": true}\n', encoding="utf-8")
+        handler.on_modified(event)
+        assert queue.ready() == [canonical]
+
 
 # -- inotify watch limit error handling --
 
