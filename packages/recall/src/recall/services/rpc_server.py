@@ -1049,6 +1049,7 @@ class RpcServer:
         self._commit_coalescer = Coalescer(clock=time.monotonic)
         self._commit_coalesced_paths: dict[str, SourcePath] = {}
         self._flushing_coalesced: set[SourcePath] = set()
+        self._flushing_shutdown_coalesced = False
         self._coalesce_scheduled_at: float | None = None
         self._sync_coalescer_config(self._config)
         self._fresh_jobs: dict[SourcePath, asyncio.Future[GenerationReceipt]] = {}
@@ -2319,7 +2320,7 @@ class RpcServer:
             self._require_reconciliation(config)
 
     def _require_run_completion(self) -> None:
-        if self._shutdown_event.is_set():
+        if self._shutdown_event.is_set() and not self._flushing_shutdown_coalesced:
             raise RpcError(code=APP_LOCKED, message=SHUTTING_DOWN_MESSAGE)
 
     def _cancelled_run_message(self) -> str:
@@ -4823,47 +4824,53 @@ class RpcServer:
         if not released:
             return
         deadline = time.monotonic() + _COALESCE_SHUTDOWN_FLUSH_SECONDS
-        for flushed in range(len(released)):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                logger.warning(
-                    "shutdown coalesced flush budget exhausted with %d/%d sources remaining; "
-                    "continuing shutdown because pending observations are already durable in "
-                    "source_files and will commit on next start",
-                    len(released) - flushed,
-                    len(released),
-                )
-                break
-            try:
-                worked = await asyncio.wait_for(
-                    self._serve_raw_turn(allow_during_shutdown=True),
-                    timeout=remaining,
-                )
-            except TimeoutError:
-                # Safe to continue shutdown: every coalesced source's observation was
-                # persisted to source_files before it entered the coalescer, so the next
-                # daemon start will pick up and commit any remaining pending rows.
-                logger.warning(
-                    "shutdown coalesced flush timed out with %d/%d sources remaining; "
-                    "continuing shutdown because pending observations are durable in source_files",
-                    len(released) - flushed,
-                    len(released),
-                )
-                break
-            except Exception as err:
-                # Safe to continue shutdown: observations are already durable in
-                # source_files and transcripts remain on disk, so skipping the remaining
-                # best-effort flush cannot lose data and allows clean DB close.
-                logger.warning(
-                    "shutdown coalesced flush failed after %d/%d sources (%s); "
-                    "continuing shutdown because pending observations are durable in source_files",
-                    flushed,
-                    len(released),
-                    err,
-                )
-                break
-            if not worked:
-                break
+        self._flushing_shutdown_coalesced = True
+        try:
+            for flushed in range(len(released)):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "shutdown coalesced flush budget exhausted with %d/%d sources remaining; "
+                        "continuing shutdown because pending observations are already durable in "
+                        "source_files and will commit on next start",
+                        len(released) - flushed,
+                        len(released),
+                    )
+                    break
+                try:
+                    worked = await asyncio.wait_for(
+                        self._serve_raw_turn(allow_during_shutdown=True),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    # Safe to continue shutdown: every coalesced source's observation was
+                    # persisted to source_files before it entered the coalescer, so the next
+                    # daemon start will pick up and commit any remaining pending rows.
+                    logger.warning(
+                        "shutdown coalesced flush timed out with %d/%d sources remaining; "
+                        "continuing shutdown because pending observations are durable in "
+                        "source_files",
+                        len(released) - flushed,
+                        len(released),
+                    )
+                    break
+                except Exception as err:
+                    # Safe to continue shutdown: observations are already durable in
+                    # source_files and transcripts remain on disk, so skipping the remaining
+                    # best-effort flush cannot lose data and allows clean DB close.
+                    logger.warning(
+                        "shutdown coalesced flush failed after %d/%d sources (%s); "
+                        "continuing shutdown because pending observations are durable in "
+                        "source_files",
+                        flushed,
+                        len(released),
+                        err,
+                    )
+                    break
+                if not worked:
+                    break
+        finally:
+            self._flushing_shutdown_coalesced = False
 
     @measured_async(Stage.RAW_TURN, process_cpu=True)
     async def _serve_raw_turn(self, *, allow_during_shutdown: bool = False) -> bool:
@@ -7219,7 +7226,6 @@ class RpcServer:
             )
 
     async def stop(self) -> None:
-        self._shutdown_event.set()
         try:
             await self._flush_coalesced_on_shutdown()
         except Exception as err:
@@ -7230,6 +7236,7 @@ class RpcServer:
                 "observations are durable in source_files",
                 err,
             )
+        self._shutdown_event.set()
         errors: list[BaseException] = []
 
         @contextmanager

@@ -149,10 +149,12 @@ def test_graceful_shutdown_flushes_coalesced_writes(
     lane = build_lane(tmp_path, monkeypatch)
     _inject_clock(lane)
     lane.append(lane.watched, "shutdown-waiting-line", uuid="shutdown-waiting-line")
+    lane.append(lane.unwatched, "shutdown-waiting-line-2", uuid="shutdown-waiting-line-2")
 
     async def scenario() -> None:
         await _observe_coalesced(lane, lane.watched)
-        assert lane.server._commit_coalesced_paths
+        await _observe_coalesced(lane, lane.unwatched)
+        assert len(lane.server._commit_coalesced_paths) == 2
         await lane.server.stop()
 
     asyncio.run(scenario())
@@ -162,10 +164,50 @@ def test_graceful_shutdown_flushes_coalesced_writes(
 
     conn = duckdb.connect(str(lane.server._config.db_path), read_only=True)
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM message_state WHERE content = 'shutdown-waiting-line'"
-        ).fetchone()
-        assert row is not None and row[0] == 1
+        rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM message_state "
+                "WHERE content IN ('shutdown-waiting-line', 'shutdown-waiting-line-2') "
+                "ORDER BY content"
+            ).fetchall()
+        ]
+        assert rows == ["shutdown-waiting-line", "shutdown-waiting-line-2"]
+    finally:
+        conn.close()
+
+
+def test_shutdown_after_signal_flushes_coalesced_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signal/RPC shutdown sets _shutdown_event before stop(); waiting lines still flush."""
+    lane = build_lane(tmp_path, monkeypatch)
+    _inject_clock(lane)
+    lane.append(lane.watched, "signal-waiting-line-1", uuid="signal-waiting-line-1")
+    lane.append(lane.unwatched, "signal-waiting-line-2", uuid="signal-waiting-line-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        assert len(lane.server._commit_coalesced_paths) == 2
+        lane.server.request_shutdown()
+        await lane.server.stop()
+
+    asyncio.run(scenario())
+
+    import duckdb
+
+    conn = duckdb.connect(str(lane.server._config.db_path), read_only=True)
+    try:
+        rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM message_state "
+                "WHERE content IN ('signal-waiting-line-1', 'signal-waiting-line-2') "
+                "ORDER BY content"
+            ).fetchall()
+        ]
+        assert rows == ["signal-waiting-line-1", "signal-waiting-line-2"]
     finally:
         conn.close()
 
