@@ -68,6 +68,11 @@ _CANCELLED: ContextVar[Callable[[], bool]] = ContextVar(
 )
 
 
+def _stat_directory(path: str) -> os.stat_result:
+    """Return a directory's stat result via one seam for listing and revalidation."""
+    return os.stat(path)
+
+
 @contextmanager
 def discovery_cancellation(cancelled: Callable[[], bool]) -> Generator[None, None, None]:
     token = _CANCELLED.set(cancelled)
@@ -355,7 +360,7 @@ class DiscoveryScope:
             return
         dir_str = str(path) if path_str is None else path_str
         try:
-            status = path.stat() if top else os.stat(dir_str)
+            status = _stat_directory(dir_str)
         except FileNotFoundError as error:
             if not top:
                 self.fail(root, error)
@@ -539,7 +544,7 @@ class DiscoveryScope:
             cached_checks = (all(item[5] for item in entries_checks), entries_checks)
             self._dir_checks = cached_checks
         all_settled, checks = cached_checks
-        stat = os.stat
+        stat = _stat_directory
         changed: list[tuple[Directory, tuple[int, int, int, int]]] = []
         if all_settled:
             for path_str, dev, ino, ctime_ns, mtime_ns, _settled, directory in checks:
@@ -786,16 +791,12 @@ class DiscoveryScope:
                     self.fail(canonical, f"configured root changed during scan: {spelling}")
             except (OSError, RuntimeError) as error:
                 self.fail(canonical, error)
-        stat = os.stat
+        stat = _stat_directory
         for directory in self.directories.values():
             if self._stopped(directory.root):
                 return False
             try:
-                status = (
-                    directory.path.stat()
-                    if directory.path == directory.root
-                    else stat(str(directory.path))
-                )
+                status = stat(str(directory.path))
                 dev, ino, ctime_ns, mtime_ns = directory.identity
                 changed = (
                     status.st_mtime_ns != mtime_ns
