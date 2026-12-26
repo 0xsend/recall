@@ -59,7 +59,8 @@ def test_transaction_observes_primary_before_independent_cleanup_failure(
             with turn.transaction(conn, on_failure=diagnostic) as pending:
                 conn.execute("INSERT INTO witness VALUES (17)")
                 if stage == "unregister":
-                    pending.messages((("m1", "hello", ""),))
+                    # Exceed the small-batch VALUES threshold so `_registered` runs.
+                    pending.messages(tuple((f"m{i}", "hello", "") for i in range(33)))
                 else:
                     raise primary
         assert published == [

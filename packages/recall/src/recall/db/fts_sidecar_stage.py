@@ -49,6 +49,8 @@ type KeywordKey = tuple[KeywordKind, str]
 # Largest turn whose intents are retired by listed key. The join larger turns use
 # costs 4-6 ms of CPU however few rows it retires; a 20,000-key list costs ten times the join.
 _LISTED_RETIRE_MAX = 256
+# Small intent batches skip Arrow registration and insert directly via VALUES.
+_SMALL_STAGE_MAX = 32
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class KeywordStage:
         self._writes_intents = writes_intents
         self.rows: dict[KeywordKey, _StagedRow] = {}
         self.intents: Counter[KeywordKey] = Counter()
+        self._unflushed: list[KeywordKey] = []
 
     @property
     def transaction(self) -> TransactionCapability:
@@ -102,11 +105,38 @@ class KeywordStage:
     def _stage(self, kind: KeywordKind, rows: Mapping[str, _StagedRow]) -> None:
         if not self._writes_intents or not rows:
             return
-        ids = list(rows)
+        for key, row in rows.items():
+            full_key: KeywordKey = (kind, key)
+            self.rows[full_key] = row
+            self.intents[full_key] += 1
+            self._unflushed.append(full_key)
+
+    def flush(self) -> None:
+        """Persist all queued durable intents inside the still-open transaction."""
+        if not self._writes_intents or not self._unflushed:
+            return
+        pending = self._unflushed
+        self._unflushed = []
         from recall.core.time import utcnow_naive
 
         queued_at = utcnow_naive()
-        with _registered(self._unit, "_recall_keyword_intents", kind=[kind] * len(ids), id=ids):
+        if len(pending) <= _SMALL_STAGE_MAX:
+            values_clause = ", ".join("(?, ?, 'upsert', ?)" for _ in pending)
+            params: list[object] = []
+            for kind, key in pending:
+                params.extend((kind, key, queued_at))
+            self._unit.call(
+                "keyword:stage_intents",
+                lambda conn: conn.execute(
+                    f"INSERT INTO fts_sidecar_pending(kind, id, op, queued_at) "
+                    f"VALUES {values_clause}",
+                    params,
+                ).fetchall(),
+            )
+            return
+        kinds: list[str] = [kind for kind, _key in pending]
+        ids: list[str] = [key for _kind, key in pending]
+        with _registered(self._unit, "_recall_keyword_intents", kind=kinds, id=ids):
             self._unit.call(
                 "keyword:stage_intents",
                 lambda conn: conn.execute(
@@ -115,9 +145,6 @@ class KeywordStage:
                     [queued_at],
                 ).fetchall(),
             )
-        for key, row in rows.items():
-            self.rows[(kind, key)] = row
-            self.intents[(kind, key)] += 1
 
 
 @dataclass(frozen=True)
@@ -277,6 +304,7 @@ class KeywordTurn:
             began = lease.call("keyword:transaction_id", _transaction_id)
             try:
                 yield stage
+                stage.flush()
                 if lease.call("keyword:transaction_id", _transaction_id) != began:
                     raise _TransactionReplacedError
                 lease.call("keyword:commit", lambda conn: conn.execute("COMMIT").fetchone())
@@ -293,9 +321,7 @@ class KeywordTurn:
                     if isinstance(primary, _TransactionReplacedError):
                         _rollback_if_open_on(lease)
                     else:
-                        lease.cleanup_call(
-                            "keyword:rollback", lambda conn: conn.execute("ROLLBACK").fetchone()
-                        )
+                        lease.cleanup_call("keyword:rollback", _rollback_and_clear_caches)
                 except BaseException as cleanup:
                     errors.append(cleanup)
                 if isinstance(primary, _TransactionReplacedError):
@@ -423,9 +449,18 @@ def _transaction_id(conn: duckdb.DuckDBPyConnection) -> int:
     return int(row[0])
 
 
+def _rollback_and_clear_caches(conn: duckdb.DuckDBPyConnection) -> None:
+    from recall.db.queries import clear_stop_marker_high_water
+
+    try:
+        conn.execute("ROLLBACK").fetchone()
+    finally:
+        clear_stop_marker_high_water(conn)
+
+
 def _rollback_if_open_on(lease: DbLease) -> None:
     try:
-        lease.cleanup_call("keyword:rollback", lambda conn: conn.execute("ROLLBACK").fetchone())
+        lease.cleanup_call("keyword:rollback", _rollback_and_clear_caches)
     except duckdb.TransactionException as error:
         if lease.observe(error, "keyword:rollback"):
             raise

@@ -2542,23 +2542,36 @@ def _write_tail_facts(
     mapped = {
         tool_call.id: tool_call.tool_use_id for tool_call in tool_calls if tool_call.tool_use_id
     }
-    stored = fetch_tool_use_ids(conn, list(mapped))
-    delete_tool_call_tail_facts(
-        conn,
-        sorted(
-            tool_call_id
-            for tool_call_id, tool_use_id in stored.items()
-            if mapped[tool_call_id] != tool_use_id
-        ),
-    )
-    insert_tool_use_ids(
-        conn,
-        ((tool_call_id, session_id, tool_use_id) for tool_call_id, tool_use_id in mapped.items()),
-    )
+    if mapped:
+        stored = fetch_tool_use_ids(conn, list(mapped))
+        delete_tool_call_tail_facts(
+            conn,
+            sorted(
+                tool_call_id
+                for tool_call_id, tool_use_id in stored.items()
+                if mapped[tool_call_id] != tool_use_id
+            ),
+        )
+        insert_tool_use_ids(
+            conn,
+            (
+                (tool_call_id, session_id, tool_use_id)
+                for tool_call_id, tool_use_id in mapped.items()
+                if stored.get(tool_call_id) != tool_use_id
+            ),
+            assume_absent=True,
+        )
     if not tail_facts.tool_results:
         return
+    # A call's result usually arrives in the same chunk; resolve against the
+    # chunk's just-inserted mappings first (last-write-wins, matching
+    # `resolve_tool_call_ids`) and query DuckDB only for earlier chunks.
+    local_resolved = {tool_use_id: tool_call_id for tool_call_id, tool_use_id in mapped.items()}
     wanted = [tool_result.tool_use_id for tool_result in tail_facts.tool_results]
-    resolved = resolve_tool_call_ids(conn, session_id, wanted)
+    unresolved = [tool_use_id for tool_use_id in wanted if tool_use_id not in local_resolved]
+    resolved = dict(local_resolved)
+    if unresolved:
+        resolved.update(resolve_tool_call_ids(conn, session_id, unresolved))
     insert_tool_results(
         conn,
         (

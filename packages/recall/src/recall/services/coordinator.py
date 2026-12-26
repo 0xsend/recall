@@ -1112,6 +1112,7 @@ class RawCommitResult:
     searchable_changed: bool = False
     sources: tuple[RawSourceOutcome, ...] = ()
     publication: Publication = field(default_factory=lambda: Publication("nothing"))
+    migration_running: bool = False
 
 
 def commit_prepared_raw_sources(
@@ -1274,6 +1275,7 @@ def _commit_prepared_raw_sources(
         searchable_changed=searchable_changed,
         sources=sources,
         publication=publication,
+        migration_running=result.migration_running,
     )
 
 
@@ -1506,6 +1508,7 @@ def _commit_raw_content(
         searchable_changed=searchable_changed,
         sources=sources,
         publication=publication,
+        migration_running=migrating,
     )
 
 
