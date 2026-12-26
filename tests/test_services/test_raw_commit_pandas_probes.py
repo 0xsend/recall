@@ -57,7 +57,7 @@ def counter() -> Iterator[PandasProbeCounter]:
     per process, not per row, so a throwaway commit pays it before any tally.
     """
     with PandasProbeCounter() as probe_counter:
-        _commit_probes(1, probe_counter)
+        _commit_probes(SMALL, probe_counter)
         probe_counter.take()
         yield probe_counter
 
