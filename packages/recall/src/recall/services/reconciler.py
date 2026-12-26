@@ -502,6 +502,8 @@ class FairScheduler:
     def __init__(self, *, clock: Callable[[], float]) -> None:
         self._clock = clock
         self._sequence = 0
+        self.last_next_retry_at: float | None = None
+        self.last_has_more_due: bool = False
 
     def select(
         self,
@@ -517,14 +519,30 @@ class FairScheduler:
     ) -> list[ScheduledSource]:
         if not 1 <= limit <= READY_LIMIT:
             raise ValueError(f"limit must be between 1 and {READY_LIMIT}")
-        active, recent, oldest = catalog.priority_pending(
-            active_paths,
-            limit=READY_LIMIT,
-            eligible_roots=eligible_roots,
-            requested_paths=requested_paths,
-            active_since_ns=active_since_ns,
-            excluded_keys=excluded_keys,
-        )
+        if type(catalog).priority_pending is not SourceCatalog.priority_pending:
+            active, recent, oldest = catalog.priority_pending(
+                active_paths,
+                limit=READY_LIMIT,
+                eligible_roots=eligible_roots,
+                requested_paths=requested_paths,
+                active_since_ns=active_since_ns,
+                excluded_keys=excluded_keys,
+            )
+            claimed_by_key: dict[str, SourceFile] = {}
+            self.last_next_retry_at = None
+        else:
+            lanes = catalog.schedule_lanes(
+                active_paths,
+                limit=READY_LIMIT,
+                eligible_roots=eligible_roots,
+                requested_paths=requested_paths,
+                active_since_ns=active_since_ns,
+                excluded_keys=excluded_keys,
+            )
+            self.last_next_retry_at = lanes.next_retry_at
+            active, recent, oldest = lanes.active, lanes.recent, lanes.oldest
+            claimed_by_key = lanes.claimed_by_key
+        all_due_keys = {item.key for item in (*active, *recent, *oldest)}
         reserved_oldest = oldest[0].key if oldest and not oldest[0].is_active else None
         selected: list[ScheduledSource] = []
         used: set[str] = set()
@@ -545,7 +563,10 @@ class FairScheduler:
                 if key in used:
                     continue
                 if key not in claims:
-                    claims[key] = catalog.claimable(candidate)
+                    if key in claimed_by_key:
+                        claims[key] = claimed_by_key[key]
+                    else:
+                        claims[key] = catalog.claimable(candidate)
                 claimed = claims[key]
                 if claimed is None:
                     used.add(key)
@@ -572,6 +593,7 @@ class FairScheduler:
             else:
                 break
         self._sequence = sequence
+        self.last_has_more_due = bool(all_due_keys - used) or bool(refused)
         return selected
 
 

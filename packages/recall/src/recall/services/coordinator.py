@@ -694,15 +694,35 @@ def active_observation_page(
     conn: duckdb.DuckDBPyConnection,
     cursor: str | None,
     now: float,
+    roots: tuple[tuple[str, str], ...] | None = None,
 ) -> ActiveObservationPage:
     """Page known active paths independently of notification subscriptions."""
-    roots = tuple(
-        (scope.source, str(scope.root_path))
-        for parser in all_parsers(config.sources)
-        for scope in inventory_root_scopes(parser)
-        if scope.root_path is not None
-    )
-    scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots) or "FALSE"
+    if roots is None:
+        roots = tuple(
+            (scope.source, str(scope.root_path))
+            for parser in all_parsers(config.sources)
+            for scope in inventory_root_scopes(parser)
+            if scope.root_path is not None
+        )
+    if not roots:
+        return ActiveObservationPage((), None)
+    cutoff_ns = int((now - config.daemon.live_idle_threshold) * 1e9)
+    if cursor is None:
+        fast_rows = conn.execute(
+            f"""SELECT {HELD_COLUMNS}
+                FROM source_files
+                WHERE mtime_ns >= ? AND NOT missing
+                LIMIT ?""",
+            [cutoff_ns, OBSERVATION_BATCH_LIMIT + 1],
+        ).fetchall()
+        if len(fast_rows) <= OBSERVATION_BATCH_LIMIT:
+            roots_set = set(roots)
+            matched = [
+                HeldTranscript._make(row) for row in fast_rows if (row[0], row[2]) in roots_set
+            ]
+            matched.sort(key=lambda item: source_key(item.source, item.path))
+            return ActiveObservationPage(tuple(matched), None)
+    scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots)
     rows = conn.execute(
         f"""SELECT {HELD_COLUMNS}
             FROM source_files
@@ -710,7 +730,7 @@ def active_observation_page(
               AND ({scope}) ORDER BY source_key LIMIT ?""",
         [
             cursor,
-            int((now - config.daemon.live_idle_threshold) * 1e9),
+            cutoff_ns,
             *(value for root in roots for value in root),
             OBSERVATION_BATCH_LIMIT + 1,
         ],

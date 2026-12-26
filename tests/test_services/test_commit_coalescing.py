@@ -149,10 +149,12 @@ def test_graceful_shutdown_flushes_coalesced_writes(
     lane = build_lane(tmp_path, monkeypatch)
     _inject_clock(lane)
     lane.append(lane.watched, "shutdown-waiting-line", uuid="shutdown-waiting-line")
+    lane.append(lane.unwatched, "shutdown-waiting-line-2", uuid="shutdown-waiting-line-2")
 
     async def scenario() -> None:
         await _observe_coalesced(lane, lane.watched)
-        assert lane.server._commit_coalesced_paths
+        await _observe_coalesced(lane, lane.unwatched)
+        assert len(lane.server._commit_coalesced_paths) == 2
         await lane.server.stop()
 
     asyncio.run(scenario())
@@ -162,10 +164,50 @@ def test_graceful_shutdown_flushes_coalesced_writes(
 
     conn = duckdb.connect(str(lane.server._config.db_path), read_only=True)
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM message_state WHERE content = 'shutdown-waiting-line'"
-        ).fetchone()
-        assert row is not None and row[0] == 1
+        rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM message_state "
+                "WHERE content IN ('shutdown-waiting-line', 'shutdown-waiting-line-2') "
+                "ORDER BY content"
+            ).fetchall()
+        ]
+        assert rows == ["shutdown-waiting-line", "shutdown-waiting-line-2"]
+    finally:
+        conn.close()
+
+
+def test_shutdown_after_signal_flushes_coalesced_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signal/RPC shutdown sets _shutdown_event before stop(); waiting lines still flush."""
+    lane = build_lane(tmp_path, monkeypatch)
+    _inject_clock(lane)
+    lane.append(lane.watched, "signal-waiting-line-1", uuid="signal-waiting-line-1")
+    lane.append(lane.unwatched, "signal-waiting-line-2", uuid="signal-waiting-line-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        assert len(lane.server._commit_coalesced_paths) == 2
+        lane.server.request_shutdown()
+        await lane.server.stop()
+
+    asyncio.run(scenario())
+
+    import duckdb
+
+    conn = duckdb.connect(str(lane.server._config.db_path), read_only=True)
+    try:
+        rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM message_state "
+                "WHERE content IN ('signal-waiting-line-1', 'signal-waiting-line-2') "
+                "ORDER BY content"
+            ).fetchall()
+        ]
+        assert rows == ["signal-waiting-line-1", "signal-waiting-line-2"]
     finally:
         conn.close()
 
@@ -381,3 +423,303 @@ def test_flush_orders_most_recently_written_first() -> None:
     coalescer.mark("newest", fingerprint=(3, 30))
     assert coalescer.ordered_keys() == ("newest", "middle", "older")
     assert coalescer.flush() == ("newest", "middle", "older")
+
+
+def test_watch_skips_redundant_db_writes_while_coalesced_and_commits_all_lines(
+    lane: Lane,
+) -> None:
+    """Subsequent watch events for a held session skip DB writes; commit takes latest disk state."""
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        runtime = await lane.server._construct_watch_runtime()
+        # First write persists to source_files and enters coalescer.
+        lane.append(lane.watched, "watch-skip-1", uuid="watch-skip-1")
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        key = source_key("claude_code", str(lane.watched))
+        assert lane.server._commit_coalescer.is_held(key)
+        token_after_first = lane.server._database.snapshot_token()
+        assert token_after_first is not None
+
+        # Second and third writes while held skip DB writes (snapshot_token unchanged).
+        lane.append(lane.watched, "watch-skip-2", uuid="watch-skip-2")
+        now[0] = 102.0
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert lane.server._database.snapshot_token() == token_after_first
+
+        lane.append(lane.watched, "watch-skip-3", uuid="watch-skip-3")
+        now[0] = 104.0
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert lane.server._database.snapshot_token() == token_after_first
+
+        # Once the quiet window expires, one commit ingests all three lines from disk.
+        now[0] = 109.5
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "watch-skip-1" in texts
+        assert "watch-skip-2" in texts
+        assert "watch-skip-3" in texts
+
+    asyncio.run(scenario())
+
+
+def test_unreported_append_between_capture_and_commit_found_without_walk(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append after capture with no watch event is found by active observation, not the walk."""
+    from contextlib import suppress
+
+    from recall.services import coordinator, rpc_server
+
+    now = _inject_clock(lane)
+    monkeypatch.setattr(rpc_server, "_ACTIVE_OBSERVATION_SECONDS", 0.01)
+    original_prepare = coordinator.prepare_raw_sources_on
+    injected = False
+
+    def prepare_then_silent_append(selected, parsers, **kwargs):
+        nonlocal injected
+        result = original_prepare(selected, parsers, **kwargs)
+        if not injected and selected[0].source_path == str(lane.watched):
+            injected = True
+            # Append after capture finishes with NO watch event and NO manual observation.
+            lane.append(lane.watched, "silent-after-capture", uuid="silent-after-capture")
+        return result
+
+    monkeypatch.setattr(coordinator, "prepare_raw_sources_on", prepare_then_silent_append)
+
+    async def scenario() -> None:
+        runtime = await lane.server._construct_watch_runtime()
+        lane.append(lane.watched, "held-first", uuid="held-first")
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        # Second write skipped in DB while held.
+        lane.append(lane.watched, "held-second", uuid="held-second")
+        now[0] = 102.0
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+
+        # Commit takes held-first + held-second; silent-after-capture lands after capture.
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+        assert injected
+
+        # Active observation loop (not the hourly walk) notices the unreported bytes.
+        active_task = asyncio.create_task(lane.server._run_active_observation_loop())
+        try:
+            key = source_key("claude_code", str(lane.watched))
+            async with asyncio.timeout(3.0):
+                while not lane.server._commit_coalescer.is_held(key):
+                    await asyncio.sleep(0.01)
+        finally:
+            active_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await active_task
+
+        # Advance coalescer and commit the silently appended line.
+        now[0] = 120.0
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "held-first" in texts
+        assert "held-second" in texts
+        assert "silent-after-capture" in texts
+
+    asyncio.run(scenario())
+
+
+def test_coalesced_watch_and_single_commit_do_not_spoil_raw_wakeup(lane: Lane) -> None:
+    """Coalesced watch events set _schedule_wakeup, not _raw_wakeup; last commit stays quiet."""
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        runtime = await lane.server._construct_watch_runtime()
+        lane.server._raw_wakeup.clear()
+        lane.server._schedule_wakeup.clear()
+
+        lane.append(lane.watched, "quiet-wake-1", uuid="quiet-wake-1")
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert not lane.server._raw_wakeup.is_set()
+        assert lane.server._schedule_wakeup.is_set()
+
+        # Re-observing an unchanged file sets neither wakeup.
+        lane.server._raw_wakeup.clear()
+        lane.server._schedule_wakeup.clear()
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert not lane.server._raw_wakeup.is_set()
+
+        # Committing the sole due source leaves _raw_wakeup clear (no empty rescan).
+        now[0] = 110.0
+        lane.server._raw_wakeup.clear()
+        assert await lane.server._serve_raw_turn()
+        assert not lane.server._raw_wakeup.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_empty_schedule_cache_invalidates_on_every_state_change(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty-schedule cache misses on coalescer, retry, claim, pause, and config changes."""
+    import time as time_mod
+    from dataclasses import replace
+
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        # 1. Populate cache when nothing is due.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        cached_token = lane.server._empty_raw_schedule[1]
+        # Second call reuses the cache without advancing write_generation.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._database.snapshot_token() == cached_token
+
+        # 2. Coalescer expiry invalidates cache (claimed_set shrinks) and commits.
+        lane.append(lane.watched, "cache-coalesce", uuid="cache-coalesce")
+        await _observe_coalesced(lane, lane.watched)
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+
+        # 3. Retry deadline expiry invalidates cache.
+        lane.append(lane.watched, "cache-retry", uuid="cache-retry")
+        await _observe_coalesced(lane, lane.watched)
+        key = source_key("claude_code", str(lane.watched))
+        lane.server._coalesce_consume(key)
+        future_retry = time_mod.time() + 60.0
+        await lane.server._writer_call(
+            lambda: lane.server._database.call(
+                "fixture",
+                lambda conn: conn.execute(
+                    "UPDATE source_files SET next_retry_at = ? WHERE source_key = ?",
+                    [future_retry, key],
+                ).fetchall(),
+            ),
+            "set retry",
+        )
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        assert lane.server._empty_raw_schedule[6] == future_retry
+        with monkeypatch.context() as mp:
+            mp.setattr(time_mod, "time", lambda: future_retry + 1.0)
+            assert await lane.server._serve_raw_turn()
+
+        # 4. Claim ending invalidates cache (claimed_set shrinks) and commits.
+        lane.append(lane.watched, "cache-claim", uuid="cache-claim")
+        await _observe_coalesced(lane, lane.watched)
+        lane.server._coalesce_consume(key)
+        lane.server._raw_claims[key] = lane.server._reserve_raw_preparation(
+            await lane.server._run_readonly(
+                lambda conn: SourceCatalog(conn, clock=time_mod.time).get(
+                    "claude_code", str(lane.watched)
+                )
+            ),
+            historical=False,
+        )
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        reservation = lane.server._raw_claims.pop(key)
+        lane.server._release_raw_preparation(reservation)
+        assert await lane.server._serve_raw_turn()
+
+        # 5. Pause lift clears cache; config change invalidates cache key.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        await lane.server._handle_daemon_pause({}, None)
+        await lane.server._handle_daemon_resume({}, None)
+        assert lane.server._empty_raw_schedule is None
+
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        old_threshold = lane.server._config.daemon.live_idle_threshold
+        lane.server._config = replace(
+            lane.server._config,
+            daemon=replace(lane.server._config.daemon, live_idle_threshold=old_threshold + 10),
+        )
+        token_before_cfg = lane.server._database.snapshot_token()
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._database.snapshot_token() != token_before_cfg
+
+    asyncio.run(scenario())
+
+
+def test_active_page_cache_invalidates_on_write_config_and_age(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active observation page cache hits while unchanged and misses on write, config, or age."""
+    from contextlib import suppress
+    from dataclasses import replace
+
+    from recall.services import coordinator, rpc_server
+
+    monkeypatch.setattr(rpc_server, "_ACTIVE_OBSERVATION_SECONDS", 0.005)
+    page_calls = 0
+    orig_page = coordinator.active_observation_page
+
+    def counted_page(*args, **kwargs):
+        nonlocal page_calls
+        page_calls += 1
+        return orig_page(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "active_observation_page", counted_page)
+
+    async def run_ticks(count: int) -> None:
+        ticks = 0
+        orig_load = lane.server._load_runtime_config
+
+        def counted_load():
+            nonlocal ticks
+            ticks += 1
+            return orig_load()
+
+        monkeypatch.setattr(lane.server, "_load_runtime_config", counted_load)
+        task = asyncio.create_task(lane.server._run_active_observation_loop())
+        try:
+            async with asyncio.timeout(3.0):
+                while ticks < count:
+                    await asyncio.sleep(0.005)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            monkeypatch.setattr(lane.server, "_load_runtime_config", orig_load)
+
+    async def scenario() -> None:
+        # First tick populates cache; subsequent ticks with no writes reuse it.
+        await run_ticks(4)
+        assert page_calls == 1
+
+        # Changing live_idle_threshold invalidates the cache.
+        old_threshold = lane.server._config.daemon.live_idle_threshold
+        lane.server._config = replace(
+            lane.server._config,
+            daemon=replace(lane.server._config.daemon, live_idle_threshold=old_threshold + 10),
+        )
+        await run_ticks(2)
+        assert page_calls == 2
+
+        # Advancing write generation invalidates the cache.
+        await lane.server._writer_call(
+            lambda: lane.server._database.call(
+                "fixture", lambda conn: conn.execute("SELECT 1").fetchone()
+            ),
+            "bump generation",
+        )
+        await run_ticks(2)
+        assert page_calls == 3
+
+        # Expiring the active-window age invalidates the cache.
+        cached = lane.server._active_page_cache
+        assert cached is not None
+        lane.server._active_page_cache = (
+            cached[0],
+            cached[1],
+            cached[2],
+            cached[3],
+            cached[4] - rpc_server._ACTIVE_PAGE_CACHE_MAX_AGE_SECONDS - 1.0,
+            cached[5],
+        )
+        await run_ticks(2)
+        assert page_calls == 4
+
+    asyncio.run(scenario())
