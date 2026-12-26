@@ -116,9 +116,19 @@ recall search <query> [OPTIONS]
 | `--fleet` | Query calling daemon over local RPC plus distinct inventory remotes; merge results |
 | `--fleet-inventory-only` | With --fleet, select only inventory endpoints; listed self still uses local RPC |
 | `--fleet-config` | Alternate fleet inventory path |
+| `--with-missing` | Local JSON only. Return `sessions` and `missing` even for zero hits. |
 | `--with-coverage` | With `--fleet`, wrap structured results in the v2 fleet coverage envelope |
 | `--format` | Output format: `auto`, `text`, `json`, `jsonl`, `toon` |
 | `--json` | Output results as JSON |
+
+Run `recall search "deploy" --json --with-missing` to check for gaps without reading stderr.
+Use `--fields` to select hit fields inside `sessions`. With `--cta`, read both keys under `data`.
+An empty `missing` object means no gap was reported. Status may be unavailable or disabled.
+
+- Retry after about `retry_after_seconds` for recent writes. A flush reports `waiting_sessions`, including `unknown_scope_sessions` that may fall outside your filter. If `uninspected_waiting` is true, even a zero count can miss lines.
+- For `--session`, `stored_copy_behind` means the stored copy may be stale. Try `recall show <id> --fresh`. For `unreadable`, check the file and folder before retrying.
+- `keyword_search_state` can be `recent_writes` or `unready`. For `unready`, wait for `keyword_search_ready` in `recall daemon status --json`.
+- `pending` counts discovered transcripts still awaiting indexing across the index. Check `catalog_scan_complete` and wait for the backlog to clear. A poll snapshot reflects the last index run.
 
 Results preserve attributed stored `host`; missing/empty/`local` uses the canonical
 caller locally or inventory name remotely under `--fleet`.

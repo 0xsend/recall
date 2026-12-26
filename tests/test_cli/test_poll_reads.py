@@ -397,6 +397,11 @@ def test_empty_search_unready_has_one_notice_and_owned_coverage(
     assert "1 discovered transcripts are not indexed yet" not in result.stderr
     assert result.stderr.count("keyword index is not ready") == 1
     assert "0 results with --tool bash and 0 without it" not in result.stderr
+    covered = cli_process(["search", "absent", "--mode", "keyword", "--json", "--with-missing"])
+    assert covered.returncode == 0, covered.stdout
+    missing = json.loads(covered.stdout)["missing"]
+    assert missing["pending"] == 1
+    assert missing["keyword_search_state"] == "unready"
     assert "Widen" not in result.stderr
 
 

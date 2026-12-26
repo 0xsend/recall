@@ -109,7 +109,7 @@ def pending_coverage_guidance(status: dict[str, Any] | None) -> str | None:
     """
     if status is None:
         return None
-    backlog = _coverage_backlog(status)
+    backlog = coverage_backlog(status)
     if backlog is None:
         return None
     pending, scan_complete = backlog
@@ -198,7 +198,7 @@ def _render_status_notice_from_status(
     return "; ".join(parts)
 
 
-def _coverage_backlog(status: dict[str, Any]) -> tuple[int, bool] | None:
+def coverage_backlog(status: dict[str, Any]) -> tuple[int, bool] | None:
     """Return `(pending, catalog_scan_complete)` while reconciliation is behind.
 
     `recall live` calls a page incomplete when rows it discovered are not
@@ -253,7 +253,7 @@ def _pending_coverage_notice(status: dict[str, Any]) -> str | None:
     happened". A backlog — or a catalog scan that has not finished enumerating
     the roots — means the index does not yet cover what exists.
     """
-    backlog = _coverage_backlog(status)
+    backlog = coverage_backlog(status)
     if backlog is None:
         return None
     pending, scan_complete = backlog

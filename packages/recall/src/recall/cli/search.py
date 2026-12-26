@@ -11,6 +11,7 @@ from recall.cli.contract import (
     CliError,
     ErrorCode,
     OutputFormat,
+    emit_data_with_cta,
     emit_error,
     parse_fields,
     parse_params,
@@ -26,16 +27,19 @@ from recall.cli.contract import (
 from recall.cli.cta import cta_for_search
 from recall.cli.fleet import emit_omitted_rows, emit_query_rows, validate_coverage_output
 from recall.cli.fleet_help import FLEET_COVERAGE_HELP, FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
-from recall.cli.manifest import output_fields_for
+from recall.cli.manifest import MISSING_HELP, SearchMissing, output_fields_for
 from recall.cli.rpc import rpc_call_or_error
 from recall.cli.status_notices import (
+    coverage_backlog,
     fetch_daemon_status,
     pending_coverage_guidance,
     render_status_notice_for_status,
 )
 from recall.cli.utils import (
+    RECENT_WRITE_WINDOW_SECONDS,
+    FlushIncompleteNotice,
+    emit_flush_notice,
     parse_flush_incomplete_notice,
-    render_flush_incomplete_notice,
     search_again_advice,
     search_session_note,
     with_fleet_host,
@@ -104,33 +108,25 @@ def _render_search_progress(
     project: str | None = None,
     source: str | None = None,
     session: str | None = None,
-) -> bool:
-    """Keep advisory search state on stderr, including for structured callers.
-
-    Returns True when a `flush_incomplete` notice was emitted.
-    """
+) -> FlushIncompleteNotice | None:
+    """Keep progress on stderr and retain the flush observation for JSON."""
     if method == "flush_incomplete":
-        if parse_flush_incomplete_notice(method, payload) is None:
-            return False
-        render_flush_incomplete_notice(
-            method,
-            payload,
-            action="search",
-            project=project,
-            source=source,
-            session=session,
-        )
-        return True
+        notice = parse_flush_incomplete_notice(method, payload)
+        if notice is not None:
+            emit_flush_notice(
+                notice, action="search", project=project, source=source, session=session
+            )
+        return notice
     if method != "search_progress":
-        return False
+        return None
     attempt = payload.get("attempt")
     if attempt not in (1, 2):
-        return False
+        return None
     prefix = "search" if attempt == 1 else "search (attempt 2)"
     if payload.get("state") == "waiting":
         limit = payload.get("preference_limit_ms")
         if not isinstance(limit, (int, float)) or limit < 0:
-            return False
+            return None
         line = (
             f"{prefix}: waiting for embedding drain "
             f"(preference up to {limit / 1000:g}s; request deadline 30s)"
@@ -141,16 +137,46 @@ def _render_search_progress(
             payload.get("reason")
         )
         if not isinstance(wait, (int, float)) or wait < 0 or reason is None:
-            return False
+            return None
         line = (
             f"{prefix}: embedding preference ended after {wait / 1000:.2f}s "
             f"({reason}); joining scan admission"
         )
     else:
-        return False
+        return None
     typer.echo(line, err=True)
     sys.stderr.flush()
-    return False
+    return None
+
+
+def _missing_lines(
+    *,
+    flush: FlushIncompleteNotice | None,
+    session_unreadable: bool | None,
+    keyword_state: KeywordSearchState | None,
+    recent_writes_note: str | None,
+    status: dict[str, Any] | None,
+) -> SearchMissing:
+    missing: SearchMissing = {}
+    if session_unreadable is True:
+        missing["unreadable"] = True
+    elif session_unreadable is False:
+        missing["stored_copy_behind"] = True
+        missing["retry_after_seconds"] = RECENT_WRITE_WINDOW_SECONDS
+    elif flush is not None:
+        missing["waiting_sessions"] = flush.waiting_sessions
+        missing["unknown_scope_sessions"] = flush.unknown_scope_sessions
+        missing["uninspected_waiting"] = flush.uninspected_waiting
+        missing["retry_after_seconds"] = flush.window_seconds
+    elif recent_writes_note is not None:
+        missing["keyword_search_state"] = KeywordSearchState.RECENT_WRITES
+        missing["retry_after_seconds"] = RECENT_WRITE_WINDOW_SECONDS
+    if keyword_state is KeywordSearchState.UNREADY:
+        missing["keyword_search_state"] = keyword_state
+    backlog = coverage_backlog(status) if status is not None else None
+    if backlog is not None:
+        missing["pending"], missing["catalog_scan_complete"] = backlog
+    return missing
 
 
 def _widening_mode_hint(mode: str | None) -> str:
@@ -459,6 +485,7 @@ def command(
     ),
     limit: int = typer.Option(20, "--limit", help="Maximum results to return"),
     fleet: bool = typer.Option(False, "--fleet", help=FLEET_QUERY_HELP),
+    with_missing: bool = typer.Option(False, "--with-missing", help=MISSING_HELP),
     with_coverage: bool = typer.Option(False, "--with-coverage", help=FLEET_COVERAGE_HELP),
     fleet_inventory_only: bool = typer.Option(
         False,
@@ -498,6 +525,7 @@ def command(
                 "mode",
                 "limit",
                 "fleet",
+                "with_missing",
                 "with_coverage",
                 "fleet_inventory_only",
                 "fleet_config",
@@ -519,6 +547,7 @@ def command(
                 "mode": "string",
                 "limit": "integer",
                 "fleet": "boolean",
+                "with_missing": "boolean",
                 "with_coverage": "boolean",
                 "fleet_inventory_only": "boolean",
                 "fleet_config": "string",
@@ -549,6 +578,9 @@ def command(
             raise ValueError(f"unsupported search mode: {mode}")
         limit = resolve_int_param(ctx, payload, "limit", limit)
         fleet = resolve_bool_param(ctx, payload, "fleet", fleet)
+        with_missing = resolve_bool_param(ctx, payload, "with_missing", with_missing)
+        if with_missing and (fleet or output_format != OutputFormat.JSON):
+            raise ValueError("--with-missing requires local JSON (--json without --fleet)")
         with_coverage = resolve_bool_param(ctx, payload, "with_coverage", with_coverage)
         if with_coverage:
             validate_coverage_output(fleet=fleet, output_format=output_format)
@@ -568,8 +600,8 @@ def command(
         validate_structured_fields(
             output_format=output_format,
             fields=fields_value,
-            allowed_fields=output_fields_for("search") if with_coverage else None,
-            include_cta=cta if with_coverage else False,
+            allowed_fields=output_fields_for("search") if with_coverage or with_missing else None,
+            include_cta=cta if with_coverage or with_missing else False,
         )
         if not query:
             raise CliError(
@@ -590,13 +622,13 @@ def command(
 
         top_endpoint: str | None = None
         fleet_coverage: FleetCoverage | None = None
-        flush_incomplete_emitted = False
+        flush: FlushIncompleteNotice | None = None
 
         session_unreadable: bool | None = None
         scoped_flush: dict[str, Any] | None = None
 
         def on_search_notification(method: str, payload: dict[str, Any]) -> None:
-            nonlocal flush_incomplete_emitted, scoped_flush, session_unreadable
+            nonlocal flush, scoped_flush, session_unreadable
             if session is not None:
                 # Prefer the file observation to a pending-write warning.
                 if method == "_search_session" and isinstance(payload.get("unreadable"), bool):
@@ -605,14 +637,15 @@ def command(
                 if method == "flush_incomplete":
                     scoped_flush = payload
                     return
-            if _render_search_progress(
+            notice = _render_search_progress(
                 method,
                 payload,
                 project=filters.project,
                 source=source,
                 session=session,
-            ):
-                flush_incomplete_emitted = True
+            )
+            if notice is not None:
+                flush = notice
 
         if fleet:
             if session is not None:
@@ -704,11 +737,10 @@ def command(
             search_session_note(session, unreadable=session_unreadable, has_matches=bool(results)),
             err=True,
         )
-        flush_incomplete_emitted = True
     elif scoped_flush is not None:
-        flush_incomplete_emitted = _render_search_progress(
-            "flush_incomplete", scoped_flush, session=session
-        )
+        flush = _render_search_progress("flush_incomplete", scoped_flush, session=session)
+
+    flush_incomplete_emitted = session_unreadable is not None or flush is not None
 
     # One daemon_status read serves both stderr consumers below: the
     # zero-result coverage clause (REQ-CLI-019) and the health notice
@@ -805,6 +837,24 @@ def command(
         if health_notice is not None:
             typer.echo(health_notice, err=True)
         try:
+            if with_missing:
+                missing = _missing_lines(
+                    flush=flush,
+                    session_unreadable=session_unreadable,
+                    keyword_state=keyword_state,
+                    recent_writes_note=recent_writes_note,
+                    status=status,
+                )
+                emit_data_with_cta(
+                    {"sessions": results, "missing": missing},
+                    ctas,
+                    output_format=output_format,
+                    include_cta=cta,
+                    fields=fields_value,
+                    allowed_fields=output_fields_for("search"),
+                    projection_target="sessions",
+                )
+                return
             emit_query_rows(
                 results,
                 ctas,
