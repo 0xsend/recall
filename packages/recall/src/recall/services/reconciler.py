@@ -744,14 +744,12 @@ class Coalescer:
     def waiting(self, *, bypass: Collection[str] = ()) -> tuple[str, ...]:
         """Keys currently held back by their quiet/max window.
 
-        Once any non-immediate held key reaches its deadline, other held keys
-        that have already waited at least 70% of `max_seconds` align downwards
-        to become due in the same turn (no key waits longer than quiet_seconds
-        or max_seconds, while newly marked sessions are not flushed prematurely).
-        Immediate marks do not pull held keys.
+        Once any non-immediate held key reaches its deadline, all other
+        non-immediate held keys align downwards to become due in the same turn
+        (no key waits longer than quiet_seconds or max_seconds). Immediate
+        marks do not pull held keys.
         """
         now = self._clock()
-        align_age = self._max_seconds * 0.7
         has_due_non_immediate = any(
             not mark.immediate and now >= self._deadline(mark)
             for key, mark in self._marks.items()
@@ -762,7 +760,7 @@ class Coalescer:
             for key, mark in self._marks.items()
             if key not in bypass
             and now < self._deadline(mark)
-            and not (has_due_non_immediate and not mark.immediate and now - mark.first >= align_age)
+            and not (has_due_non_immediate and not mark.immediate)
         )
 
     def next_ready_at(self, *, bypass: Collection[str] = ()) -> float | None:

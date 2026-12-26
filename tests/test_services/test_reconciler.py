@@ -376,15 +376,15 @@ def test_coalescer_aligns_held_keys_downwards_when_one_non_immediate_is_due() ->
     assert coalescer.next_ready_at() == 106.0
     coalescer.consume("resumed")
 
-    # Add a freshly marked session "c" at t=108; keep "b" active so its own
-    # deadline is 112.0. When "a" hits its 10 s max deadline at t=110.0, "b"
-    # (aged 8 s >= 7 s) aligns downwards with "a", while "c" (aged 2 s) stays held.
+    # Add another active session "c" at t=108; keep "b" active so its own
+    # deadline is 112.0. When "a" hits its 10 s max deadline at t=110.0, all
+    # non-immediate held keys ("b" and "c") align downwards into the same turn.
     now[0] = 108.0
     assert coalescer.mark("a", fingerprint=3)
     assert coalescer.mark("b", fingerprint=3)
     assert coalescer.mark("c", fingerprint=1)
     now[0] = 110.0
-    assert coalescer.waiting() == ("c",)
+    assert coalescer.waiting() == ()
 
 
 def test_fair_scheduler_respects_max_bytes_without_advancing_unserved_slot(

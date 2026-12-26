@@ -1474,6 +1474,16 @@ def _commit_raw_content(
                     current = observe_path(capture.parser, capture.observed, conn=conn)
                 if capture.read_observed:
                     item = current
+            elif (
+                capture.observed is not None
+                and capture.read_observed
+                and not current.missing
+                and current.signature == capture.observed[2]
+            ):
+                # A write observed while this source waited in the turn's batch
+                # was already read by preparation; acknowledge its generation so
+                # the same bytes are not committed a second time.
+                item = current
             if capture.error is not None or capture.result is None:
                 raise RuntimeError(capture.error or "raw preparation produced no capture")
             # A current parked source may have been explicitly reopened to

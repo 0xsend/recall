@@ -5707,7 +5707,6 @@ class RpcServer:
                             current_scheduled.source.source_path,
                         )
                         self._raw_batch_claims.pop(current_key, None)
-                        self._coalesce_consume(current_key)
                         assert current_key not in self._raw_claims and len(self._raw_claims) < 2
                         self._raw_claims[current_key] = self._reserve_raw_preparation(
                             current_scheduled.source,
