@@ -13,6 +13,15 @@ from recall.services.context_backends._text import strip_think_blocks
 
 DEFAULT_REMOTE_MODEL = "claude-haiku-4-5-20251001"
 
+# The settings that usually explain a status. Others point at the endpoint itself.
+_SETTINGS_BY_STATUS = {
+    400: "model and max_tokens",
+    401: "api_key",
+    403: "api_key",
+    404: "base_url and model",
+}
+_CAUSE_DEPTH_MAX = 10
+
 
 class AnthropicRemoteBackend:
     _load_failure: ClassVar[Exception | None] = None
@@ -45,19 +54,21 @@ class AnthropicRemoteBackend:
 
         self._ensure_loaded()
         client = self._client
-        if client is None:
+        anthropic = self._anthropic
+        if client is None or anthropic is None:
             raise RuntimeError("anthropic backend did not initialize")
 
-        response = client.messages.create(
-            model=self._model,
-            max_tokens=self._config.max_tokens,
-            messages=[
-                {
-                    "role": "user",
-                    "content": self._build_content_blocks(session, message),
-                }
-            ],
-        )
+        content = self._build_content_blocks(session, message)
+        try:
+            response = client.messages.create(
+                model=self._model,
+                max_tokens=self._config.max_tokens,
+                messages=[{"role": "user", "content": content}],
+            )
+        except anthropic.AnthropicError as err:
+            # The SDK's text quotes the answer, which can repeat session content.
+            # `from None` keeps that text out of every traceback further up.
+            raise _request_failure(err) from None
         text = _extract_response_text(response).strip()
         prefix = f"[{text}] " if text else ""
         usage = getattr(response, "usage", None)
@@ -149,15 +160,61 @@ def _render_message(message: Message) -> str:
     return f"{message.idx}:{message.role.value}: {content}"
 
 
+def _request_failure(error: Exception) -> RuntimeError:
+    """Name an SDK error by status and type, without any of its text."""
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        reason = f"HTTP {status} {type(error).__name__}"
+        settings = _SETTINGS_BY_STATUS.get(status, "base_url")
+    else:
+        reason = type(error).__name__
+        if error.__cause__ is not None:
+            reason += f" from {type(_root_cause(error.__cause__)).__name__}"
+        settings = "base_url and timeout"
+    return RuntimeError(
+        f"llm-remote request failed ({reason}); check [embedding.context] {settings}"
+    )
+
+
+def _root_cause(error: BaseException) -> BaseException:
+    # The HTTP client keeps the operating system's error only as context.
+    for _ in range(_CAUSE_DEPTH_MAX):
+        earlier = error.__cause__ or error.__context__
+        if earlier is None:
+            break
+        error = earlier
+    return error
+
+
 def _extract_response_text(response: object) -> str:
+    """Return the model's text, which is empty when the model wrote none.
+
+    The SDK does not validate a 200 answer: a web page arrives as `str` and
+    missing fields as None. Those raise, so the configured fallback applies.
+    """
     content = getattr(response, "content", None)
-    if not content:
-        return ""
+    if not isinstance(content, list):
+        raise _no_message_content(response)
     for block in content:
-        text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+        text = _block_field(block, "text")
         if isinstance(text, str):
             return strip_think_blocks(text)
+    # A model may answer with other blocks only, such as thinking.
+    if any(_block_field(block, "type") in (None, "text") for block in content):
+        raise _no_message_content(response)
     return ""
+
+
+def _block_field(block: object, field: str) -> object:
+    return block.get(field) if isinstance(block, dict) else getattr(block, field, None)
+
+
+def _no_message_content(response: object) -> RuntimeError:
+    # This reaches the log: name only the type, since the answer may be private.
+    return RuntimeError(
+        "llm-remote endpoint answered without message content "
+        f"(got {type(response).__name__}); check [embedding.context].base_url"
+    )
 
 
 def _usage_value(usage: object | None, field: str) -> int:

@@ -42,6 +42,8 @@ context prefix is identical. Tool vectors retain their existing values.
 
 Gains depend on the corpus and the queries. In a small development pilot, per-message LLM prefixes did not improve task completion over keyword retrieval; that result does not establish how other workloads or backends behave. Start with `off` or `template`, and enable an `llm-*` mode only after measuring a benefit on your own workload.
 
+When a request to `llm-remote` or `llm-codex` fails, the daemon log names the kind of failure, the HTTP status when there is one, and the setting to check. It leaves out the provider's own error text, because that text can repeat parts of the session. To read it, send a small request yourself: call the endpoint at `base_url`, or run `codex exec` with the configured model.
+
 The daemon checks configured LLM prerequisites before listening, even when
 embeddings are disabled. A missing extra, credential, executable, or proven
 native dependency failure makes startup exit 1. The diagnostic names the
@@ -71,7 +73,7 @@ min_chars = 50
 | Key | Purpose |
 |-----|---------|
 | `mode` | Context mode to use for new writes. Existing rows keep their stored mode until `--recompute-context` is used. |
-| `fallback` | Policy for transient per-message failures of an available `llm-*` backend (timeout, rate limit, network). `template` writes the template prefix and continues; `off` writes no prefix and continues; `error` aborts the run. |
+| `fallback` | Policy for transient per-message failures of an available `llm-*` backend (timeout, rate limit, network, or an `llm-remote` endpoint that answers with something other than a model message, such as a web page, or a `codex exec` run that ends without an answer). A model message with no text is not a failure: it is written with no prefix. `template` writes the template prefix and continues; `off` writes no prefix and continues; `error` aborts the run. |
 | `model` | LLM model for the `llm-*` modes. The remote and codex backends substitute their own default when this remains at the default local model value. |
 | `max_tokens` | Maximum generated prefix length for LLM modes. |
 | `batch_size` | LLM context-generation batch size during indexing. |
