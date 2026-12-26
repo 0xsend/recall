@@ -53,7 +53,7 @@ anthropic = [
 # watchdog is now a required runtime dependency; `recall[watch]` resolves to no extras.
 watch = []
 dev = [
-  "pytest>=9.1.1",
+  "pytest>=9.2.0",
   "ruff>=0.16.8",
 ]
 
