@@ -38,7 +38,14 @@ from recall.services.source_view import Explained
 SEEDS = int(os.environ.get("RECALL_LOOK_SEEDS", "12"))
 STEPS = 25
 SOURCE = Source.CLAUDE_CODE.value
-NAMES = ("p/a.jsonl", "p/b.jsonl", "q/c.jsonl", "p/a/subagents/agent-1.jsonl")
+NAMES = (
+    "p/a.jsonl",
+    "p/b.jsonl",
+    "q/c.jsonl",
+    "p/a/subagents/agent-1.jsonl",
+    "q/c/subagents/agent-2.jsonl",
+)
+SUBAGENTS = ("p/a/subagents/agent-1.jsonl", "q/c/subagents/agent-2.jsonl")
 Facts = tuple[int, int, int, int, int, int]
 
 
@@ -132,21 +139,25 @@ class Host:
     async def an_old_transcript_arrives_or_grows(self) -> None:
         self.write(self.name(), age=3600)
 
+    def _subagent(self) -> Path | None:
+        present = [self.root / name for name in SUBAGENTS if (self.root / name).exists()]
+        return self.choose.choice(present) if present else None
+
     async def a_sidecar_changes(self) -> None:
-        if (agent := self.root / NAMES[-1]).exists():
-            sidecar = agent.with_name("agent-1.meta.json")
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
             sidecar.write_text(json.dumps({"agentType": str(time.time_ns())}), encoding="utf-8")
 
     async def a_sidecar_vanishes(self) -> None:
-        if (agent := self.root / NAMES[-1]).exists():
-            sidecar = agent.with_name("agent-1.meta.json")
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
             if sidecar.exists() or sidecar.is_symlink():
                 sidecar.unlink()
 
     async def a_sidecar_is_a_link(self) -> None:
-        if (agent := self.root / NAMES[-1]).exists():
-            sidecar = agent.with_name("agent-1.meta.json")
-            target = self.home / "linked-meta.json"
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
+            target = self.home / f"linked-{agent.stem}.meta.json"
             if sidecar.exists() or sidecar.is_symlink():
                 sidecar.unlink()
             if self.choose.random() < 0.5:
@@ -154,6 +165,15 @@ class Host:
             else:
                 target.write_text(json.dumps({"agentType": str(time.time_ns())}), encoding="utf-8")
             sidecar.symlink_to(target)
+
+    async def a_sidecar_moves(self) -> None:
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
+            aside = agent.with_name(f"aside-{agent.stem}.meta.json")
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.rename(aside)
+            elif aside.exists() or aside.is_symlink():
+                aside.rename(sidecar)
 
     async def a_quiet_look_runs(self) -> None:
         await self.server._look(self.server._config, files=self.choose.choice([False, True]))
@@ -314,6 +334,11 @@ class Host:
 def test_what_is_looked_at_follows_from_the_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int
 ) -> None:
+    from recall.parsers import discovery
+
+    if seed % 2 == 1:
+        # Exercise settled-folder sidecar elision and relied_dirs invalidation immediately.
+        monkeypatch.setattr(discovery, "_TIMESTAMP_SETTLE_NS", -1)
     server = build_lane(tmp_path, monkeypatch).server
     monkeypatch.setattr(rpc_server, "_ACTIVE_OBSERVATION_SECONDS", 0.005)
     loaded = 0
@@ -334,6 +359,7 @@ def test_what_is_looked_at_follows_from_the_catalog(
         host.a_sidecar_changes,
         host.a_sidecar_vanishes,
         host.a_sidecar_is_a_link,
+        host.a_sidecar_moves,
         host.a_quiet_look_runs,
         host.a_catalog_write_between_looks,
         host.a_transcript_leaves,
