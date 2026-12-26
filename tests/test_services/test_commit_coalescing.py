@@ -158,6 +158,7 @@ def test_graceful_shutdown_flushes_coalesced_writes(
         await _observe_coalesced(lane, lane.unwatched)
         assert len(lane.server._commit_coalesced_paths) == 2
         await lane.server.stop()
+        assert lane.server._coalesced_waiting_count() == 0
 
     asyncio.run(scenario())
 
@@ -987,5 +988,26 @@ def test_search_project_scope_flushes_matching_project_without_flushing_others(
         # Beta's newer write was untouched and remains held in the coalescer.
         beta_key = source_key("claude_code", str(lane.watched))
         assert lane.server._commit_coalescer.is_held(beta_key)
+
+    asyncio.run(scenario())
+
+
+def test_coalesced_waiting_count_deduplicates_session_in_waiting_and_in_flight(
+    lane: Lane,
+) -> None:
+    """A session both re-marked in the coalescer and currently flushing counts once."""
+    _inject_clock(lane)
+    sp = SourcePath("claude_code", str(lane.watched))
+
+    async def scenario() -> None:
+        lane.append(lane.watched, "dedup-waiting-line", uuid="dedup-waiting-1")
+        await _observe_coalesced(lane, lane.watched)
+        lane.server._flushing_coalesced.add(sp)
+        try:
+            assert lane.server._coalesced_waiting_count() == 1
+            assert lane.server._coalesced_waiting_count(paths=(sp,)) == 1
+            assert lane.server._coalesced_waiting_count(source="claude_code") == 1
+        finally:
+            lane.server._flushing_coalesced.discard(sp)
 
     asyncio.run(scenario())
