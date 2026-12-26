@@ -11,6 +11,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Callable, Iterator
 from functools import cache, wraps
 from hashlib import sha256
 from pathlib import Path
@@ -355,6 +357,27 @@ def socket_dir(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mon
     directory = tmp_path_factory.mktemp("s")
     monkeypatch.chdir(directory)
     return directory
+
+
+@pytest.fixture
+def set_timezone() -> Iterator[Callable[[str], None]]:
+    """Set the process time zone, any number of times, and restore it after the test.
+
+    The C library keeps its zone until ``tzset()`` runs again, so restoring ``TZ``
+    alone would leave later tests in this test's zone. The patch is separate from
+    ``monkeypatch`` so that ``TZ`` is restored before that call.
+    """
+    patch = pytest.MonkeyPatch()
+
+    def set_zone(name: str) -> None:
+        patch.setenv("TZ", name)
+        time.tzset()
+
+    try:
+        yield set_zone
+    finally:
+        patch.undo()
+        time.tzset()
 
 
 class _LazyRpcServer:

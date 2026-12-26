@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -53,12 +54,6 @@ from recall.services.usage_harvest import LogCursor, _insert_new_events, _save_c
 from recall.services.watcher import index_single_session_on
 
 from tests.test_services.test_run_completion import _config
-
-
-def _set_tz(monkeypatch: pytest.MonkeyPatch, tz_name: str) -> None:
-    monkeypatch.setenv("TZ", tz_name)
-    if hasattr(time, "tzset"):
-        time.tzset()
 
 
 def _codex_lines(
@@ -119,9 +114,9 @@ def _codex_lines(
 
 
 def _ingest_snapshot(
-    tmp_path: Path, tz_name: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, tz_name: str, set_timezone: Callable[[str], None]
 ) -> dict[str, Any]:
-    _set_tz(monkeypatch, tz_name)
+    set_timezone(tz_name)
     root = tmp_path / tz_name.replace("/", "_")
     root.mkdir(parents=True, exist_ok=True)
     transcript = root / "rollout-2026-07-15-s1.jsonl"
@@ -245,10 +240,10 @@ def _ingest_snapshot(
 
 
 def test_chicago_and_utc_produce_identical_duckdb_rows_moves_and_wire_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    chicago = _ingest_snapshot(tmp_path, "America/Chicago", monkeypatch)
-    utc = _ingest_snapshot(tmp_path, "UTC", monkeypatch)
+    chicago = _ingest_snapshot(tmp_path, "America/Chicago", set_timezone)
+    utc = _ingest_snapshot(tmp_path, "UTC", set_timezone)
 
     assert chicago == utc
     assert chicago["session_ts"] == [
@@ -268,9 +263,9 @@ def test_chicago_and_utc_produce_identical_duckdb_rows_moves_and_wire_json(
 
 
 def test_duplicate_tool_results_first_wins_and_v2_updates_only_completed_at(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     db_path = tmp_path / "dup.duckdb"
     with duckdb.connect(str(db_path)) as conn:
         conn.execute("SET TimeZone = 'America/Chicago'")
@@ -309,7 +304,7 @@ def test_duplicate_tool_results_first_wins_and_v2_updates_only_completed_at(
 
 
 def test_wire_serializers_emit_z_and_format_datetime_localizes_text_only(
-    monkeypatch: pytest.MonkeyPatch,
+    set_timezone: Callable[[str], None],
 ) -> None:
     summer_naive_utc = datetime(2026, 7, 15, 18, 30, 0)
     winter_aware_utc = datetime(2026, 11, 22, 18, 30, 0, tzinfo=UTC)
@@ -320,12 +315,12 @@ def test_wire_serializers_emit_z_and_format_datetime_localizes_text_only(
     assert json_default(summer_naive_utc) == "2026-07-15T18:30:00Z"
     assert serialize_data(winter_aware_utc) == "2026-11-22T18:30:00Z"
 
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     assert format_datetime(summer_naive_utc) == "2026-07-15 13:30"
     assert format_datetime("2026-07-15T18:30:00Z") == "2026-07-15 13:30"
     assert format_datetime("2026-11-22T18:30:00Z") == "2026-11-22 12:30"
 
-    _set_tz(monkeypatch, "UTC")
+    set_timezone("UTC")
     assert format_datetime(summer_naive_utc) == "2026-07-15 18:30"
     assert format_datetime("2026-07-15T18:30:00Z") == "2026-07-15 18:30"
 
@@ -509,9 +504,9 @@ def test_mixed_version_fleet_entries_normalize_all_top_and_nested_timestamps() -
 
 
 def test_coordinator_v2_migration_repairs_indexed_at_atomically_and_keeps_v1_eligible(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     root = tmp_path / "coord"
     root.mkdir()
     transcript = root / "rollout-notime.jsonl"
@@ -609,9 +604,9 @@ def test_coordinator_v2_migration_repairs_indexed_at_atomically_and_keeps_v1_eli
 
 
 def test_live_roster_and_liveness_use_utc_cutoffs_under_chicago(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     now_utc = datetime(2026, 7, 15, 18, 10, 0, tzinfo=UTC)
     recent_naive_utc = datetime(2026, 7, 15, 18, 9, 0)
     old_naive_utc = datetime(2026, 7, 15, 17, 0, 0)
@@ -665,10 +660,10 @@ def test_live_roster_and_liveness_use_utc_cutoffs_under_chicago(
 
 
 def test_cross_device_move_across_schema_42_to_43_transition_retains_session_id(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
     """Pre-v2 legacy local-naive started_at must still adopt moved transcript across devices."""
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     root = tmp_path / "move_cutover"
     root.mkdir()
     old_path = root / "old.jsonl"

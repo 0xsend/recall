@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -147,71 +147,62 @@ def test_normalize_stats_filters_canonicalizes_and_rejects_blank() -> None:
 
 
 def test_filtered_analytics_under_non_utc_timezone_and_deterministic_ties(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
     """All filtered analytics bind naive UTC cutoffs (no TZ shift) and deterministic tie-breaks."""
-    monkeypatch.setenv("TZ", "America/Chicago")
-    if hasattr(time, "tzset"):
-        time.tzset()
-    try:
-        config = _config(tmp_path)
-        _seed_analytics_db(config)
-        cutoff = parse_since("2026-05-10T11:30:00Z")
+    set_timezone("America/Chicago")
+    config = _config(tmp_path)
+    _seed_analytics_db(config)
+    cutoff = parse_since("2026-05-10T11:30:00Z")
 
-        with connect(config) as conn:
-            # Filtered overview: antigravity_cli since 11:30Z -> only s-agy-new
-            ov = read_overview(config, conn, source=Source.ANTIGRAVITY_CLI, since=cutoff)
-            assert ov["sessions"] == 1
-            assert ov["messages"] == 2
-            assert ov["tool_calls"] == 3
-            assert ov["bash_calls"] == 1
-            assert ov["last_index_indexed"] is None
-            assert ov["last_context_mode"] is None
+    with connect(config) as conn:
+        # Filtered overview: antigravity_cli since 11:30Z -> only s-agy-new
+        ov = read_overview(config, conn, source=Source.ANTIGRAVITY_CLI, since=cutoff)
+        assert ov["sessions"] == 1
+        assert ov["messages"] == 2
+        assert ov["tool_calls"] == 3
+        assert ov["bash_calls"] == 1
+        assert ov["last_index_indexed"] is None
+        assert ov["last_context_mode"] is None
 
-            # Unfiltered overview preserves runtime_context_stats
-            unfiltered_ov = read_overview(config, conn)
-            assert unfiltered_ov["sessions"] == 3
-            assert unfiltered_ov["last_context_mode"] == "off"
+        # Unfiltered overview preserves runtime_context_stats
+        unfiltered_ov = read_overview(config, conn)
+        assert unfiltered_ov["sessions"] == 3
+        assert unfiltered_ov["last_context_mode"] == "off"
 
-            # Tool usage filtered by source + since
-            tools = analytics.tool_usage(
-                source=Source.ANTIGRAVITY_CLI, since=cutoff, config=config, conn=conn
-            )
-            assert [(t.tool_name, t.count) for t in tools] == [
-                ("read_file", 2),
-                ("run_command", 1),
-            ]
+        # Tool usage filtered by source + since
+        tools = analytics.tool_usage(
+            source=Source.ANTIGRAVITY_CLI, since=cutoff, config=config, conn=conn
+        )
+        assert [(t.tool_name, t.count) for t in tools] == [
+            ("read_file", 2),
+            ("run_command", 1),
+        ]
 
-            # Bash breakdown & suggestions filtered by source
-            bash_agy = analytics.bash_breakdown(
-                source=Source.ANTIGRAVITY_CLI, config=config, conn=conn
-            )
-            assert [(b.bash_base, b.bash_sub, b.count) for b in bash_agy] == [("git", "status", 1)]
-            sug, skip = analytics.bash_suggestions(source=Source.CODEX, config=config, conn=conn)
-            assert [s.pattern for s in sug] == ["git diff"]
-            assert sug[0].confidence == "review"
-            assert [s.pattern for s in skip] == ["rm *"]
+        # Bash breakdown & suggestions filtered by source
+        bash_agy = analytics.bash_breakdown(source=Source.ANTIGRAVITY_CLI, config=config, conn=conn)
+        assert [(b.bash_base, b.bash_sub, b.count) for b in bash_agy] == [("git", "status", 1)]
+        sug, skip = analytics.bash_suggestions(source=Source.CODEX, config=config, conn=conn)
+        assert [s.pattern for s in sug] == ["git diff"]
+        assert sug[0].confidence == "review"
+        assert [s.pattern for s in skip] == ["rm *"]
 
-            # Token usage tie-break: equal sums (240 each) sort org/repo-a before org/repo-b
-            toks = analytics.token_usage(since=cutoff, config=config, conn=conn)
-            assert [t.repo for t in toks] == ["org/repo-a", "org/repo-b"]
+        # Token usage tie-break: equal sums (240 each) sort org/repo-a before org/repo-b
+        toks = analytics.token_usage(since=cutoff, config=config, conn=conn)
+        assert [t.repo for t in toks] == ["org/repo-a", "org/repo-b"]
 
-            # Usage by source filtered by source + since; tie-break over (source, model, host)
-            usage_agy = analytics.usage_by_source(
-                source=Source.ANTIGRAVITY_CLI, since=cutoff, config=config, conn=conn
-            )
-            assert len(usage_agy) == 1
-            assert usage_agy[0].source == "antigravity_cli"
-            assert usage_agy[0].input_tokens == 200
-            assert usage_agy[0].fresh_input_tokens == 150
+        # Usage by source filtered by source + since; tie-break over (source, model, host)
+        usage_agy = analytics.usage_by_source(
+            source=Source.ANTIGRAVITY_CLI, since=cutoff, config=config, conn=conn
+        )
+        assert len(usage_agy) == 1
+        assert usage_agy[0].source == "antigravity_cli"
+        assert usage_agy[0].input_tokens == 200
+        assert usage_agy[0].fresh_input_tokens == 150
 
-            usage_all_recent = analytics.usage_by_source(since=cutoff, config=config, conn=conn)
-            # Equal total tokens (240 each): antigravity_cli sorts before codex
-            assert [u.source for u in usage_all_recent] == ["antigravity_cli", "codex"]
-    finally:
-        monkeypatch.delenv("TZ", raising=False)
-        if hasattr(time, "tzset"):
-            time.tzset()
+        usage_all_recent = analytics.usage_by_source(since=cutoff, config=config, conn=conn)
+        # Equal total tokens (240 each): antigravity_cli sorts before codex
+        assert [u.source for u in usage_all_recent] == ["antigravity_cli", "codex"]
 
 
 def test_rpc_server_filtered_stats_and_legacy_usage_validation(tmp_path: Path) -> None:

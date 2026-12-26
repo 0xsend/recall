@@ -14,13 +14,11 @@ write -> read -> notice path.
 
 from __future__ import annotations
 
-import time
-from collections.abc import Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import pytest
 from recall import _native
 from recall.cli.status_notices import (
     _freshness_staleness_notice,
@@ -30,24 +28,6 @@ from recall.core.daemon_status import IndexRunCounts
 from recall.core.types import RunKind
 from recall.db.schema import ensure_schema
 from recall.services.runtime_state import load_runtime_status_from_conn, record_run_success
-
-
-@pytest.fixture
-def behind_utc_tz(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Force a process tz behind UTC (UTC-3, no DST) and restore libc state on teardown.
-
-    DuckDB converts an aware datetime to the *process-local* zone (libc), not its
-    ``SET TimeZone`` session var, so the bug is driven with ``TZ`` + ``tzset()``.
-    Teardown must call ``tzset()`` again or the restored ``TZ`` never takes and
-    later tests inherit America/Sao_Paulo.
-    """
-    monkeypatch.setenv("TZ", "America/Sao_Paulo")
-    time.tzset()
-    try:
-        yield
-    finally:
-        monkeypatch.undo()
-        time.tzset()
 
 
 def _status_from_conn(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
@@ -77,7 +57,12 @@ def _status_from_conn(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     }
 
 
-def test_fresh_run_not_reported_stale_in_non_utc_tz(tmp_path: Path, behind_utc_tz: None) -> None:
+def test_fresh_run_not_reported_stale_in_non_utc_tz(
+    tmp_path: Path, set_timezone: Callable[[str], None]
+) -> None:
+    # Behind UTC, with no DST. DuckDB converts an aware datetime to the process-local
+    # zone, not its ``SET TimeZone`` session var.
+    set_timezone("America/Sao_Paulo")
     conn = _native.duckdb_connect(str(tmp_path / "recall.duckdb"))
     try:
         ensure_schema(conn)
