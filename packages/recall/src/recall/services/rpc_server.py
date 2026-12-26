@@ -4823,16 +4823,44 @@ class RpcServer:
         if not released:
             return
         deadline = time.monotonic() + _COALESCE_SHUTDOWN_FLUSH_SECONDS
-        for _ in range(len(released)):
+        for flushed in range(len(released)):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                logger.warning(
+                    "shutdown coalesced flush budget exhausted with %d/%d sources remaining; "
+                    "continuing shutdown because pending observations are already durable in "
+                    "source_files and will commit on next start",
+                    len(released) - flushed,
+                    len(released),
+                )
                 break
             try:
                 worked = await asyncio.wait_for(
                     self._serve_raw_turn(allow_during_shutdown=True),
                     timeout=remaining,
                 )
-            except (TimeoutError, Exception):
+            except TimeoutError:
+                # Safe to continue shutdown: every coalesced source's observation was
+                # persisted to source_files before it entered the coalescer, so the next
+                # daemon start will pick up and commit any remaining pending rows.
+                logger.warning(
+                    "shutdown coalesced flush timed out with %d/%d sources remaining; "
+                    "continuing shutdown because pending observations are durable in source_files",
+                    len(released) - flushed,
+                    len(released),
+                )
+                break
+            except Exception as err:
+                # Safe to continue shutdown: observations are already durable in
+                # source_files and transcripts remain on disk, so skipping the remaining
+                # best-effort flush cannot lose data and allows clean DB close.
+                logger.warning(
+                    "shutdown coalesced flush failed after %d/%d sources (%s); "
+                    "continuing shutdown because pending observations are durable in source_files",
+                    flushed,
+                    len(released),
+                    err,
+                )
                 break
             if not worked:
                 break
@@ -7192,8 +7220,16 @@ class RpcServer:
 
     async def stop(self) -> None:
         self._shutdown_event.set()
-        with suppress(Exception):
+        try:
             await self._flush_coalesced_on_shutdown()
+        except Exception as err:
+            # Safe to continue shutdown: coalesced observations were already persisted
+            # to source_files before entering the coalescer and will commit on next start.
+            logger.warning(
+                "shutdown coalesced flush aborted (%s); continuing shutdown because pending "
+                "observations are durable in source_files",
+                err,
+            )
         errors: list[BaseException] = []
 
         @contextmanager
