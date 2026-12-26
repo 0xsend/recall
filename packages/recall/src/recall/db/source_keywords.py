@@ -65,6 +65,11 @@ class SourceSelection:
     def inspect_on(self, unit: DbLease | TransactionCapability) -> tuple[KeywordMembership, ...]:
         return unit.call("source:keyword_membership", self.inspect)
 
+    def inspect_with_pending_on(
+        self, unit: DbLease | TransactionCapability
+    ) -> tuple[tuple[KeywordMembership, ...], bool]:
+        return unit.call("source:keyword_membership", self.inspect_with_pending)
+
     def inspect(self, conn: duckdb.DuckDBPyConnection) -> tuple[KeywordMembership, ...]:
         memberships, _any_pending = self.inspect_with_pending(conn)
         return memberships

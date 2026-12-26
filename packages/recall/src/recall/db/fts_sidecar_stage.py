@@ -149,6 +149,8 @@ class Publication:
         """Read unresolved membership for this publication's exact keys."""
         if not self.applied:
             return False
+        if len(self.applied) <= _LISTED_RETIRE_MAX:
+            return transaction.call("keyword:scope_pending", self._scope_pending_listed)
         kinds, ids = zip(*self.applied, strict=True)
         with _registered(transaction, "_recall_keyword_scope", kind=list(kinds), id=list(ids)):
             row = transaction.call(
@@ -160,6 +162,15 @@ class Publication:
             )
         assert row is not None
         return bool(row[0])
+
+    def _scope_pending_listed(self, conn: duckdb.DuckDBPyConnection) -> bool:
+        from recall.db.queries import id_set_predicate
+
+        predicate, parameters = id_set_predicate("id", [key for _kind, key in self.applied])
+        rows = conn.execute(
+            f"SELECT kind, id FROM fts_sidecar_pending WHERE {predicate}", parameters
+        ).fetchall()
+        return any((str(kind), str(key)) in self.applied for kind, key in rows)
 
     def _retire(self, unit: DbLease | TransactionCapability) -> bool:
         if not self.applied:

@@ -22,6 +22,7 @@ from recall.core.time import to_naive_utc, utcnow_naive
 from recall.core.types import RunKind
 from recall.db.fts_sidecar_stage import Publication
 from recall.db.lease import CompletionPermit, CompletionRelease, DbLease, TransactionCapability
+from recall.db.mutations import execute_count
 from recall.db.repair import RepairRow, load_repair_row, save_repair_row
 from recall.db.source_keywords import KeywordMembership, PendingKeywords, SourceSelection
 from recall.services.repair_events import EventStorageError, serialized_events
@@ -128,6 +129,11 @@ class SourceBatch:
     def inspect_in(self, transaction: TransactionCapability) -> tuple[KeywordMembership, ...]:
         return SourceSelection(self.paths).inspect_on(transaction)
 
+    def inspect_with_pending_in(
+        self, transaction: TransactionCapability
+    ) -> tuple[tuple[KeywordMembership, ...], bool]:
+        return SourceSelection(self.paths).inspect_with_pending_on(transaction)
+
 
 def index_record(run_kind: RunKind, attempted_at: datetime, summary: IndexSummary) -> RunRecord:
     return RunRecord(
@@ -210,8 +216,11 @@ class PreparedCompletion:
         self, transaction: TransactionCapability, evidence: _ScopeEvidence
     ) -> _Finalized:
         self.publication.retire_on(transaction)
-        memberships = evidence.source_batch.inspect_in(transaction) if evidence.source_batch else ()
-        completion = self._qualify_in(transaction, evidence, memberships)
+        if evidence.source_batch is not None:
+            memberships, any_pending = evidence.source_batch.inspect_with_pending_in(transaction)
+        else:
+            memberships, any_pending = (), True
+        completion = self._qualify_in(transaction, evidence, memberships, any_pending=any_pending)
         return _Finalized(completion, memberships)
 
     def _qualify_in(
@@ -219,6 +228,8 @@ class PreparedCompletion:
         transaction: TransactionCapability,
         evidence: _ScopeEvidence,
         memberships: tuple[KeywordMembership, ...],
+        *,
+        any_pending: bool = True,
     ) -> RunCompletion:
         if evidence.cancelled is not None:
             return Cancelled(self.record, evidence.cancelled)
@@ -230,7 +241,7 @@ class PreparedCompletion:
             return Partial(self.record, problem)
         if self.publication.outcome in {"deferred", "skipped"}:
             return Partial(self.record, "keyword publication for the selected scope is unresolved")
-        if self.publication.scope_pending_on(transaction):
+        if any_pending and self.publication.scope_pending_on(transaction):
             return Partial(self.record, "published scope still has unresolved keyword intents")
         for membership in memberships:
             if isinstance(membership, PendingKeywords):
@@ -346,7 +357,9 @@ class CompletionAdmissionChanged(RuntimeError):
     """A new instruction invalidated tentative completion; do not replay it."""
 
 
-def _completion_admission(lease: DbLease, data_dir: Path) -> Admission:
+def _completion_admission(
+    lease: DbLease, data_dir: Path, *, cached_row: RepairRow | None = None
+) -> tuple[Admission, RepairRow]:
     from recall.services.self_repair import (
         DaemonStartupRefused,
         admitted_recovery_files,
@@ -355,7 +368,14 @@ def _completion_admission(lease: DbLease, data_dir: Path) -> Admission:
 
     try:
         batch = admitted_recovery_files(data_dir)
-        row = lease.call("completion:admission_state", load_repair_row)
+        row = (
+            cached_row
+            if cached_row is not None
+            else lease.call(
+                "completion:admission_state",
+                lambda conn: load_repair_row(conn, verify_schema=False),
+            )
+        )
         state = Admission(row.durable_phase, batch.classify(row), Refusal.ABSENT, row.budget)
         if decide(state, Event.PARTIAL) != Action.PARTIAL:
             raise DaemonStartupRefused(
@@ -373,7 +393,7 @@ def _completion_admission(lease: DbLease, data_dir: Path) -> Admission:
         )
         write_refusal_marker(data_dir, str(refused))
         lease.reject_admission(refused, "completion:admission")
-    return state
+    return state, row
 
 
 def _no_barrier(stage: str) -> None:
@@ -396,16 +416,29 @@ def record_completion_on(
         if isinstance(completion, PreparedCompletion)
         else nullcontext()
     )
+    has_barrier = barrier is not _no_barrier
     with lease.completing(permit) as release, scope as evidence, serialized_events():
-        admission = _completion_admission(lease, data_dir)
+        admission, repair_row = _completion_admission(lease, data_dir)
         commit_started = False
         try:
             with lease.transaction("run_completion") as transaction:
-                result = _apply_completion_in(
-                    transaction, completion, timestamp, barrier, admission, evidence, release
+                result, current_repair_row = _apply_completion_in(
+                    transaction,
+                    completion,
+                    timestamp,
+                    barrier,
+                    admission,
+                    evidence,
+                    release,
+                    repair_row=repair_row,
+                    has_barrier=has_barrier,
                 )
                 barrier("before_completion_commit")
-                current = _completion_admission(lease, data_dir)
+                current, _ = _completion_admission(
+                    lease,
+                    data_dir,
+                    cached_row=None if has_barrier else current_repair_row,
+                )
                 if (
                     isinstance(result.completion, Qualified)
                     and decide(current, Event.SUCCESS) != Action.SUCCESS
@@ -435,9 +468,13 @@ def _apply_completion_in(
     admission: Admission,
     evidence: _ScopeEvidence | None,
     release: CompletionRelease,
-) -> _Finalized:
+    *,
+    repair_row: RepairRow,
+    has_barrier: bool,
+) -> tuple[_Finalized, RepairRow]:
     """Apply within the caller's active outer transaction; never begin/commit."""
-    transaction.call("completion:singleton_seed", _ensure_runtime_state_row)
+    if has_barrier:
+        transaction.call("completion:singleton_seed", _ensure_runtime_state_row)
     barrier("after_completion_seed")
     if isinstance(request, PreparedCompletion):
         assert evidence is not None, "prepared completion requires admitted scope evidence"
@@ -482,14 +519,44 @@ def _apply_completion_in(
                 context.model,
             ]
         )
-    transaction.call(
-        "completion:history",
-        lambda conn: conn.execute(
-            "UPDATE runtime_state SET " + ", ".join(assignments) + " WHERE singleton = TRUE", values
-        ).fetchone(),
-    )
+    if not has_barrier and record.counts is not None:
+        counts = record.counts
+        assignments.extend(
+            [
+                "last_index_total = ?",
+                "last_index_indexed = ?",
+                "last_index_skipped = ?",
+                "last_index_failed = ?",
+                "last_index_changed = ?",
+                "last_index_total_seconds = ?",
+            ]
+        )
+        values.extend(
+            [
+                counts.total,
+                counts.indexed,
+                counts.skipped,
+                counts.failed,
+                counts.changed,
+                counts.total_seconds,
+            ]
+        )
+    history_sql = "UPDATE runtime_state SET " + ", ".join(assignments) + " WHERE singleton = TRUE"
+    if has_barrier:
+        transaction.call(
+            "completion:history",
+            lambda conn: conn.execute(history_sql, values).fetchone(),
+        )
+    else:
+
+        def update_history(conn: duckdb.DuckDBPyConnection) -> None:
+            if execute_count(conn, history_sql, values) == 0:
+                _ensure_runtime_state_row(conn)
+                conn.execute(history_sql, values).fetchone()
+
+        transaction.call("completion:history", update_history)
     barrier("after_completion_history")
-    if record.counts is not None:
+    if has_barrier and record.counts is not None:
         counts = record.counts
         transaction.call(
             "completion:counts",
@@ -508,15 +575,26 @@ def _apply_completion_in(
             ).fetchone(),
         )
     barrier("after_completion_counts")
+    current_repair_row = repair_row
     if isinstance(completion, Qualified):
-        row = transaction.call("completion:repair_state", load_repair_row)
-        assert row.phase in {"idle", "verified"}, "unfinished recovery cannot complete a run"
-        released = RepairRow.model_validate(
-            row.model_dump() | {"success_since_attempt": True, "success_since_failure": True}
+        row = (
+            transaction.call(
+                "completion:repair_state",
+                lambda conn: load_repair_row(conn, verify_schema=False),
+            )
+            if has_barrier
+            else repair_row
         )
-        if released != row:
+        assert row.phase in {"idle", "verified"}, "unfinished recovery cannot complete a run"
+        if not (row.success_since_attempt and row.success_since_failure):
+            released = RepairRow.model_validate(
+                row.model_dump() | {"success_since_attempt": True, "success_since_failure": True}
+            )
             transaction.call(
                 "completion:repair_flags", lambda conn: save_repair_row(conn, released)
             )
+            current_repair_row = released
+        else:
+            current_repair_row = row
     barrier("after_completion_flags")
-    return _Finalized(completion, memberships)
+    return _Finalized(completion, memberships), current_repair_row
