@@ -179,3 +179,26 @@ print(json.dumps(results))
         # Fixed scalar predicates across three queries may probe optional types;
         # thousands of active paths must not introduce thousands of probes.
         assert sample["imports"] <= 64, sample
+
+
+def test_schedule_lanes_returns_retry_deadline_and_matches_claimable() -> None:
+    """Single-query schedule_lanes reports next_retry_at and hydrates exact SourceFiles."""
+    with duckdb.connect(":memory:") as conn:
+        ensure_schema(conn, embed_dim=8)
+        catalog = SourceCatalog(conn, clock=lambda: 100.0)
+        catalog.observe_batch(
+            [
+                ("claude_code", "/root", "/root/ready.jsonl", SourceSignature(1, 2, 1, 500, 10)),
+                ("claude_code", "/root", "/root/retry.jsonl", SourceSignature(1, 3, 1, 500, 10)),
+            ]
+        )
+        ready_key = source_key("claude_code", "/root/ready.jsonl")
+        retry_key = source_key("claude_code", "/root/retry.jsonl")
+        conn.execute(
+            "UPDATE source_files SET next_retry_at = 175.5 WHERE source_key = ?", [retry_key]
+        )
+        lanes = catalog.schedule_lanes(set(), eligible_roots=(("claude_code", "/root"),))
+        assert lanes.next_retry_at == 175.5
+        assert [item.key for item in lanes.oldest] == [ready_key]
+        assert ready_key in lanes.claimed_by_key
+        assert lanes.claimed_by_key[ready_key] == catalog.claimable(lanes.oldest[0])

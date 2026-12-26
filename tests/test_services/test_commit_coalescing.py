@@ -1,0 +1,1557 @@
+"""Commit coalescing and bounded reader flush contracts."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+from lane_harness import UNWATCHED_SESSION, WATCHED_SESSION, Lane, build_lane
+from recall.core.source_path import SourcePath
+from recall.db.source_files import SourceCatalog, source_key
+from recall.services.reconciler import Coalescer
+from recall.services.rpc_server import ClientConnection
+from recall.services.watcher import build_live_watch_runtime
+
+
+@pytest.fixture
+def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Lane]:
+    lane = build_lane(tmp_path, monkeypatch)
+    yield lane
+    asyncio.run(lane.server.stop())
+
+
+def _inject_clock(lane: Lane) -> list[float]:
+    now = [100.0]
+    lane.server._commit_coalescer = Coalescer(clock=lambda: now[0])
+    return now
+
+
+async def _observe_coalesced(lane: Lane, path: Path) -> None:
+    await lane.server._observe_known_sources(
+        lane.server._config,
+        (SourcePath("claude_code", str(path)),),
+        epoch=lane.server._database_epoch,
+        coalesce=True,
+    )
+
+
+def test_coalesced_appends_wait_for_window_then_commit_once(lane: Lane) -> None:
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "coalesced-first-line", uuid="coalesced-first-line")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        # Held in coalescer: raw turn serves nothing yet.
+        assert not await lane.server._serve_raw_turn()
+        lane.append(lane.watched, "coalesced-second-line", uuid="coalesced-second-line")
+        now[0] = 104.0
+        await _observe_coalesced(lane, lane.watched)
+        assert not await lane.server._serve_raw_turn()
+
+        # Quiet window (5 s from 104 -> 109) elapses; both lines commit in one turn.
+        now[0] = 109.0
+        assert await lane.server._serve_raw_turn()
+        assert not await lane.server._serve_raw_turn()
+
+        contents = await lane.server._run_readonly(
+            lambda conn: [
+                row[0]
+                for row in conn.execute(
+                    "SELECT content FROM message_state "
+                    "WHERE content IN ('coalesced-first-line', 'coalesced-second-line') "
+                    "ORDER BY content"
+                ).fetchall()
+            ]
+        )
+        assert contents == ["coalesced-first-line", "coalesced-second-line"]
+
+    asyncio.run(scenario())
+
+
+def test_show_flushes_only_the_requested_coalesced_session(lane: Lane) -> None:
+    _inject_clock(lane)
+    lane.append(lane.watched, "show-flush-watched", uuid="show-flush-watched")
+    lane.append(lane.unwatched, "show-flush-unwatched", uuid="show-flush-unwatched")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+
+        result = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in result["messages"]]
+        assert "show-flush-watched" in texts
+
+        # Unwatched session stays held in coalescer until its own tick or reader.
+        unwatched_key = source_key("claude_code", str(lane.unwatched))
+        assert lane.server._commit_coalescer.is_held(unwatched_key)
+
+    asyncio.run(scenario())
+
+
+def test_search_flushes_coalesced_writes_before_reading(lane: Lane) -> None:
+    _inject_clock(lane)
+    lane.append(lane.watched, "unique_coalesce_search_needle", uuid="search-needle-1")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        result = await lane.server._handle_search(
+            {"query": "unique_coalesce_search_needle", "mode": "keyword"}, None
+        )
+        hits = result["results"] if isinstance(result, dict) else result
+        assert any("unique_coalesce_search_needle" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())
+
+
+def test_live_flushes_coalesced_writes_before_reading(lane: Lane) -> None:
+    _inject_clock(lane)
+    lane.append(lane.watched, "unique_coalesce_live_line", uuid="live-line-1")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        result = await lane.server._handle_live({"all": True}, None)
+        sessions = result["sessions"]
+        watched_rows = [
+            s for s in sessions if s.source_session_id == WATCHED_SESSION or s.id == WATCHED_SESSION
+        ]
+        assert watched_rows
+        assert watched_rows[0].freshness.current
+        assert "unique_coalesce_live_line" in str(watched_rows[0].turn)
+
+    asyncio.run(scenario())
+
+
+def test_pause_blocks_reader_flush_and_resume_commits_waiting_writes(lane: Lane) -> None:
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "paused-waiting-line", uuid="paused-waiting-line")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await lane.server._handle_daemon_pause({}, None)
+
+        # While paused, show must not commit the waiting line.
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        assert "paused-waiting-line" not in [m["content"] for m in shown["messages"]]
+
+        # Resume and advance past the coalescing window -> commits cleanly.
+        await lane.server._handle_daemon_resume({}, None)
+        now[0] = 115.0
+        assert await lane.server._serve_raw_turn()
+        shown_after = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        assert "paused-waiting-line" in [m["content"] for m in shown_after["messages"]]
+
+    asyncio.run(scenario())
+
+
+def test_graceful_shutdown_flushes_coalesced_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = build_lane(tmp_path, monkeypatch)
+    _inject_clock(lane)
+    lane.append(lane.watched, "shutdown-waiting-line", uuid="shutdown-waiting-line")
+    lane.append(lane.unwatched, "shutdown-waiting-line-2", uuid="shutdown-waiting-line-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        assert len(lane.server._commit_coalesced_paths) == 2
+        await lane.server.stop()
+        assert lane.server._coalesced_waiting_count() == 0
+
+    asyncio.run(scenario())
+
+    # Fresh read directly from DuckDB after shutdown confirms nothing was lost.
+    import duckdb
+
+    conn = duckdb.connect(str(lane.server._config.db_path), read_only=True)
+    try:
+        rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM message_state "
+                "WHERE content IN ('shutdown-waiting-line', 'shutdown-waiting-line-2') "
+                "ORDER BY content"
+            ).fetchall()
+        ]
+        assert rows == ["shutdown-waiting-line", "shutdown-waiting-line-2"]
+    finally:
+        conn.close()
+
+
+def test_shutdown_after_signal_flushes_coalesced_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signal/RPC shutdown sets _shutdown_event before stop(); waiting lines still flush."""
+    lane = build_lane(tmp_path, monkeypatch)
+    _inject_clock(lane)
+    lane.append(lane.watched, "signal-waiting-line-1", uuid="signal-waiting-line-1")
+    lane.append(lane.unwatched, "signal-waiting-line-2", uuid="signal-waiting-line-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        assert len(lane.server._commit_coalesced_paths) == 2
+        lane.server.request_shutdown()
+        await lane.server.stop()
+
+    asyncio.run(scenario())
+
+    import duckdb
+
+    conn = duckdb.connect(str(lane.server._config.db_path), read_only=True)
+    try:
+        rows = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content FROM message_state "
+                "WHERE content IN ('signal-waiting-line-1', 'signal-waiting-line-2') "
+                "ORDER BY content"
+            ).fetchall()
+        ]
+        assert rows == ["signal-waiting-line-1", "signal-waiting-line-2"]
+    finally:
+        conn.close()
+
+
+def test_crash_with_coalesced_writes_retains_durable_pending_row(lane: Lane) -> None:
+    """Clearing in-memory coalescer (simulating SIGKILL) leaves durable pending state in catalog."""
+    _inject_clock(lane)
+    lane.append(lane.watched, "crash-waiting-line", uuid="crash-waiting-line")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        # Simulate crash: in-memory coalescer state is lost.
+        lane.server._coalesce_clear()
+
+        # Durable source_files still records desired_generation > committed_generation.
+        row = await lane.server._run_readonly(
+            lambda conn: SourceCatalog(conn, clock=lambda: 200.0).get(
+                "claude_code", str(lane.watched)
+            )
+        )
+        assert row is not None
+        assert row.desired_generation > row.committed_generation
+
+        # Next turn after restart commits the waiting line immediately.
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        assert "crash-waiting-line" in [m["content"] for m in shown["messages"]]
+
+    asyncio.run(scenario())
+
+
+def test_show_follow_bypasses_coalescer_and_flushes_on_subscribe(lane: Lane) -> None:
+    _inject_clock(lane)
+    lane.append(lane.watched, "follow-waiting-line", uuid="follow-waiting-line")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        key = source_key("claude_code", str(lane.watched))
+        assert lane.server._commit_coalescer.is_held(key)
+
+        with lane.server._session_indexed.subscribe(str(lane.watched)):
+            # Active follower bypasses coalescing immediately.
+            assert key in lane.server._coalesce_bypass_keys()
+            assert (
+                lane.server._commit_coalescer.waiting(bypass=lane.server._coalesce_bypass_keys())
+                == ()
+            )
+            assert await lane.server._serve_raw_turn()
+
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        assert "follow-waiting-line" in [m["content"] for m in shown["messages"]]
+        assert UNWATCHED_SESSION != WATCHED_SESSION
+
+    asyncio.run(scenario())
+
+
+def test_write_between_capture_and_commit_is_never_stranded(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes appended after prepare_raw_sources_on captures still commit with no further write."""
+    from recall.services import coordinator
+
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "mid-commit-first", uuid="mid-commit-first")
+    original_prepare = coordinator.prepare_raw_sources_on
+    injected = False
+
+    def prepare_then_append(selected, parsers, **kwargs):
+        nonlocal injected
+        result = original_prepare(selected, parsers, **kwargs)
+        if not injected and selected[0].source_path == str(lane.watched):
+            injected = True
+            # Append new bytes AFTER capture finished, BEFORE commit runs.
+            lane.append(lane.watched, "mid-commit-second", uuid="mid-commit-second")
+        return result
+
+    monkeypatch.setattr(coordinator, "prepare_raw_sources_on", prepare_then_append)
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+        assert injected
+
+        # Active observation sees the file grew past committed_offset and re-marks coalescer.
+        now[0] = 111.0
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 116.0
+        assert await lane.server._serve_raw_turn()
+
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "mid-commit-first" in texts
+        assert "mid-commit-second" in texts
+
+    asyncio.run(scenario())
+
+
+def test_write_observed_while_commit_in_flight_keeps_newer_mark(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mark recorded while a prior commit is running is not erased by that commit."""
+    from recall.services import coordinator
+
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "inflight-first", uuid="inflight-first")
+    original_commit = lane.server._commit_raw_sources
+    injected = False
+
+    def commit_with_concurrent_append(prepared, config, request, *, scope):
+        nonlocal injected
+        result = original_commit(prepared, config, request, scope=scope)
+        if not injected:
+            injected = True
+            lane.append(lane.watched, "inflight-second", uuid="inflight-second")
+        return result
+
+    monkeypatch.setattr(lane.server, "_commit_raw_sources", commit_with_concurrent_append)
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+        assert injected
+
+        # Second write is observed, held, and committed on its own tick with no further write.
+        now[0] = 111.0
+        await _observe_coalesced(lane, lane.watched)
+        key = source_key("claude_code", str(lane.watched))
+        assert lane.server._commit_coalescer.is_held(key)
+        now[0] = 116.0
+        assert await lane.server._serve_raw_turn()
+
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "inflight-first" in texts
+        assert "inflight-second" in texts
+        assert coordinator is not None
+
+    asyncio.run(scenario())
+
+
+def test_failed_commit_retries_without_stranding(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient preparation failure falls back to durable retry backoff without stranding."""
+    from recall.services import coordinator
+
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "retry-after-fail", uuid="retry-after-fail")
+    original_prepare = coordinator.prepare_raw_sources_on
+    fail_once = True
+
+    def flaky_prepare(selected, parsers, **kwargs):
+        nonlocal fail_once
+        if fail_once and selected[0].source_path == str(lane.watched):
+            fail_once = False
+            raise RuntimeError("transient parse failure")
+        return original_prepare(selected, parsers, **kwargs)
+
+    monkeypatch.setattr(coordinator, "prepare_raw_sources_on", flaky_prepare)
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 110.0
+        # First turn fails during preparation; coalescer key was consumed on claim.
+        with pytest.raises(RuntimeError, match="transient parse failure"):
+            await lane.server._serve_raw_turn()
+        key = source_key("claude_code", str(lane.watched))
+        assert not lane.server._commit_coalescer.is_held(key)
+
+        # Next turn succeeds immediately because durable desired_generation > committed_generation.
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        assert "retry-after-fail" in [m["content"] for m in shown["messages"]]
+
+    asyncio.run(scenario())
+
+
+def test_replaced_source_while_coalesced_commits_new_content(lane: Lane) -> None:
+    """Replacing the transcript file (new inode) while held commits the replacement cleanly."""
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "before-replace", uuid="before-replace")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        # Replace the file atomically via a new inode with updated content.
+        original_text = lane.watched.read_text(encoding="utf-8")
+        replaced_tmp = lane.watched.with_suffix(".jsonl.tmp")
+        replaced_tmp.write_text(
+            original_text.replace("before-replace", "after-atomic-replace"),
+            encoding="utf-8",
+        )
+        replaced_tmp.replace(lane.watched)
+
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "after-atomic-replace" in texts
+        assert "before-replace" not in texts
+
+    asyncio.run(scenario())
+
+
+def test_flush_orders_most_recently_written_first() -> None:
+    now = [10.0]
+    coalescer = Coalescer(clock=lambda: now[0])
+    coalescer.mark("older", fingerprint=(1, 10))
+    now[0] = 12.0
+    coalescer.mark("middle", fingerprint=(2, 20))
+    now[0] = 14.0
+    coalescer.mark("newest", fingerprint=(3, 30))
+    assert coalescer.ordered_keys() == ("newest", "middle", "older")
+    assert coalescer.flush() == ("newest", "middle", "older")
+
+
+@pytest.mark.parametrize("cached_idle", [False, True])
+def test_resumed_writer_commits_before_the_next_look(lane: Lane, cached_idle: bool) -> None:
+    """A write each second leaves no debounce gap. No discovery or inventory runs."""
+    now = _inject_clock(lane)
+
+    class Clock:
+        def monotonic(self) -> float:
+            return now[0]
+
+        def wall(self) -> float:
+            return lane.now.timestamp() + now[0] - 100
+
+    runtime = build_live_watch_runtime(config=lane.server._config, clock=Clock())
+    path = str(lane.watched)
+
+    async def scenario() -> None:
+        if cached_idle:
+            assert not await lane.server._serve_raw_turn()
+            assert lane.server._empty_raw_schedule is not None
+        lane.server._raw_wakeup.clear()
+        for second in range(3):
+            now[0] = 100.0 + second
+            text = f"resumed-{second}"
+            lane.append(lane.watched, text, uuid=text)
+            runtime.handler.on_modified(SimpleNamespace(src_path=path))
+        due = tuple(runtime.queue.ready(now[0]))
+        assert due == (path,)
+        await lane.server._observe_watch_paths(runtime, due)
+        assert lane.server._raw_wakeup.is_set()
+        # The active poll can arrive before selection, especially in a burst.
+        now[0] += 1
+        lane.append(lane.watched, "resumed-3", uuid="resumed-3")
+        await _observe_coalesced(lane, lane.watched)
+        assert await lane.server._serve_raw_turn()
+        assert await lane.server._run_readonly(
+            lambda conn: conn.execute(
+                "SELECT count(*) FROM message_state WHERE content LIKE 'resumed-%'"
+            ).fetchone()
+        ) == (4,)
+
+        now[0] += 1
+        lane.append(lane.watched, "later", uuid="later")
+        runtime.handler.on_modified(SimpleNamespace(src_path=path))
+        assert runtime.next_ready_in() == lane.server._config.daemon.debounce
+
+    asyncio.run(scenario())
+
+
+def test_watch_skips_redundant_db_writes_while_coalesced_and_commits_all_lines(
+    lane: Lane,
+) -> None:
+    """Subsequent watch events for a held session skip DB writes; commit takes latest disk state."""
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        runtime = await lane.server._construct_watch_runtime()
+        # First write persists to source_files and enters coalescer.
+        lane.append(lane.watched, "watch-skip-1", uuid="watch-skip-1")
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        key = source_key("claude_code", str(lane.watched))
+        assert lane.server._commit_coalescer.is_held(key)
+        token_after_first = lane.server._database.snapshot_token()
+        assert token_after_first is not None
+
+        # Second and third writes while held skip DB writes (snapshot_token unchanged).
+        lane.append(lane.watched, "watch-skip-2", uuid="watch-skip-2")
+        now[0] = 102.0
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert lane.server._database.snapshot_token() == token_after_first
+
+        lane.append(lane.watched, "watch-skip-3", uuid="watch-skip-3")
+        now[0] = 104.0
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert lane.server._database.snapshot_token() == token_after_first
+
+        # Once the quiet window expires, one commit ingests all three lines from disk.
+        now[0] = 109.5
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "watch-skip-1" in texts
+        assert "watch-skip-2" in texts
+        assert "watch-skip-3" in texts
+
+    asyncio.run(scenario())
+
+
+def test_unreported_append_between_capture_and_commit_found_without_walk(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append after capture with no watch event is found by active observation, not the walk."""
+    from contextlib import suppress
+
+    from recall.services import coordinator, rpc_server
+
+    now = _inject_clock(lane)
+    monkeypatch.setattr(rpc_server, "_ACTIVE_OBSERVATION_SECONDS", 0.01)
+    original_prepare = coordinator.prepare_raw_sources_on
+    injected = False
+
+    def prepare_then_silent_append(selected, parsers, **kwargs):
+        nonlocal injected
+        result = original_prepare(selected, parsers, **kwargs)
+        if not injected and selected[0].source_path == str(lane.watched):
+            injected = True
+            # Append after capture finishes with NO watch event and NO manual observation.
+            lane.append(lane.watched, "silent-after-capture", uuid="silent-after-capture")
+        return result
+
+    monkeypatch.setattr(coordinator, "prepare_raw_sources_on", prepare_then_silent_append)
+
+    async def scenario() -> None:
+        runtime = await lane.server._construct_watch_runtime()
+        lane.append(lane.watched, "held-first", uuid="held-first")
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        # Second write skipped in DB while held.
+        lane.append(lane.watched, "held-second", uuid="held-second")
+        now[0] = 102.0
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+
+        # Commit takes held-first + held-second; silent-after-capture lands after capture.
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+        assert injected
+
+        # Active observation loop (not the hourly walk) notices the unreported bytes.
+        active_task = asyncio.create_task(lane.server._run_active_observation_loop())
+        try:
+            key = source_key("claude_code", str(lane.watched))
+            async with asyncio.timeout(3.0):
+                while not lane.server._commit_coalescer.is_held(key):
+                    await asyncio.sleep(0.01)
+        finally:
+            active_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await active_task
+
+        # Advance coalescer and commit the silently appended line.
+        now[0] = 120.0
+        assert await lane.server._serve_raw_turn()
+        shown = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        texts = [m["content"] for m in shown["messages"]]
+        assert "held-first" in texts
+        assert "held-second" in texts
+        assert "silent-after-capture" in texts
+
+    asyncio.run(scenario())
+
+
+def test_coalesced_watch_and_single_commit_do_not_spoil_raw_wakeup(lane: Lane) -> None:
+    """Coalesced watch events set _schedule_wakeup, not _raw_wakeup; last commit stays quiet."""
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        runtime = await lane.server._construct_watch_runtime()
+        lane.server._raw_wakeup.clear()
+        lane.server._schedule_wakeup.clear()
+
+        lane.append(lane.watched, "quiet-wake-1", uuid="quiet-wake-1")
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert not lane.server._raw_wakeup.is_set()
+        assert lane.server._schedule_wakeup.is_set()
+
+        # Re-observing an unchanged file sets neither wakeup.
+        lane.server._raw_wakeup.clear()
+        lane.server._schedule_wakeup.clear()
+        await lane.server._observe_watch_paths(runtime, (str(lane.watched),))
+        assert not lane.server._raw_wakeup.is_set()
+
+        # Committing the sole due source leaves _raw_wakeup clear (no empty rescan).
+        now[0] = 110.0
+        lane.server._raw_wakeup.clear()
+        assert await lane.server._serve_raw_turn()
+        assert not lane.server._raw_wakeup.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_empty_schedule_cache_invalidates_on_every_state_change(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty-schedule cache misses on coalescer, retry, claim, pause, and config changes."""
+    import time as time_mod
+    from dataclasses import replace
+
+    now = _inject_clock(lane)
+
+    async def scenario() -> None:
+        # 1. Populate cache when nothing is due.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        cached_token = lane.server._empty_raw_schedule[1]
+        # Second call reuses the cache without advancing write_generation.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._database.snapshot_token() == cached_token
+
+        # 2. Coalescer expiry invalidates cache (claimed_set shrinks) and commits.
+        lane.append(lane.watched, "cache-coalesce", uuid="cache-coalesce")
+        await _observe_coalesced(lane, lane.watched)
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+
+        # 3. Retry deadline expiry invalidates cache.
+        lane.append(lane.watched, "cache-retry", uuid="cache-retry")
+        await _observe_coalesced(lane, lane.watched)
+        key = source_key("claude_code", str(lane.watched))
+        lane.server._coalesce_consume(key)
+        future_retry = time_mod.time() + 60.0
+        await lane.server._writer_call(
+            lambda: lane.server._database.call(
+                "fixture",
+                lambda conn: conn.execute(
+                    "UPDATE source_files SET next_retry_at = ? WHERE source_key = ?",
+                    [future_retry, key],
+                ).fetchall(),
+            ),
+            "set retry",
+        )
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        assert lane.server._empty_raw_schedule[6] == future_retry
+        with monkeypatch.context() as mp:
+            mp.setattr(time_mod, "time", lambda: future_retry + 1.0)
+            assert await lane.server._serve_raw_turn()
+
+        # 4. Claim ending invalidates cache (claimed_set shrinks) and commits.
+        lane.append(lane.watched, "cache-claim", uuid="cache-claim")
+        await _observe_coalesced(lane, lane.watched)
+        lane.server._coalesce_consume(key)
+        lane.server._raw_claims[key] = lane.server._reserve_raw_preparation(
+            await lane.server._run_readonly(
+                lambda conn: SourceCatalog(conn, clock=time_mod.time).get(
+                    "claude_code", str(lane.watched)
+                )
+            ),
+            historical=False,
+        )
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        reservation = lane.server._raw_claims.pop(key)
+        lane.server._release_raw_preparation(reservation)
+        assert await lane.server._serve_raw_turn()
+
+        # 5. Pause lift clears cache; config change invalidates cache key.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        await lane.server._handle_daemon_pause({}, None)
+        await lane.server._handle_daemon_resume({}, None)
+        assert lane.server._empty_raw_schedule is None
+
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        old_threshold = lane.server._config.daemon.live_idle_threshold
+        lane.server._config = replace(
+            lane.server._config,
+            daemon=replace(lane.server._config.daemon, live_idle_threshold=old_threshold + 10),
+        )
+        token_before_cfg = lane.server._database.snapshot_token()
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._database.snapshot_token() != token_before_cfg
+
+    asyncio.run(scenario())
+
+
+def test_active_page_cache_invalidates_on_write_config_and_age(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active observation page cache hits while unchanged and misses on write, config, or age."""
+    from contextlib import suppress
+    from dataclasses import replace
+
+    from recall.services import coordinator, rpc_server
+
+    monkeypatch.setattr(rpc_server, "_ACTIVE_OBSERVATION_SECONDS", 0.005)
+    page_calls = 0
+    orig_page = coordinator.active_observation_page
+
+    def counted_page(*args, **kwargs):
+        nonlocal page_calls
+        page_calls += 1
+        return orig_page(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "active_observation_page", counted_page)
+
+    async def run_ticks(count: int) -> None:
+        ticks = 0
+        orig_load = lane.server._load_runtime_config
+
+        def counted_load():
+            nonlocal ticks
+            ticks += 1
+            return orig_load()
+
+        monkeypatch.setattr(lane.server, "_load_runtime_config", counted_load)
+        task = asyncio.create_task(lane.server._run_active_observation_loop())
+        try:
+            async with asyncio.timeout(3.0):
+                while ticks < count:
+                    await asyncio.sleep(0.005)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            monkeypatch.setattr(lane.server, "_load_runtime_config", orig_load)
+
+    async def scenario() -> None:
+        # First tick populates cache; subsequent ticks with no writes reuse it.
+        await run_ticks(4)
+        assert page_calls == 1
+
+        # Changing live_idle_threshold invalidates the cache.
+        old_threshold = lane.server._config.daemon.live_idle_threshold
+        lane.server._config = replace(
+            lane.server._config,
+            daemon=replace(lane.server._config.daemon, live_idle_threshold=old_threshold + 10),
+        )
+        await run_ticks(2)
+        assert page_calls == 2
+
+        # Advancing write generation invalidates the cache.
+        await lane.server._writer_call(
+            lambda: lane.server._database.call(
+                "fixture", lambda conn: conn.execute("SELECT 1").fetchone()
+            ),
+            "bump generation",
+        )
+        await run_ticks(2)
+        assert page_calls == 3
+
+        # Expiring the active-window age invalidates the cache.
+        cached = lane.server._active_page_cache
+        assert cached is not None
+        lane.server._active_page_cache = (
+            cached[0],
+            cached[1],
+            cached[2],
+            cached[3],
+            cached[4] - rpc_server._ACTIVE_PAGE_CACHE_MAX_AGE_SECONDS - 1.0,
+            cached[5],
+        )
+        await run_ticks(2)
+        assert page_calls == 4
+
+    asyncio.run(scenario())
+
+
+def test_empty_schedule_cache_drops_on_disk_config_reload_and_pause_file_lift(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disk config reload and pause-file lift drop the empty-schedule cache."""
+    import os
+    from typing import Any
+
+    from recall.services.coordinator import set_paused
+
+    _inject_clock(lane)
+    config_path = lane.server._config.config_path
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    text_a = '[embedding.context]\nmode = "off"     \n'
+    text_b = '[embedding.context]\nmode = "template"\n'
+    assert len(text_a) == len(text_b)
+    config_path.write_text(text_a, encoding="utf-8")
+    monkeypatch.setenv("RECALL_CONFIG_PATH", str(config_path))
+
+    async def scenario() -> None:
+        # 1. Populate the empty-schedule cache under text_a.
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is not None
+        assert lane.server._config.embedding.context.mode == "off"
+
+        # 2. Overwrite config.toml in-place with the same size and simulated same stat tick.
+        orig_stat = config_path.stat()
+        config_path.write_text(text_b, encoding="utf-8")
+        orig_stat_fn = os.stat
+        target_str = str(config_path)
+
+        def fake_stat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if str(p) == target_str:
+                return orig_stat
+            return orig_stat_fn(p, *args, **kwargs)
+
+        token_before = lane.server._database.snapshot_token()
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "stat", fake_stat)
+            assert not await lane.server._serve_raw_turn()
+        assert lane.server._config.embedding.context.mode == "template"
+        # Cache was dropped by the reload, so _serve_raw_turn re-ran selection.
+        assert lane.server._database.snapshot_token() != token_before
+
+        # 3. Populate cache again, then pause and lift directly via the pause marker file.
+        assert lane.server._empty_raw_schedule is not None
+        set_paused(lane.server._config, True)
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._empty_raw_schedule is None
+
+        set_paused(lane.server._config, False)
+        token_before_lift = lane.server._database.snapshot_token()
+        assert not await lane.server._serve_raw_turn()
+        assert lane.server._database.snapshot_token() != token_before_lift
+
+    asyncio.run(scenario())
+
+
+class _RecordingClient:
+    def __init__(self) -> None:
+        self.notifications: list[tuple[str, dict[str, object]]] = []
+
+    async def send_notification(self, method: str, params: dict[str, object]) -> None:
+        self.notifications.append((method, params))
+
+    def as_connection(self) -> ClientConnection:
+        return cast(ClientConnection, self)
+
+
+def test_search_notifies_when_flush_budget_expires_with_sessions_waiting(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the bounded reader flush ends with sessions still waiting, search says so."""
+    from recall.services import rpc_server
+
+    now = _inject_clock(lane)
+    lane.append(lane.unwatched, "missed_unflushed_needle_xyz", uuid="unflushed-needle-1")
+    lane.append(lane.watched, "flushed_newer_line_xyz", uuid="flushed-newer-1")
+
+    original_index = lane.server._index_sessions_now
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def gated_index(paths, **kwargs):
+        started.set()
+        await gate.wait()
+        return await original_index(paths, **kwargs)
+
+    monkeypatch.setattr(lane.server, "_index_sessions_now", gated_index)
+    monkeypatch.setattr(rpc_server, "_COALESCE_READER_FLUSH_SECONDS", 0.05)
+
+    client = _RecordingClient()
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.unwatched)
+        now[0] = 101.0
+        await _observe_coalesced(lane, lane.watched)
+
+        # Both sessions are still waiting when the 0.05 s budget expires (1 in-flight + 1 held).
+        hits = await lane.server._handle_search(
+            {"query": "missed_unflushed_needle_xyz", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert hits == []
+        assert started.is_set()
+        flush_notices = [p for m, p in client.notifications if m == "flush_incomplete"]
+        assert flush_notices == [{"waiting_sessions": 2, "window_seconds": 10}]
+
+        status_during = await lane.server._handle_daemon_status({}, None)
+        assert status_during["reconciliation"]["coalesced_pending"] == 2
+
+        # Release the first in-flight commit and wait for it to finish; 1 session remains held.
+        gate.set()
+        for _ in range(50):
+            if not lane.server._flushing_coalesced:
+                break
+            await asyncio.sleep(0.01)
+        assert not lane.server._flushing_coalesced
+
+        # Pause so the second search leaves the remaining 1 session waiting.
+        await lane.server._handle_daemon_pause({}, None)
+        client2 = _RecordingClient()
+        hits2 = await lane.server._handle_search(
+            {"query": "missed_unflushed_needle_xyz", "mode": "keyword"},
+            client2.as_connection(),
+        )
+        assert hits2 == []
+        assert [p for m, p in client2.notifications if m == "flush_incomplete"] == [
+            {"waiting_sessions": 1, "window_seconds": 10}
+        ]
+        status_one = await lane.server._handle_daemon_status({}, None)
+        assert status_one["reconciliation"]["coalesced_pending"] == 1
+
+        # Resume and restore normal budget: search flushes the remaining session, finds the line,
+        # and emits no flush_incomplete notice.
+        await lane.server._handle_daemon_resume({}, None)
+        monkeypatch.setattr(rpc_server, "_COALESCE_READER_FLUSH_SECONDS", 1.0)
+        client3 = _RecordingClient()
+        hits3 = await lane.server._handle_search(
+            {"query": "missed_unflushed_needle_xyz", "mode": "keyword"},
+            client3.as_connection(),
+        )
+        assert any("missed_unflushed_needle_xyz" in str(hit) for hit in hits3)
+        assert [p for m, p in client3.notifications if m == "flush_incomplete"] == []
+        status_clear = await lane.server._handle_daemon_status({}, None)
+        assert status_clear["reconciliation"]["coalesced_pending"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_show_and_live_notify_on_incomplete_flush_while_list_and_stats_stay_silent(
+    lane: Lane,
+) -> None:
+    """show and live emit flush_incomplete with true counts; list and stats do not flush."""
+    _inject_clock(lane)
+    lane.append(lane.watched, "paused-show-live-line", uuid="paused-show-live-1")
+    lane.append(lane.unwatched, "paused-other-live-line", uuid="paused-show-live-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        await lane.server._handle_daemon_pause({}, None)
+
+        show_client = _RecordingClient()
+        shown = await lane.server._handle_show(
+            {"session_id": WATCHED_SESSION},
+            show_client.as_connection(),
+        )
+        assert shown["freshness"].current is False
+        assert shown["freshness"].lag_bytes and shown["freshness"].lag_bytes > 0
+        assert [p for m, p in show_client.notifications if m == "flush_incomplete"] == [
+            {"waiting_sessions": 1, "window_seconds": 10}
+        ]
+
+        live_client = _RecordingClient()
+        live_resp = await lane.server._handle_live(
+            {"all": True},
+            live_client.as_connection(),
+        )
+        assert [p for m, p in live_client.notifications if m == "flush_incomplete"] == [
+            {"waiting_sessions": 2, "window_seconds": 10}
+        ]
+        watched_row = next(
+            s
+            for s in live_resp["sessions"]
+            if s.source_session_id == WATCHED_SESSION or s.id == WATCHED_SESSION
+        )
+        assert watched_row.freshness.current is False
+        assert watched_row.freshness.lag_bytes and watched_row.freshness.lag_bytes > 0
+
+        # list and stats do not flush and emit no flush_incomplete notice.
+        list_client = _RecordingClient()
+        await lane.server._handle_list({}, list_client.as_connection())
+        assert list_client.notifications == []
+
+        stats_client = _RecordingClient()
+        await lane.server._handle_stats({}, stats_client.as_connection())
+        assert stats_client.notifications == []
+
+        # Resume and flush cleanly: show and live are quiet when nothing remains waiting.
+        await lane.server._handle_daemon_resume({}, None)
+        quiet_show_client = _RecordingClient()
+        shown_after = await lane.server._handle_show(
+            {"session_id": WATCHED_SESSION},
+            quiet_show_client.as_connection(),
+        )
+        assert shown_after["freshness"].current is True
+        assert quiet_show_client.notifications == []
+
+    asyncio.run(scenario())
+
+
+def test_search_project_scope_flushes_matching_project_without_flushing_others(
+    lane: Lane, tmp_path: Path
+) -> None:
+    """A --project search flushes matching coalesced sessions first and leaves others held."""
+    now = _inject_clock(lane)
+    alpha_repo = tmp_path / "repo-alpha"
+    beta_repo = tmp_path / "repo-beta"
+    (alpha_repo / ".git").mkdir(parents=True)
+    (beta_repo / ".git").mkdir(parents=True)
+
+    # Point each transcript's cwd at its own real git repo so parsed git_repo is distinct.
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(alpha_repo)),
+        encoding="utf-8",
+    )
+    lane.watched.write_text(
+        lane.watched.read_text(encoding="utf-8").replace("/home/dev/project", str(beta_repo)),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        # Commit the repo paths first so both sessions are already indexed with distinct git_repo.
+        await lane.server._index_sessions_now(
+            (
+                SourcePath("claude_code", str(lane.unwatched)),
+                SourcePath("claude_code", str(lane.watched)),
+            ),
+            allow_stored_read=True,
+        )
+
+        # Now append new lines to both; mark alpha older and beta newer.
+        # Without project scoping, beta would flush first.
+        lane.append(lane.unwatched, "alpha_project_needle_99", uuid="alpha-proj-1")
+        lane.append(lane.watched, "beta_project_newer_99", uuid="beta-proj-1")
+        await _observe_coalesced(lane, lane.unwatched)
+        now[0] = 101.0
+        await _observe_coalesced(lane, lane.watched)
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {"query": "alpha_project_needle_99", "project": "repo-alpha", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert any("alpha_project_needle_99" in str(hit) for hit in hits)
+        # No waiting sessions remain in alpha's scope -> no notice.
+        assert client.notifications == []
+        # Beta's newer write was untouched and remains held in the coalescer.
+        beta_key = source_key("claude_code", str(lane.watched))
+        assert lane.server._commit_coalescer.is_held(beta_key)
+
+    asyncio.run(scenario())
+
+
+def test_coalesced_waiting_count_deduplicates_session_in_waiting_and_in_flight(
+    lane: Lane,
+) -> None:
+    """A session both re-marked in the coalescer and currently flushing counts once."""
+    _inject_clock(lane)
+    sp = SourcePath("claude_code", str(lane.watched))
+
+    async def scenario() -> None:
+        lane.append(lane.watched, "dedup-waiting-line", uuid="dedup-waiting-1")
+        await _observe_coalesced(lane, lane.watched)
+        lane.server._flushing_coalesced.add(sp)
+        try:
+            assert lane.server._coalesced_waiting_count() == 1
+            assert lane.server._coalesced_waiting_count(paths=(sp,)) == 1
+            assert lane.server._coalesced_waiting_count(source="claude_code") == 1
+        finally:
+            lane.server._flushing_coalesced.discard(sp)
+
+    asyncio.run(scenario())
+
+
+def test_reader_flush_during_raw_selection_never_touches_coalescer_off_loop(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reader flush concurrent with raw selection must not race on coalescer state."""
+    import threading
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    lane.append(lane.watched, "concurrent-flush-watched", uuid="concurrent-flush-1")
+    lane.append(lane.unwatched, "concurrent-flush-unwatched", uuid="concurrent-flush-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+
+        loop_thread = threading.current_thread()
+        waiting_threads: list[threading.Thread] = []
+        orig_waiting = lane.server._commit_coalescer.waiting
+
+        def checked_waiting(*args, **kwargs):
+            waiting_threads.append(threading.current_thread())
+            return orig_waiting(*args, **kwargs)
+
+        monkeypatch.setattr(lane.server._commit_coalescer, "waiting", checked_waiting)
+
+        entered_select = asyncio.Event()
+        release_select = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_due = SourceCatalog.due_work
+        orig_select = coordinator.select_raw_sources
+
+        def paused_due(self, *args, **kwargs):
+            loop.call_soon_threadsafe(entered_select.set)
+            assert release_select.wait(5.0)
+            return orig_due(self, *args, **kwargs)
+
+        def paused_select(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_select.set)
+            assert release_select.wait(5.0)
+            return orig_select(*args, **kwargs)
+
+        monkeypatch.setattr(SourceCatalog, "due_work", paused_due)
+        monkeypatch.setattr(coordinator, "select_raw_sources", paused_select)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_select.wait(), timeout=5.0)
+        # While selection is running on the writer thread, flush one session on the event loop.
+        flush_task = asyncio.create_task(
+            lane.server._flush_coalesced(
+                paths=(SourcePath("claude_code", str(lane.watched)),),
+                timeout=2.0,
+            )
+        )
+        # Let _flush_coalesced mutate _commit_coalescer/_commit_coalesced_paths before releasing.
+        await asyncio.sleep(0.05)
+        release_select.set()
+        await asyncio.gather(turn_task, flush_task)
+
+        assert waiting_threads, "expected _serve_raw_turn to snapshot coalescer waiting set"
+        assert all(t is loop_thread for t in waiting_threads), (
+            "coalescer state was read off the event loop thread"
+        )
+        # The flushed session committed cleanly; the other stays held.
+        assert not lane.server._commit_coalescer.is_held(
+            source_key("claude_code", str(lane.watched))
+        )
+        assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.unwatched)))
+
+    asyncio.run(scenario())
+
+
+def test_search_flushes_noticed_write_before_reading(lane: Lane) -> None:
+    """A write noticed by the watcher but not yet observed is saved before search reads."""
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+    lane.append(lane.watched, "noticed_stage_needle_771", uuid="noticed-stage-1")
+    runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+
+    async def scenario() -> None:
+        hits = await lane.server._handle_search(
+            {"query": "noticed_stage_needle_771", "mode": "keyword"},
+            None,
+        )
+        assert any("noticed_stage_needle_771" in str(hit) for hit in hits)
+        assert runtime.noticed_pending() == 0
+
+    asyncio.run(scenario())
+
+
+def test_search_flushes_observed_unheld_write_before_reading(lane: Lane) -> None:
+    """A recent write observed into source_files (not held in coalescer) is saved before search."""
+    _inject_clock(lane)
+    lane.append(lane.watched, "observed_stage_needle_772", uuid="observed-stage-1")
+
+    async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            (SourcePath("claude_code", str(lane.watched)),),
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+        assert not lane.server._commit_coalesced_paths
+        hits = await lane.server._handle_search(
+            {"query": "observed_stage_needle_772", "mode": "keyword"},
+            None,
+        )
+        assert any("observed_stage_needle_772" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())
+
+
+def test_search_waits_for_in_flight_raw_turn_before_reading(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recent write already claimed by _serve_raw_turn is awaited before search reads."""
+    import threading
+
+    from recall.services import coordinator
+
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "being_saved_stage_needle_773", uuid="being-saved-stage-1")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 109.0
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+
+        def paused_prepare(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_prepare.set)
+            assert release_prepare.wait(5.0)
+            return orig_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._saving_captured_paths
+
+        search_task = asyncio.create_task(
+            lane.server._handle_search(
+                {"query": "being_saved_stage_needle_773", "mode": "keyword"},
+                None,
+            )
+        )
+        await asyncio.sleep(0.05)
+        release_prepare.set()
+        worked, hits = await asyncio.gather(turn_task, search_task)
+        assert worked
+        assert any("being_saved_stage_needle_773" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())
+
+
+def test_search_project_scope_flushes_noticed_matching_project_first(
+    lane: Lane, tmp_path: Path
+) -> None:
+    """A --project search flushes a noticed write in that project and leaves other projects held."""
+    now = _inject_clock(lane)
+    alpha_repo = tmp_path / "repo-alpha"
+    beta_repo = tmp_path / "repo-beta"
+    (alpha_repo / ".git").mkdir(parents=True)
+    (beta_repo / ".git").mkdir(parents=True)
+    lane.unwatched.write_text(
+        lane.unwatched.read_text(encoding="utf-8").replace("/home/dev/project", str(alpha_repo)),
+        encoding="utf-8",
+    )
+    lane.watched.write_text(
+        lane.watched.read_text(encoding="utf-8").replace("/home/dev/project", str(beta_repo)),
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        await lane.server._index_sessions_now(
+            (
+                SourcePath("claude_code", str(lane.unwatched)),
+                SourcePath("claude_code", str(lane.watched)),
+            ),
+            allow_stored_read=True,
+        )
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+
+        # Alpha has a noticed-only write; beta has a newer coalesced write.
+        lane.append(lane.unwatched, "alpha_noticed_project_needle_88", uuid="alpha-noticed-1")
+        runtime.queue.mark_canonical(str(lane.unwatched.resolve()), now=100.0, resumed=True)
+        lane.append(lane.watched, "beta_held_project_newer_88", uuid="beta-held-1")
+        now[0] = 105.0
+        await _observe_coalesced(lane, lane.watched)
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {
+                "query": "alpha_noticed_project_needle_88",
+                "project": "repo-alpha",
+                "mode": "keyword",
+            },
+            client.as_connection(),
+        )
+        assert any("alpha_noticed_project_needle_88" in str(hit) for hit in hits)
+        assert client.notifications == []
+        assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.watched)))
+
+    asyncio.run(scenario())
+
+
+def _seed_old_transcripts(
+    directory: Path, count: int, *, age_seconds: float = 172_800.0
+) -> list[Path]:
+    """Create `count` valid Claude Code transcripts with mtime `age_seconds` in the past."""
+    import json
+    import os
+    import time
+
+    old_mtime = time.time() - age_seconds
+    paths: list[Path] = []
+    for idx in range(count):
+        sid = f"hist-session-{idx:04d}"
+        path = directory / f"{sid}.jsonl"
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": f"hist-u-{idx}",
+                "sessionId": sid,
+                "cwd": "/home/dev/project",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"role": "user", "content": f"historical transcript payload {idx}"},
+            }
+        )
+        path.write_text(line + "\n", encoding="utf-8")
+        os.utime(path, (old_mtime, old_mtime))
+        paths.append(path)
+    return paths
+
+
+def test_search_does_not_wait_or_warn_for_historical_backlog(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Historical catch-up pending or being saved must not stall search or emit flush_incomplete."""
+    import threading
+    import time
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 250)
+    targets = tuple(SourcePath("claude_code", str(p)) for p in old_paths)
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            targets,
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+
+        def paused_prepare(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_prepare.set)
+            assert release_prepare.wait(10.0)
+            return orig_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+        try:
+            assert not lane.server._has_pending_writes()
+
+            client = _RecordingClient()
+            t0 = time.monotonic()
+            await lane.server._handle_search(
+                {"query": "no_such_historical_needle_900", "mode": "keyword"},
+                client.as_connection(),
+            )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.8, f"search waited {elapsed:.3f}s on historical backlog"
+            assert client.notifications == []
+
+            project_client = _RecordingClient()
+            t1 = time.monotonic()
+            await lane.server._handle_search(
+                {"query": "no_such_historical_needle_900", "project": "project", "mode": "keyword"},
+                project_client.as_connection(),
+            )
+            elapsed_project = time.monotonic() - t1
+            assert elapsed_project < 0.8, (
+                f"--project search waited {elapsed_project:.3f}s on historical backlog"
+            )
+            assert project_client.notifications == []
+        finally:
+            release_prepare.set()
+            await turn_task
+
+    asyncio.run(scenario())
+
+
+def test_search_finds_one_fresh_line_amid_historical_backlog(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One fresh noticed line amid hundreds of old pending transcripts is found on first search."""
+    import threading
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 250)
+    targets = tuple(SourcePath("claude_code", str(p)) for p in old_paths)
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            targets,
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+        first_old_paused = False
+
+        def paused_prepare(sources, *args, **kwargs):
+            nonlocal first_old_paused
+            if not first_old_paused and any("hist-session-" in s.source_path for s in sources):
+                first_old_paused = True
+                loop.call_soon_threadsafe(entered_prepare.set)
+                assert release_prepare.wait(10.0)
+            return orig_prepare(sources, *args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+        try:
+            runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+            lane.server._watch_runtime = runtime
+            lane.append(lane.watched, "fresh_amid_history_needle_901", uuid="fresh-hist-1")
+            runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+
+            client = _RecordingClient()
+            hits = await lane.server._handle_search(
+                {"query": "fresh_amid_history_needle_901", "mode": "keyword"},
+                client.as_connection(),
+            )
+            assert any("fresh_amid_history_needle_901" in str(hit) for hit in hits)
+            assert client.notifications == []
+        finally:
+            release_prepare.set()
+            await turn_task
+
+    asyncio.run(scenario())
+
+
+def test_session_with_history_and_recent_write_counts_as_recent(lane: Lane) -> None:
+    """A session observed via inventory while also having a noticed write counts as recent."""
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 2)
+    target_path = old_paths[0]
+    other_old = old_paths[1]
+
+    async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        lane.append(target_path, "both_history_and_recent_needle_902", uuid="both-902")
+        runtime.queue.mark_canonical(str(target_path.resolve()), resumed=True)
+
+        # Inventory look observes both files and settles the noticed mark on target_path.
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            (
+                SourcePath("claude_code", str(target_path)),
+                SourcePath("claude_code", str(other_old)),
+            ),
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {"query": "both_history_and_recent_needle_902", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert any("both_history_and_recent_needle_902" in str(hit) for hit in hits)
+        assert client.notifications == []
+
+    asyncio.run(scenario())
+
+
+def test_noticed_resolution_is_bounded_on_large_arrival(lane: Lane) -> None:
+    """Even with 25,000 noticed arrivals, event-loop resolution stays bounded to READY_LIMIT."""
+    import time
+
+    from recall.services.reconciler import READY_LIMIT
+
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+    base = str(lane.watched.parent.resolve())
+    for idx in range(25_000):
+        runtime.discovered.mark_canonical(f"{base}/arrival-{idx:05d}.jsonl", now=float(idx))
+
+    t0 = time.monotonic()
+    resolved = lane.server._resolve_noticed_source_paths(limit=READY_LIMIT)
+    elapsed = time.monotonic() - t0
+    assert len(resolved) <= READY_LIMIT
+    assert elapsed < 0.5, f"bounded noticed resolution took {elapsed:.3f}s"
+    newest = SourcePath("claude_code", f"{base}/arrival-24999.jsonl")
+    assert newest in resolved
+
+
+def test_live_never_first_indexes_unindexed_transcript(lane: Lane) -> None:
+    """Neither plain `live` nor `live --fresh` indexes a transcript never stored; `search` may."""
+    import json
+
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+
+    discovered_path = lane.watched.parent / "brand-new-discovered.jsonl"
+    queued_path = lane.watched.parent / "brand-new-queued.jsonl"
+    for path, sid, needle in (
+        (discovered_path, "brand-new-discovered", "unindexed_discovered_needle_903"),
+        (queued_path, "brand-new-queued", "unindexed_queued_needle_904"),
+    ):
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": f"u-{sid}",
+                "sessionId": sid,
+                "cwd": "/home/dev/project",
+                "timestamp": "2026-12-26T00:00:00Z",
+                "message": {"role": "user", "content": f"fresh content {needle}"},
+            }
+        )
+        path.write_text(line + "\n", encoding="utf-8")
+
+    runtime.discovered.mark_canonical(str(discovered_path.resolve()), now=200.0)
+    runtime.queue.mark_canonical(str(queued_path.resolve()), now=201.0, resumed=True)
+
+    async def scenario() -> None:
+        client = _RecordingClient()
+        await lane.server._handle_live({"all": True}, client.as_connection())
+        assert client.notifications == []
+
+        # Neither unindexed transcript was first-indexed by plain `live`.
+        stored = await lane.server._run_readonly(
+            lambda conn: {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_path FROM sessions WHERE source_path IN (?, ?)",
+                    [str(discovered_path.resolve()), str(queued_path.resolve())],
+                ).fetchall()
+            }
+        )
+        assert stored == set()
+
+        # `live --fresh` also does not first-index them.
+        await lane.server._handle_live({"all": True, "fresh": True}, None)
+        stored_after_fresh = await lane.server._run_readonly(
+            lambda conn: {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_path FROM sessions WHERE source_path IN (?, ?)",
+                    [str(discovered_path.resolve()), str(queued_path.resolve())],
+                ).fetchall()
+            }
+        )
+        assert stored_after_fresh == set()
+
+        # `search` may index a freshly written transcript and find it on the first try.
+        hits = await lane.server._handle_search(
+            {"query": "unindexed_queued_needle_904", "mode": "keyword"},
+            None,
+        )
+        assert any("unindexed_queued_needle_904" in str(hit) for hit in hits)
+
+    asyncio.run(scenario())

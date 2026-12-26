@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import NamedTuple, cast
 
@@ -17,7 +17,6 @@ import duckdb
 from recall.core.models import NORMALIZATION_CHECKPOINT_BYTES_MAX
 from recall.core.source_path import SourcePath
 from recall.core.types import Source
-from recall.db.connection import registered_relation
 from recall.db.mutations import execute_count
 from recall.db.queries import _bound_identifiers
 from recall.db.source_keywords import KEYWORD_OWNERS, KeywordMembership, keyword_membership
@@ -50,6 +49,13 @@ _SOURCE_FILE_COLUMNS = (
     "committed_offset, committed_prefix_sha256, content_epoch, last_error, "
     "CAST(diagnostics AS VARCHAR), dev, inode, ctime_ns, mtime_ns, size, "
     "sidecar_mtime_ns, sidecar_signature, normalization_checkpoint, session_id"
+)
+_SOURCE_FILE_COLUMNS_SLIM = (
+    "source_path, source, root_path, desired_generation, committed_generation, "
+    "first_pending_at, retry_count, next_retry_at, last_serviced_seq, missing, "
+    "committed_offset, committed_prefix_sha256, content_epoch, last_error, "
+    "NULL, dev, inode, ctime_ns, mtime_ns, size, "
+    "sidecar_mtime_ns, sidecar_signature, NULL, session_id"
 )
 
 # A source owed reconciliation now. Lane reads and claims share this text, so a
@@ -210,6 +216,17 @@ class DueWork:
     ready: bool
     # When the next source outside `ready` comes due (epoch seconds).
     next_at: float | None
+
+
+@dataclass(frozen=True)
+class ScheduleLanes:
+    """All three scheduling lanes and the earliest retry deadline from one catalog scan."""
+
+    active: list[PendingSource]
+    recent: list[PendingSource]
+    oldest: list[PendingSource]
+    next_retry_at: float | None
+    claimed_by_key: dict[str, SourceFile] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -560,19 +577,36 @@ class SourceCatalog:
 
     def bind_session(self, source: str, source_path: str, session_id: str) -> None:
         """Attach the source to the session committed by an ingestion transaction."""
-        self._conn.execute(
-            "UPDATE source_files SET session_id = ?"
-            " WHERE source_key = ? AND session_id IS DISTINCT FROM ?",
-            [session_id, source_key(source, source_path), session_id],
-        )
-
-    def get(self, source: str, source_path: str) -> SourceFile | None:
+        key = source_key(source, source_path)
         row = self._conn.execute(
-            f"""SELECT {_SOURCE_FILE_COLUMNS}
+            "SELECT session_id FROM source_files WHERE source_key = ?", [key]
+        ).fetchone()
+        if row is not None and row[0] != session_id:
+            self._conn.execute(
+                "UPDATE source_files SET session_id = ? WHERE source_key = ?",
+                [session_id, key],
+            )
+
+    def get(
+        self, source: str, source_path: str, *, include_payload: bool = True
+    ) -> SourceFile | None:
+        columns = _SOURCE_FILE_COLUMNS if include_payload else _SOURCE_FILE_COLUMNS_SLIM
+        row = self._conn.execute(
+            f"""SELECT {columns}
                FROM source_files WHERE source_key = ?""",
             [source_key(source, source_path)],
         ).fetchone()
         return self._file(row) if row is not None else None
+
+    def outcome(self, source: str, source_path: str) -> tuple[int, str | None] | None:
+        """Read committed generation and error for one source without wide columns."""
+        row = self._conn.execute(
+            "SELECT committed_generation, last_error FROM source_files WHERE source_key = ?",
+            [source_key(source, source_path)],
+        ).fetchone()
+        if row is None:
+            return None
+        return int(row[0]), (str(row[1]) if row[1] is not None else None)
 
     def progress(self, keys: Sequence[tuple[str, str]]) -> dict[tuple[str, str], SourceProgress]:
         """Read at most 256 exact identities without their normalization payloads."""
@@ -615,41 +649,60 @@ class SourceCatalog:
             raise ValueError("acknowledgment requires a complete non-negative offset and SHA-256")
         if checkpoint is not None and len(checkpoint) > NORMALIZATION_CHECKPOINT_BYTES_MAX:
             raise ValueError("acknowledgment checkpoint exceeds the durable size bound")
+        key = source_key(source, source_path)
+        row = self._conn.execute(
+            """SELECT desired_generation, committed_generation, committed_offset, last_error,
+                      size, first_pending_at, normalization_checkpoint IS NOT NULL
+               FROM source_files WHERE source_key = ?""",
+            [key],
+        ).fetchone()
+        if row is None:
+            return False
+        (
+            desired_gen,
+            committed_gen,
+            committed_off,
+            last_error,
+            size,
+            first_pending_at,
+            has_checkpoint,
+        ) = row
+        if not (
+            desired_gen >= generation
+            and committed_gen <= generation
+            and (committed_gen < generation or committed_off < offset or last_error is not None)
+        ):
+            return False
+        stored_checkpoint = checkpoint if (full_parse or has_checkpoint) else None
+        next_pending_at = (
+            None
+            if desired_gen == generation and size == offset
+            else (first_pending_at if first_pending_at is not None else self._clock())
+        )
         count = execute_count(
             self._conn,
             """UPDATE source_files SET committed_generation = ?, committed_offset = ?,
-                   committed_prefix_sha256 = ?,
-                   normalization_checkpoint = CASE
-                       WHEN ? OR normalization_checkpoint IS NOT NULL THEN ? ELSE NULL END,
+                   committed_prefix_sha256 = ?, normalization_checkpoint = ?,
                    retry_count = 0, next_retry_at = 0,
                    last_error = NULL, diagnostics = NULL,
-                   content_epoch = content_epoch + CASE WHEN ? THEN 1 ELSE 0 END,
+                   content_epoch = content_epoch + ?,
                    last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
                                         FROM source_files),
-                   first_pending_at = CASE WHEN desired_generation = ? AND size = ? THEN NULL
-                                           ELSE COALESCE(first_pending_at, ?) END
-               WHERE source_key = ? AND desired_generation >= ? AND committed_generation <= ?
-                 AND (committed_generation < ? OR committed_offset < ? OR last_error IS NOT NULL)
+                   first_pending_at = ?
+               WHERE source_key = ?
             """,
             [
                 generation,
                 offset,
                 prefix,
-                full_parse,
-                checkpoint,
-                semantic_rewrite,
-                generation,
-                offset,
-                self._clock(),
-                source_key(source, source_path),
-                generation,
-                generation,
-                generation,
-                offset,
+                stored_checkpoint,
+                1 if semantic_rewrite else 0,
+                next_pending_at,
+                key,
             ],
         )
-        assert count <= 1
-        return count == 1
+        assert count == 1
+        return True
 
     def fail(
         self,
@@ -909,12 +962,40 @@ class SourceCatalog:
             list(keys),
         )
 
-    def present_transcripts(self) -> dict[str, dict[str, HeldTranscript]]:
+    def root_identities(self, source: str, root_path: str) -> dict[str, tuple[object, ...]]:
+        """Read observation identities for one walked root without joining sessions."""
+        rows = self._conn.execute(
+            """SELECT source_path, dev, inode, ctime_ns, mtime_ns, size,
+                      sidecar_mtime_ns, sidecar_signature
+               FROM source_files
+               WHERE source = ? AND root_path = ? AND NOT missing""",
+            [source, root_path],
+        ).fetchall()
+        return {str(row[0]): tuple(row[1:8]) for row in rows}
+
+    def present_paths(self, source: str) -> list[tuple[str, str]]:
+        """Every present `(source_path, root_path)` for one source."""
+        rows = self._conn.execute(
+            "SELECT source_path, root_path FROM source_files WHERE source = ? AND NOT missing",
+            [source],
+        ).fetchall()
+        return [(str(path), str(root)) for path, root in rows]
+
+    def present_transcripts(
+        self, *, source: str | None = None
+    ) -> dict[str, dict[str, HeldTranscript]]:
         """Every present transcript under any root, by source and path."""
         held: dict[str, dict[str, HeldTranscript]] = {}
-        for row in self._conn.execute(
-            f"SELECT {HELD_COLUMNS} FROM source_files WHERE NOT missing"
-        ).fetchall():
+        if source is None:
+            rows = self._conn.execute(
+                f"SELECT {HELD_COLUMNS} FROM source_files WHERE NOT missing"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                f"SELECT {HELD_COLUMNS} FROM source_files WHERE source = ? AND NOT missing",
+                [source],
+            ).fetchall()
+        for row in rows:
             item = HeldTranscript._make(row)
             held.setdefault(item.source, {})[item.path] = item
         return held
@@ -934,16 +1015,28 @@ class SourceCatalog:
         """Own one transaction so the returned generation belongs to this scan."""
         self._conn.execute("BEGIN")
         try:
-            self._conn.execute(
-                """INSERT INTO reconciliation_roots (
-                   source, root_path, scan_started_at, scan_complete, scan_generation)
-               VALUES (?, ?, ?, FALSE, 1)
-               ON CONFLICT (source, root_path) DO UPDATE SET
-                   scan_started_at = excluded.scan_started_at,
-                   scan_complete = FALSE,
-                   scan_generation = reconciliation_roots.scan_generation + 1""",
-                [source, root_path, started_at],
+            # Avoid UPDATE ... RETURNING: DuckDB 1.5.5 turns RETURNING updates into
+            # delete+insert, replacing rowid and accumulating dead rows.
+            updated = execute_count(
+                self._conn,
+                """UPDATE reconciliation_roots
+                   SET scan_started_at = ?,
+                       scan_complete = FALSE,
+                       scan_generation = scan_generation + 1
+                   WHERE source = ? AND root_path = ?""",
+                [started_at, source, root_path],
             )
+            if updated == 0:
+                self._conn.execute(
+                    """INSERT INTO reconciliation_roots (
+                           source, root_path, scan_started_at, scan_complete, scan_generation)
+                       VALUES (?, ?, ?, FALSE, 1)
+                       ON CONFLICT (source, root_path) DO UPDATE SET
+                           scan_started_at = excluded.scan_started_at,
+                           scan_complete = FALSE,
+                           scan_generation = reconciliation_roots.scan_generation + 1""",
+                    [source, root_path, started_at],
+                )
             row = self._conn.execute(
                 "SELECT scan_generation FROM reconciliation_roots "
                 "WHERE source = ? AND root_path = ?",
@@ -1000,7 +1093,7 @@ class SourceCatalog:
         ).fetchone()
         return self._file(row) if row is not None else None
 
-    def priority_pending(
+    def schedule_lanes(
         self,
         active_paths: set[str],
         *,
@@ -1009,16 +1102,110 @@ class SourceCatalog:
         requested_paths: tuple[SourcePath, ...] = (),
         active_since_ns: int | None = None,
         excluded_keys: tuple[str, ...] = (),
-    ) -> tuple[list[PendingSource], list[PendingSource], list[PendingSource]]:
-        """Keep all three lanes inside one 256-row preparation roster."""
+    ) -> ScheduleLanes:
+        """Build all three bounded lanes and the next retry deadline in one catalog scan."""
         if not 1 <= limit <= 256:
             raise ValueError("limit must be between 1 and 256")
         limit = min(limit, 256 // 3)
         scope, scope_args = _lane_scope(eligible_roots, requested_paths, excluded_keys)
+        now = self._clock()
+
+        # Fast path for ordinary operation (<= 256 pending rows): narrow scan of
+        # pending keys only, followed by a PK lookup for non-excluded candidates.
+        narrow_rows = self._conn.execute(
+            f"""SELECT source_key
+                FROM source_files
+                WHERE {_PENDING} AND next_retry_at < ?
+                LIMIT 257""",
+            [_PARKED_RETRY_FLOOR],
+        ).fetchall()
+        if len(narrow_rows) <= 256:
+            excluded_set = set(excluded_keys)
+            candidate_keys = [
+                cast(str, row[0]) for row in narrow_rows if cast(str, row[0]) not in excluded_set
+            ]
+            if not candidate_keys:
+                return ScheduleLanes([], [], [], None)
+            placeholders = ", ".join("?" for _ in candidate_keys)
+            fast_rows = self._conn.execute(
+                f"""SELECT {_SOURCE_FILE_COLUMNS}, source_key, first_pending_seq
+                    FROM source_files
+                    WHERE source_key IN ({placeholders})""",
+                candidate_keys,
+            ).fetchall()
+            requested_keys = {source_key(key.source, key.path) for key in requested_paths}
+            roots_set = set(eligible_roots) if eligible_roots is not None else None
+            next_retry_at: float | None = None
+            active_items: list[tuple[tuple[int, float, str, str], PendingSource]] = []
+            recent_items: list[tuple[tuple[int, float, str, str], PendingSource]] = []
+            oldest_items: list[tuple[tuple[int, float, str, str], PendingSource]] = []
+            claimed_by_key: dict[str, SourceFile] = {}
+            for row in fast_rows:
+                path = cast(str, row[0])
+                src = cast(str, row[1])
+                root_path = cast(str, row[2])
+                skey = cast(str, row[24])
+                if (
+                    roots_set is not None
+                    and (src, root_path) not in roots_set
+                    and skey not in requested_keys
+                ):
+                    continue
+                retry_at = float(row[7])
+                if retry_at > now:
+                    if next_retry_at is None or retry_at < next_retry_at:
+                        next_retry_at = retry_at
+                    continue
+                desired_gen = int(row[3])
+                committed_gen = int(row[4])
+                first_pending_at = float("inf") if row[5] is None else float(row[5])
+                last_serviced_seq = int(row[8])
+                committed_offset = int(row[10])
+                mtime_ns = int(row[18])
+                size = int(row[19])
+                sidecar_mtime_ns = int(row[20])
+                first_pending_seq = int(row[25])
+                latest_mtime = max(mtime_ns, sidecar_mtime_ns)
+                is_recent = active_since_ns is None or latest_mtime >= active_since_ns
+                caught_up = desired_gen == committed_gen and committed_offset == size
+                has_activity_evidence = (
+                    not caught_up
+                    and (path in active_paths or (active_since_ns is not None and is_recent))
+                ) or (skey in requested_keys)
+                is_active = committed_gen > 0 and has_activity_evidence
+                pending = PendingSource(src, path, is_active)
+                claimed_by_key[skey] = self._file(row[:24])
+                fair_key = (max(last_serviced_seq, first_pending_seq), first_pending_at, src, path)
+                if is_active:
+                    active_items.append((fair_key, pending))
+                elif is_recent:
+                    recent_key = (
+                        -latest_mtime,
+                        -first_pending_at if row[5] is not None else float("inf"),
+                        src,
+                        path,
+                    )
+                    recent_items.append((recent_key, pending))
+                oldest_items.append((fair_key, pending))
+            active_items.sort(key=lambda pair: pair[0])
+            recent_items.sort(key=lambda pair: pair[0])
+            oldest_items.sort(key=lambda pair: pair[0])
+            return ScheduleLanes(
+                [item for _, item in active_items[:limit]],
+                [item for _, item in recent_items[:limit]],
+                [item for _, item in oldest_items[:limit]],
+                next_retry_at,
+                claimed_by_key,
+            )
+
         recent = "TRUE"
-        recent_args: list[str | int] = []
-        activity_evidence = "source_path IN (SELECT path FROM _recall_active_paths)"
-        activity_args: list[str | int] = []
+        recent_args: list[object] = []
+        activity_args: list[object] = []
+        if active_paths:
+            activity_evidence = "source_path IN (SELECT UNNEST(CAST(? AS VARCHAR[])))"
+            activity_args.append(list(active_paths))
+        else:
+            activity_evidence = "FALSE"
         if active_since_ns is not None:
             recent = "GREATEST(mtime_ns, sidecar_mtime_ns) >= ?"
             recent_args.append(active_since_ns)
@@ -1041,39 +1228,92 @@ class SourceCatalog:
         fair_order = (
             "GREATEST(last_serviced_seq, first_pending_seq), first_pending_at, source, source_path"
         )
-
-        def query(clause: str, args: Sequence[str | int], order: str) -> list[PendingSource]:
-            rows = self._pending_rows(
-                clause,
-                args,
+        rows = self._conn.execute(
+            f"""WITH scoped AS (
+                    SELECT source, source_path, source_key,
+                           mtime_ns, sidecar_mtime_ns,
+                           first_pending_at, first_pending_seq, last_serviced_seq,
+                           next_retry_at,
+                           ({activity}) AS is_active
+                    FROM source_files
+                    WHERE {_PENDING} AND next_retry_at < ?{scope}
+                ),
+                due AS (
+                    SELECT source, source_path, mtime_ns, sidecar_mtime_ns,
+                           first_pending_at, first_pending_seq, last_serviced_seq,
+                           is_active
+                    FROM scoped
+                    WHERE next_retry_at <= ?
+                )
+                (SELECT 1 AS lane, source, source_path, is_active, NULL::DOUBLE AS retry_at
+                 FROM due
+                 WHERE is_active
+                 ORDER BY {fair_order}
+                 LIMIT ?)
+                UNION ALL
+                (SELECT 2 AS lane, source, source_path, is_active, NULL::DOUBLE AS retry_at
+                 FROM due
+                 WHERE NOT is_active AND ({recent})
+                 ORDER BY GREATEST(mtime_ns, sidecar_mtime_ns) DESC, first_pending_at DESC,
+                          source, source_path
+                 LIMIT ?)
+                UNION ALL
+                (SELECT 3 AS lane, source, source_path, is_active, NULL::DOUBLE AS retry_at
+                 FROM due
+                 ORDER BY {fair_order}
+                 LIMIT ?)
+                UNION ALL
+                (SELECT 0 AS lane, NULL::VARCHAR AS source, NULL::VARCHAR AS source_path,
+                        FALSE AS is_active, MIN(next_retry_at) AS retry_at
+                 FROM scoped
+                 WHERE next_retry_at > ?)""",
+            [
+                *activity_args,
+                _PARKED_RETRY_FLOOR,
+                *scope_args,
+                now,
                 limit,
-                order,
-                activity=activity,
-                activity_args=activity_args,
-            )
-            return [
-                PendingSource(cast(str, row[0]), cast(str, row[1]), bool(row[-1])) for row in rows
-            ]
+                *recent_args,
+                limit,
+                limit,
+                now,
+            ],
+        ).fetchall()
+        active: list[PendingSource] = []
+        recent_rows: list[PendingSource] = []
+        oldest: list[PendingSource] = []
+        next_retry_at_cte: float | None = None
+        for lane, src, path, is_active, retry_at in rows:
+            if lane == 1:
+                active.append(PendingSource(cast(str, src), cast(str, path), bool(is_active)))
+            elif lane == 2:
+                recent_rows.append(PendingSource(cast(str, src), cast(str, path), bool(is_active)))
+            elif lane == 3:
+                oldest.append(PendingSource(cast(str, src), cast(str, path), bool(is_active)))
+            elif lane == 0 and retry_at is not None:
+                next_retry_at_cte = float(retry_at)
+        return ScheduleLanes(active, recent_rows, oldest, next_retry_at_cte)
 
-        import pyarrow as pa
-
-        # One typed relation serves every lane without per-path scalar conversion.
-        # This connection belongs to the scheduling snapshot, including registration.
-        table = pa.table({"path": pa.array(list(active_paths), type=pa.string())})
-        with registered_relation(self._conn, "_recall_active_paths", table):
-            active = query(
-                "AND is_active" + scope,
-                scope_args,
-                fair_order,
-            )
-            recent_rows = query(
-                f"AND NOT is_active AND ({recent})" + scope,
-                recent_args + scope_args,
-                "GREATEST(mtime_ns, sidecar_mtime_ns) DESC, first_pending_at DESC, "
-                "source, source_path",
-            )
-            oldest = query(scope, scope_args, fair_order)
-            return active, recent_rows, oldest
+    def priority_pending(
+        self,
+        active_paths: set[str],
+        *,
+        limit: int = 256,
+        eligible_roots: tuple[tuple[str, str], ...] | None = None,
+        requested_paths: tuple[SourcePath, ...] = (),
+        active_since_ns: int | None = None,
+        excluded_keys: tuple[str, ...] = (),
+    ) -> tuple[list[PendingSource], list[PendingSource], list[PendingSource]]:
+        """Keep all three lanes inside one 256-row preparation roster."""
+        lanes = self.schedule_lanes(
+            active_paths,
+            limit=limit,
+            eligible_roots=eligible_roots,
+            requested_paths=requested_paths,
+            active_since_ns=active_since_ns,
+            excluded_keys=excluded_keys,
+        )
+        return lanes.active, lanes.recent, lanes.oldest
 
     def _query_pending(
         self,
@@ -1196,6 +1436,28 @@ class SourceCatalog:
         failure_count: int | None = None,
         complete: bool = True,
     ) -> None:
+        resolved_failures = len(failures) if failure_count is None else failure_count
+        serialized_failures = json.dumps(failures)
+        count = execute_count(
+            self._conn,
+            """UPDATE reconciliation_roots
+               SET scan_started_at = ?, scan_finished_at = ?,
+                   discovered_count = ?, failure_count = ?,
+                   failures = ?, scan_complete = ?
+               WHERE source = ? AND root_path = ?""",
+            [
+                started_at,
+                finished_at,
+                discovered_count,
+                resolved_failures,
+                serialized_failures,
+                complete,
+                source,
+                root_path,
+            ],
+        )
+        if count > 0:
+            return
         self._conn.execute(
             """INSERT INTO reconciliation_roots (
                    source, root_path, scan_started_at, scan_finished_at,
@@ -1213,8 +1475,8 @@ class SourceCatalog:
                 started_at,
                 finished_at,
                 discovered_count,
-                len(failures) if failure_count is None else failure_count,
-                json.dumps(failures),
+                resolved_failures,
+                serialized_failures,
                 complete,
             ],
         )

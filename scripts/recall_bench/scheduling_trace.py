@@ -72,6 +72,7 @@ def install(root: Path) -> None:
         inspect.unwrap(coordinator.select_raw_sources).__code__: "selection",
         inspect.unwrap(coordinator.prepare_raw_sources).__code__: "preparation",
         catalog.priority_pending.__code__: "roster",
+        catalog.schedule_lanes.__code__: "pending",
         catalog._pending_rows.__code__: "pending",
         scheduler.select.__code__: "scheduler",
     }

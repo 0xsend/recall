@@ -27,7 +27,7 @@ from recall._native import duckdb_connect
 from recall.core.source_path import SourcePath
 from recall.core.types import Source
 from recall.db.schema import ensure_schema
-from recall.db.source_files import SourceCatalog
+from recall.db.source_files import SourceCatalog, source_key
 from recall.parsers import all_parsers
 from recall.parsers.claude_code import ClaudeCodeParser
 from recall.services import rpc_server
@@ -38,7 +38,14 @@ from recall.services.source_view import Explained
 SEEDS = int(os.environ.get("RECALL_LOOK_SEEDS", "12"))
 STEPS = 25
 SOURCE = Source.CLAUDE_CODE.value
-NAMES = ("p/a.jsonl", "p/b.jsonl", "q/c.jsonl", "p/a/subagents/agent-1.jsonl")
+NAMES = (
+    "p/a.jsonl",
+    "p/b.jsonl",
+    "q/c.jsonl",
+    "p/a/subagents/agent-1.jsonl",
+    "q/c/subagents/agent-2.jsonl",
+)
+SUBAGENTS = ("p/a/subagents/agent-1.jsonl", "q/c/subagents/agent-2.jsonl")
 Facts = tuple[int, int, int, int, int, int]
 
 
@@ -47,6 +54,7 @@ class Row:
     root: str
     missing: bool
     facts: Facts
+    pending: bool = False
 
     @property
     def mtime_ns(self) -> int:
@@ -89,11 +97,12 @@ class Host:
         found = await self.server._run_readonly(
             lambda conn: conn.execute(
                 """SELECT source_path, root_path, missing, dev, inode, ctime_ns, mtime_ns, size,
-                          sidecar_mtime_ns FROM source_files WHERE source = ?""",
+                          sidecar_mtime_ns, desired_generation > committed_generation
+                   FROM source_files WHERE source = ?""",
                 [SOURCE],
             ).fetchall()
         )
-        return {row[0]: Row(row[1], row[2], tuple(row[3:])) for row in found}
+        return {row[0]: Row(row[1], row[2], tuple(row[3:9]), bool(row[9])) for row in found}
 
     def one(self) -> Path | None:
         """Any transcript, but mostly the one last written: that is where work overlaps."""
@@ -132,10 +141,57 @@ class Host:
     async def an_old_transcript_arrives_or_grows(self) -> None:
         self.write(self.name(), age=3600)
 
+    def _subagent(self) -> Path | None:
+        present = [self.root / name for name in SUBAGENTS if (self.root / name).exists()]
+        return self.choose.choice(present) if present else None
+
     async def a_sidecar_changes(self) -> None:
-        if (agent := self.root / NAMES[-1]).exists():
-            sidecar = agent.with_name("agent-1.meta.json")
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
             sidecar.write_text(json.dumps({"agentType": str(time.time_ns())}), encoding="utf-8")
+
+    async def a_sidecar_vanishes(self) -> None:
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+
+    async def a_sidecar_is_a_link(self) -> None:
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
+            target = self.home / f"linked-{agent.stem}.meta.json"
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.unlink()
+            if self.choose.random() < 0.5:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_text(json.dumps({"agentType": str(time.time_ns())}), encoding="utf-8")
+            sidecar.symlink_to(target)
+
+    async def a_sidecar_moves(self) -> None:
+        if (agent := self._subagent()) is not None:
+            sidecar = agent.with_name(f"{agent.stem}.meta.json")
+            aside = agent.with_name(f"aside-{agent.stem}.meta.json")
+            if sidecar.exists() or sidecar.is_symlink():
+                sidecar.rename(aside)
+            elif aside.exists() or aside.is_symlink():
+                aside.rename(sidecar)
+
+    async def a_quiet_look_runs(self) -> None:
+        await self.server._look(self.server._config, files=self.choose.choice([False, True]))
+
+    async def a_catalog_write_between_looks(self) -> None:
+        if (path := self.one()) is None:
+            return
+        await self.server._look(self.server._config, files=True)
+        key = source_key(SOURCE, str(path.resolve()))
+        await self.server._writer_call(
+            lambda: self.server._database.call(
+                "fixture",
+                lambda conn: SourceCatalog(conn, clock=time.time).mark_missing([key]),
+            ),
+            "catalog write between looks",
+        )
 
     async def a_transcript_leaves(self) -> None:
         if (path := self.one()) is not None:
@@ -210,10 +266,18 @@ class Host:
                 self.server._config, look, {}, interval=30, reported=True
             )
         present = {path: row.facts for path, row in (await self.rows()).items() if self.owns(row)}
-        assert present == self.on_disk(), self.history
+        on_disk = self.on_disk()
+        if any(p.is_symlink() and not p.exists() for p in self.root.rglob("*")):
+            # REQ-RECON-031: a dangling link makes discovery incomplete, so absence
+            # cannot be finalized; every file still on disk must still be admitted.
+            for path, facts in on_disk.items():
+                assert present.get(path) == facts, (path, self.history)
+        else:
+            assert present == on_disk, self.history
         found = (await self.server._look(self.server._config, files=True)).sources[SOURCE]
-        assert isinstance(found, Explained), (found, self.history)
-        assert not found.due, self.history
+        if not any(p.is_symlink() for p in self.root.rglob("*")):
+            assert isinstance(found, Explained), (found, self.history)
+            assert not found.due, self.history
 
     def owns(self, row: Row) -> bool:
         return not row.missing and row.root == str(self.root)
@@ -242,13 +306,28 @@ class Host:
 
         async def behind() -> set[str]:
             disk = self.on_disk()
-            return {
-                path
-                for path, row in (await self.rows()).items()
-                if self.owns(row)
-                and row.mtime_ns >= since_ns
-                and disk.get(path, row.facts) != row.facts
-            }
+            coalescer = self.server._commit_coalescer
+            result: set[str] = set()
+            for path, row in (await self.rows()).items():
+                if not (self.owns(row) and row.mtime_ns >= since_ns):
+                    continue
+                disk_facts = disk.get(path, row.facts)
+                if disk_facts == row.facts:
+                    continue
+                # A session already held in the coalescer keeps its first durable
+                # pending observation until commit; only its size/mtime/ctime may
+                # trail disk while dev, inode, and sidecar stay level.
+                key = source_key(SOURCE, path)
+                if (
+                    coalescer.is_held(key)
+                    and not coalescer.ready(key)
+                    and row.pending
+                    and disk_facts[:2] == row.facts[:2]
+                    and disk_facts[5] == row.facts[5]
+                ):
+                    continue
+                result.add(path)
+            return result
 
         recent = [
             Path(path)
@@ -279,6 +358,11 @@ class Host:
 def test_what_is_looked_at_follows_from_the_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int
 ) -> None:
+    from recall.parsers import discovery
+
+    if seed % 2 == 1:
+        # Exercise settled-folder sidecar elision and relied_dirs invalidation immediately.
+        monkeypatch.setattr(discovery, "_TIMESTAMP_SETTLE_NS", -1)
     server = build_lane(tmp_path, monkeypatch).server
     monkeypatch.setattr(rpc_server, "_ACTIVE_OBSERVATION_SECONDS", 0.005)
     loaded = 0
@@ -297,6 +381,11 @@ def test_what_is_looked_at_follows_from_the_catalog(
         host.an_agent_writes,
         host.an_old_transcript_arrives_or_grows,
         host.a_sidecar_changes,
+        host.a_sidecar_vanishes,
+        host.a_sidecar_is_a_link,
+        host.a_sidecar_moves,
+        host.a_quiet_look_runs,
+        host.a_catalog_write_between_looks,
         host.a_transcript_leaves,
         host.a_transcript_moves,
         host.an_event_arrives,

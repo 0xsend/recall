@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import suppress
 from dataclasses import dataclass
+from threading import Lock
 from typing import Annotated, Literal, Self
 from uuid import UUID
+from weakref import WeakKeyDictionary, WeakSet
 
 import duckdb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -282,7 +285,14 @@ _EXPECTED_COLUMN_TYPES: dict[str, str] = {
 }
 
 
-def load_repair_row(conn: duckdb.DuckDBPyConnection) -> RepairRow:
+_repair_cache_lock = Lock()
+_verified_repair_schema: WeakSet[duckdb.DuckDBPyConnection] = WeakSet()
+_last_repair_row: WeakKeyDictionary[
+    duckdb.DuckDBPyConnection, tuple[tuple[object, ...], RepairRow]
+] = WeakKeyDictionary()
+
+
+def _verify_repair_schema(conn: duckdb.DuckDBPyConnection) -> None:
     base_table = conn.execute(
         "SELECT 1 FROM duckdb_tables() "
         "WHERE database_name = current_database() AND schema_name = 'main' "
@@ -300,16 +310,42 @@ def load_repair_row(conn: duckdb.DuckDBPyConnection) -> RepairRow:
     }
     if columns != _EXPECTED_COLUMN_TYPES:
         raise ValueError("recovery singleton schema does not match expected columns/types")
+    with _repair_cache_lock, suppress(TypeError):
+        _verified_repair_schema.add(conn)
+
+
+def load_repair_row(conn: duckdb.DuckDBPyConnection, *, verify_schema: bool = True) -> RepairRow:
+    if verify_schema:
+        _verify_repair_schema(conn)
+    else:
+        with _repair_cache_lock:
+            try:
+                verified = conn in _verified_repair_schema
+            except TypeError:
+                verified = False
+        if not verified:
+            _verify_repair_schema(conn)
     rows = conn.execute(
         f"SELECT {', '.join(_COLUMNS)} FROM main.daemon_index_repair WHERE singleton"
     ).fetchall()
     if len(rows) != 1:
         raise ValueError("recovery singleton is missing or duplicated")
-    payload = dict(zip(_COLUMNS, rows[0], strict=True))
+    raw = tuple(rows[0])
+    with _repair_cache_lock:
+        try:
+            cached = _last_repair_row.get(conn)
+        except TypeError:
+            cached = None
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    payload = dict(zip(_COLUMNS, raw, strict=True))
     for name in _JSON_COLUMNS:
         if payload[name] is not None:
             payload[name] = json.loads(payload[name])
-    return RepairRow.model_validate(payload)
+    validated = RepairRow.model_validate(payload)
+    with _repair_cache_lock, suppress(TypeError):
+        _last_repair_row[conn] = (raw, validated)
+    return validated
 
 
 def initialize_repair_in(transaction: TransactionCapability) -> None:

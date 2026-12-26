@@ -328,6 +328,34 @@ def test_coalescer_obeys_quiet_and_maximum_windows_under_steady_marks() -> None:
     assert coalescer.ready("/root/a.jsonl")
 
 
+def test_coalescer_fingerprint_bypass_and_flush() -> None:
+    now = [100.0]
+    coalescer = Coalescer(clock=lambda: now[0])
+    assert coalescer.mark("a", fingerprint=(1, 100))
+    assert coalescer.waiting() == ("a",)
+    assert coalescer.waiting(bypass={"a"}) == ()
+    assert coalescer.next_ready_at() == 105.0
+
+    # Unchanged fingerprint does not push back the quiet deadline.
+    now[0] = 103.0
+    assert coalescer.mark("a", fingerprint=(1, 100))
+    assert coalescer.ready_at("a") == 105.0
+
+    # Changed fingerprint extends quiet window up to the 10 s cap from first mark.
+    now[0] = 104.0
+    assert coalescer.mark("a", fingerprint=(2, 200))
+    assert coalescer.ready_at("a") == 109.0
+
+    now[0] = 107.0
+    assert coalescer.mark("a", fingerprint=(3, 300))
+    assert coalescer.ready_at("a") == 110.0
+
+    # Flushing releases the held key immediately.
+    assert coalescer.flush(["a", "missing"]) == ("a",)
+    assert coalescer.waiting() == ()
+    assert coalescer.next_ready_at() is None
+
+
 @pytest.mark.parametrize("compressed_present", [False, True])
 def test_inventory_selects_compressed_sibling_of_dangling_plain_alias(
     tmp_path: Path, compressed_present: bool

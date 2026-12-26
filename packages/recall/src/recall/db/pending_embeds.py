@@ -16,9 +16,11 @@ import time
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from threading import Lock
 from typing import Final, Literal
+from weakref import WeakKeyDictionary
 
 import duckdb
 
@@ -188,6 +190,75 @@ def _write_session_pending_row(
         )
 
 
+@dataclass
+class _PendingDeltaBatch:
+    messages: Counter[str] = field(default_factory=Counter)
+    tool_calls: Counter[str] = field(default_factory=Counter)
+
+
+_delta_batches_lock = Lock()
+_delta_batches: WeakKeyDictionary[TransactionCapability, _PendingDeltaBatch] = WeakKeyDictionary()
+
+
+def _active_delta_batch(transaction: TransactionCapability) -> _PendingDeltaBatch | None:
+    with _delta_batches_lock:
+        return _delta_batches.get(transaction)
+
+
+@contextmanager
+def batch_pending_embeds(transaction: TransactionCapability) -> Generator[None, None, None]:
+    """Coalesce per-session pending-embed deltas across mutations in one transaction."""
+    with _delta_batches_lock:
+        existing = _delta_batches.get(transaction)
+        if existing is not None:
+            # Nested batch defers flush to the outermost scope in the same transaction.
+            owned = False
+            batch = existing
+        else:
+            owned = True
+            batch = _PendingDeltaBatch()
+            _delta_batches[transaction] = batch
+    try:
+        yield
+        if owned and (batch.messages or batch.tool_calls):
+            delta_m = dict(batch.messages)
+            delta_tc = dict(batch.tool_calls)
+            batch.messages.clear()
+            batch.tool_calls.clear()
+            transaction.call(
+                "pending_embeds:flush",
+                lambda conn: _apply_pending_delta_maps(conn, delta_m, delta_tc),
+            )
+    finally:
+        if owned:
+            with _delta_batches_lock:
+                _delta_batches.pop(transaction, None)
+
+
+def record_pending_embed_deltas(
+    transaction: TransactionCapability,
+    *,
+    message_deltas: Mapping[str, int] = {},
+    tool_call_deltas: Mapping[str, int] = {},
+) -> None:
+    """Apply or queue known per-session pending-embed deltas inside `transaction`."""
+    if not message_deltas and not tool_call_deltas:
+        return
+    batch = _active_delta_batch(transaction)
+    if batch is not None:
+        for session_id, delta in message_deltas.items():
+            if delta:
+                batch.messages[session_id] += delta
+        for session_id, delta in tool_call_deltas.items():
+            if delta:
+                batch.tool_calls[session_id] += delta
+        return
+    transaction.call(
+        "pending_embeds:after",
+        lambda conn: _apply_pending_delta_maps(conn, message_deltas, tool_call_deltas),
+    )
+
+
 def _apply_pending_deltas(
     conn: duckdb.DuckDBPyConnection,
     before_m: Mapping[str, int],
@@ -195,11 +266,25 @@ def _apply_pending_deltas(
     before_tc: Mapping[str, int],
     after_tc: Mapping[str, int],
 ) -> None:
-    touched = sorted(set(before_m) | set(after_m) | set(before_tc) | set(after_tc))
+    delta_m = {
+        sid: after_m.get(sid, 0) - before_m.get(sid, 0) for sid in set(before_m) | set(after_m)
+    }
+    delta_tc = {
+        sid: after_tc.get(sid, 0) - before_tc.get(sid, 0) for sid in set(before_tc) | set(after_tc)
+    }
+    _apply_pending_delta_maps(conn, delta_m, delta_tc)
+
+
+def _apply_pending_delta_maps(
+    conn: duckdb.DuckDBPyConnection,
+    delta_m_map: Mapping[str, int],
+    delta_tc_map: Mapping[str, int],
+) -> None:
+    touched = sorted(set(delta_m_map) | set(delta_tc_map))
     for session_id in touched:
         _bump_session_write_epoch(session_id)
-        delta_m = after_m.get(session_id, 0) - before_m.get(session_id, 0)
-        delta_tc = after_tc.get(session_id, 0) - before_tc.get(session_id, 0)
+        delta_m = delta_m_map.get(session_id, 0)
+        delta_tc = delta_tc_map.get(session_id, 0)
         if delta_m == 0 and delta_tc == 0:
             continue
         row = conn.execute(
@@ -291,6 +376,17 @@ def track_pending_embeds(
             if tc_ids
             else Counter()
         )
+        batch = _active_delta_batch(transaction)
+        if batch is not None:
+            for sid in set(before_m) | set(after_m):
+                delta = after_m.get(sid, 0) - before_m.get(sid, 0)
+                if delta:
+                    batch.messages[sid] += delta
+            for sid in set(before_tc) | set(after_tc):
+                delta = after_tc.get(sid, 0) - before_tc.get(sid, 0)
+                if delta:
+                    batch.tool_calls[sid] += delta
+            return
         _apply_pending_deltas(conn, before_m, after_m, before_tc, after_tc)
 
     transaction.call("pending_embeds:after", apply_after)
@@ -299,6 +395,10 @@ def track_pending_embeds(
 def delete_session_pending_embeds(transaction: TransactionCapability, session_id: str) -> None:
     """Remove a deleted session's durable pending-count row inside `transaction`."""
     _bump_session_write_epoch(session_id)
+    batch = _active_delta_batch(transaction)
+    if batch is not None:
+        batch.messages.pop(session_id, None)
+        batch.tool_calls.pop(session_id, None)
     transaction.call(
         "pending_embeds:delete_session",
         lambda conn: conn.execute(

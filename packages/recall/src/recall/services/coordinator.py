@@ -128,9 +128,8 @@ def pause_path(config: AppConfig) -> Path:
 PAUSED_MESSAGE = "reconciliation is paused; resume it with `recall daemon resume`"
 
 
-@measured(Stage.RUNTIME_CHECK)
 def is_paused(config: AppConfig) -> bool:
-    return pause_path(config).is_file()
+    return os.path.isfile(os.path.join(config.data_dir, _PAUSE_FILE))
 
 
 class ReconciliationPausedError(RuntimeError):
@@ -694,15 +693,35 @@ def active_observation_page(
     conn: duckdb.DuckDBPyConnection,
     cursor: str | None,
     now: float,
+    roots: tuple[tuple[str, str], ...] | None = None,
 ) -> ActiveObservationPage:
     """Page known active paths independently of notification subscriptions."""
-    roots = tuple(
-        (scope.source, str(scope.root_path))
-        for parser in all_parsers(config.sources)
-        for scope in inventory_root_scopes(parser)
-        if scope.root_path is not None
-    )
-    scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots) or "FALSE"
+    if roots is None:
+        roots = tuple(
+            (scope.source, str(scope.root_path))
+            for parser in all_parsers(config.sources)
+            for scope in inventory_root_scopes(parser)
+            if scope.root_path is not None
+        )
+    if not roots:
+        return ActiveObservationPage((), None)
+    cutoff_ns = int((now - config.daemon.live_idle_threshold) * 1e9)
+    if cursor is None:
+        fast_rows = conn.execute(
+            f"""SELECT {HELD_COLUMNS}
+                FROM source_files
+                WHERE mtime_ns >= ? AND NOT missing
+                LIMIT ?""",
+            [cutoff_ns, OBSERVATION_BATCH_LIMIT + 1],
+        ).fetchall()
+        if len(fast_rows) <= OBSERVATION_BATCH_LIMIT:
+            roots_set = set(roots)
+            matched = [
+                HeldTranscript._make(row) for row in fast_rows if (row[0], row[2]) in roots_set
+            ]
+            matched.sort(key=lambda item: source_key(item.source, item.path))
+            return ActiveObservationPage(tuple(matched), None)
+    scope = " OR ".join("(source = ? AND root_path = ?)" for _ in roots)
     rows = conn.execute(
         f"""SELECT {HELD_COLUMNS}
             FROM source_files
@@ -710,7 +729,7 @@ def active_observation_page(
               AND ({scope}) ORDER BY source_key LIMIT ?""",
         [
             cursor,
-            int((now - config.daemon.live_idle_threshold) * 1e9),
+            cutoff_ns,
             *(value for root in roots for value in root),
             OBSERVATION_BATCH_LIMIT + 1,
         ],
@@ -1112,6 +1131,7 @@ class RawCommitResult:
     searchable_changed: bool = False
     sources: tuple[RawSourceOutcome, ...] = ()
     publication: Publication = field(default_factory=lambda: Publication("nothing"))
+    migration_running: bool = False
 
 
 def commit_prepared_raw_sources(
@@ -1274,6 +1294,7 @@ def _commit_prepared_raw_sources(
         searchable_changed=searchable_changed,
         sources=sources,
         publication=publication,
+        migration_running=result.migration_running,
     )
 
 
@@ -1330,7 +1351,7 @@ def _commit_raw_content(
             break
         item = capture.item
         try:
-            current = catalog.get(item.source, item.source_path)
+            current = catalog.get(item.source, item.source_path, include_payload=False)
             if current is None or (
                 current.committed_generation != item.committed_generation
                 or current.session_id != item.session_id
@@ -1415,7 +1436,8 @@ def _commit_raw_content(
                 # was judged on.
                 if checkpoint is not None and isinstance(result.claude_usage, ClaudeUsageFull):
                     checkpoint = claude_usage.bind_checkpoint(conn, session.id, checkpoint)
-                catalog.bind_session(source.source, source.source_path, session.id)
+                if source.session_id != session.id:
+                    catalog.bind_session(source.source, source.source_path, session.id)
                 if not catalog.acknowledge(
                     source.source,
                     source.source_path,
@@ -1505,15 +1527,17 @@ def _commit_raw_content(
         searchable_changed=searchable_changed,
         sources=sources,
         publication=publication,
+        migration_running=migrating,
     )
 
 
 def _raw_source_outcome(catalog: SourceCatalog, prepared: SourceFile) -> RawSourceOutcome:
-    item = catalog.get(prepared.source, prepared.source_path)
-    if item is None:
+    outcome = catalog.outcome(prepared.source, prepared.source_path)
+    if outcome is None:
         return UnsettledSource(prepared, "source disappeared from catalog")
-    if item.committed_generation >= prepared.desired_generation:
+    committed_generation, last_error = outcome
+    if committed_generation >= prepared.desired_generation:
         # Published. A park the acknowledgement recorded (an unsupported
         # record, a torn tail) describes the source, not this attempt.
         return SettledSource(prepared)
-    return UnsettledSource(prepared, item.last_error)
+    return UnsettledSource(prepared, last_error)
