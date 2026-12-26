@@ -141,7 +141,7 @@ def search_session_note(session: str, *, unreadable: bool, has_matches: bool) ->
             if has_matches
             else f"To check for missing lines, {search_again_advice(session=session)}"
         )
-    scope = "" if has_matches else " No matches in the stored copy."
+    scope = " Stored matches only." if has_matches else " No matches in the stored copy."
     return f"note: {reason}{scope} {advice}"
 
 
