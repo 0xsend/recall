@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sqlite3
-import time
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,12 +30,6 @@ from recall.services.index_migration import (
 )
 
 from tests.test_services.test_run_completion import _config
-
-
-def _set_tz(monkeypatch: pytest.MonkeyPatch, tz_name: str) -> None:
-    monkeypatch.setenv("TZ", tz_name)
-    if hasattr(time, "tzset"):
-        time.tzset()
 
 
 def _seed_schema_42_db(
@@ -146,9 +140,9 @@ def _seed_schema_42_db(
 
 
 def test_migration_0043_converts_operational_tables_records_undo_and_reverses_under_chicago(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     path = tmp_path / "v41_chicago.duckdb"
     _seed_schema_42_db(path, tz_name="America/Chicago", version=41)
     before_utc = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=5)
@@ -364,9 +358,9 @@ def test_migration_0043_converts_operational_tables_records_undo_and_reverses_un
 
 
 def test_migration_0043_is_zero_row_noop_on_utc_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "UTC")
+    set_timezone("UTC")
     path = tmp_path / "v42_utc.duckdb"
     _seed_schema_42_db(path, tz_name="UTC", version=42)
 
@@ -383,9 +377,9 @@ def test_migration_0043_is_zero_row_noop_on_utc_host(
 
 
 def test_migration_0043_rolls_back_atomically_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     path = tmp_path / "v42_fail.duckdb"
     _seed_schema_42_db(path, tz_name="America/Chicago", version=42, reject_version=True)
 
@@ -405,9 +399,9 @@ def test_migration_0043_rolls_back_atomically_on_failure(
 
 
 def test_migration_0043_refuses_pre_42_and_damaged_fence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     v41 = tmp_path / "v41_only.duckdb"
     _seed_schema_42_db(v41, tz_name="America/Chicago", version=41)
     with duckdb.connect(str(v41)) as conn:
@@ -467,13 +461,13 @@ def test_rollback_migration_accepts_the_current_schema_and_refuses_an_older_one(
 
 
 def test_migration_0043_converts_pending_sidecar_queue_preserving_utc_plus_9_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
     """Pre-upgrade local delete at 19:00 JST must sort before post-upgrade 10:05Z upsert."""
     from recall.db.fts_sidecar import open_sidecar
     from recall.services.fts_sidecar_reconcile import repair_pending_batch_on
 
-    _set_tz(monkeypatch, "Asia/Tokyo")
+    set_timezone("Asia/Tokyo")
     path = tmp_path / "v42_tokyo.duckdb"
     _seed_schema_42_db(path, tz_name="Asia/Tokyo", version=42)
 
@@ -505,13 +499,13 @@ def test_migration_0043_converts_pending_sidecar_queue_preserving_utc_plus_9_ord
 
 
 def test_pending_sidecar_repair_converges_across_chicago_dst_fallback_hour(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, set_timezone: Callable[[str], None]
 ) -> None:
     """Ambiguous Chicago fall-back delete (01:30 -> 07:30Z) cannot erase live 07:05Z upsert."""
     from recall.db.fts_sidecar import open_sidecar
     from recall.services.fts_sidecar_reconcile import repair_pending_batch_on
 
-    _set_tz(monkeypatch, "America/Chicago")
+    set_timezone("America/Chicago")
     path = tmp_path / "v42_fallback.duckdb"
     _seed_schema_42_db(path, tz_name="America/Chicago", version=42)
 

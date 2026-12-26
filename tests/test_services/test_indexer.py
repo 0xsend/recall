@@ -7,7 +7,7 @@ import stat
 import textwrap
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -300,55 +300,46 @@ def test_rewrite_updates_only_changed_columns_and_preserves_related_rows(
 )
 def test_aware_timestamp_update_uses_the_connection_timezone(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    set_timezone: Callable[[str], None],
     connection_zone: str,
     stored_hour: int,
 ) -> None:
-    original_tz = os.environ.get("TZ")
-    monkeypatch.setenv("TZ", "Europe/Berlin")
-    time.tzset()
-    try:
-        database_path = tmp_path / f"timestamp-{connection_zone.replace('/', '-')}.duckdb"
-        with _native.duckdb_connect(str(database_path)) as conn:
-            conn.execute("SET TimeZone = ?", [connection_zone])
-            ensure_schema(conn, embed_dim=2)
-            original = Session(
-                id="timestamp-zone",
-                source=Source.CODEX,
-                source_path="/owned/timestamp-zone.jsonl",
-                file_mtime=1.0,
-                file_size=1,
-                messages=[
-                    Message(
-                        id="timestamp-zone-message",
-                        session_id="timestamp-zone",
-                        idx=0,
-                        role=Role.USER,
-                        content="unchanged",
-                        timestamp=datetime(2026, 1, 2, 3, 4),
-                    )
-                ],
-            )
-            indexer_module._write_session(
-                conn, original, tail_facts=TailFacts(), turn=without_keyword_index()
-            )
-            changed = original.model_copy(deep=True)
-            changed.messages[0].timestamp = datetime(2026, 1, 2, 9, 4, tzinfo=UTC)
+    set_timezone("Europe/Berlin")
+    database_path = tmp_path / f"timestamp-{connection_zone.replace('/', '-')}.duckdb"
+    with _native.duckdb_connect(str(database_path)) as conn:
+        conn.execute("SET TimeZone = ?", [connection_zone])
+        ensure_schema(conn, embed_dim=2)
+        original = Session(
+            id="timestamp-zone",
+            source=Source.CODEX,
+            source_path="/owned/timestamp-zone.jsonl",
+            file_mtime=1.0,
+            file_size=1,
+            messages=[
+                Message(
+                    id="timestamp-zone-message",
+                    session_id="timestamp-zone",
+                    idx=0,
+                    role=Role.USER,
+                    content="unchanged",
+                    timestamp=datetime(2026, 1, 2, 3, 4),
+                )
+            ],
+        )
+        indexer_module._write_session(
+            conn, original, tail_facts=TailFacts(), turn=without_keyword_index()
+        )
+        changed = original.model_copy(deep=True)
+        changed.messages[0].timestamp = datetime(2026, 1, 2, 9, 4, tzinfo=UTC)
 
-            indexer_module._write_session(
-                conn, changed, tail_facts=TailFacts(), turn=without_keyword_index()
-            )
+        indexer_module._write_session(
+            conn, changed, tail_facts=TailFacts(), turn=without_keyword_index()
+        )
 
-            assert conn.execute(
-                "SELECT timestamp FROM message_state WHERE message_id = ?",
-                ["timestamp-zone-message"],
-            ).fetchone() == (datetime(2026, 1, 2, stored_hour, 4),)
-    finally:
-        if original_tz is None:
-            monkeypatch.delenv("TZ")
-        else:
-            monkeypatch.setenv("TZ", original_tz)
-        time.tzset()
+        assert conn.execute(
+            "SELECT timestamp FROM message_state WHERE message_id = ?",
+            ["timestamp-zone-message"],
+        ).fetchone() == (datetime(2026, 1, 2, stored_hour, 4),)
 
 
 def test_changed_tool_calls_update_in_batches_and_roll_back_late_invalid_batch(
