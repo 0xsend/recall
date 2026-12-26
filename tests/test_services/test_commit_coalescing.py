@@ -590,3 +590,75 @@ def test_search_project_scope_flushes_matching_project_without_flushing_others(
         assert lane.server._commit_coalescer.is_held(beta_key)
 
     asyncio.run(scenario())
+
+
+def test_reader_flush_during_raw_selection_never_touches_coalescer_off_loop(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reader flush concurrent with raw selection must not race on coalescer state."""
+    import threading
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    lane.append(lane.watched, "concurrent-flush-watched", uuid="concurrent-flush-1")
+    lane.append(lane.unwatched, "concurrent-flush-unwatched", uuid="concurrent-flush-2")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+
+        loop_thread = threading.current_thread()
+        waiting_threads: list[threading.Thread] = []
+        orig_waiting = lane.server._commit_coalescer.waiting
+
+        def checked_waiting(*args, **kwargs):
+            waiting_threads.append(threading.current_thread())
+            return orig_waiting(*args, **kwargs)
+
+        monkeypatch.setattr(lane.server._commit_coalescer, "waiting", checked_waiting)
+
+        entered_select = asyncio.Event()
+        release_select = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_due = SourceCatalog.due_work
+        orig_select = coordinator.select_raw_sources
+
+        def paused_due(self, *args, **kwargs):
+            loop.call_soon_threadsafe(entered_select.set)
+            assert release_select.wait(5.0)
+            return orig_due(self, *args, **kwargs)
+
+        def paused_select(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_select.set)
+            assert release_select.wait(5.0)
+            return orig_select(*args, **kwargs)
+
+        monkeypatch.setattr(SourceCatalog, "due_work", paused_due)
+        monkeypatch.setattr(coordinator, "select_raw_sources", paused_select)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_select.wait(), timeout=5.0)
+        # While selection is running on the writer thread, flush one session on the event loop.
+        flush_task = asyncio.create_task(
+            lane.server._flush_coalesced(
+                paths=(SourcePath("claude_code", str(lane.watched)),),
+                timeout=2.0,
+            )
+        )
+        # Let _flush_coalesced mutate _commit_coalescer/_commit_coalesced_paths before releasing.
+        await asyncio.sleep(0.05)
+        release_select.set()
+        await asyncio.gather(turn_task, flush_task)
+
+        assert waiting_threads, "expected _serve_raw_turn to snapshot coalescer waiting set"
+        assert all(t is loop_thread for t in waiting_threads), (
+            "coalescer state was read off the event loop thread"
+        )
+        # The flushed session committed cleanly; the other stays held.
+        assert not lane.server._commit_coalescer.is_held(
+            source_key("claude_code", str(lane.watched))
+        )
+        assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.unwatched)))
+
+    asyncio.run(scenario())

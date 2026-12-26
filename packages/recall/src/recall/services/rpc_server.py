@@ -1790,7 +1790,6 @@ class RpcServer:
                 self._keyword_read_gate = KeywordRetryGate()
                 self._next_keyword_read_probe_at = 0.0
                 self._keyword_dirty = False
-                self._coalesce_clear()
                 return str(backup)
 
             return database.run("recreate", reset)
@@ -2415,6 +2414,7 @@ class RpcServer:
                         backup = await self._writer_call(
                             lambda: self._reset_database(config), "index recreate"
                         )
+                        self._coalesce_clear()
                     except Exception as err:
                         if self._recreate_backup is None:
                             raise
@@ -4974,13 +4974,14 @@ class RpcServer:
                 parsers = {parser.source.value: parser for parser in all_parsers(config.sources)}
                 active = self._active_source_paths(config)
                 epoch = self._database_epoch
+                eligible_roots = raw_eligible_roots(parsers)
+                requested = tuple(self._raw_requests) + tuple(self._fresh_jobs)
+                waiting = self._commit_coalescer.waiting(bypass=self._coalesce_bypass_keys())
+                claimed = tuple(self._raw_claims) + waiting
 
                 def select(conn: duckdb.DuckDBPyConnection) -> tuple[ScheduledSource, ...]:
-                    requested = tuple(self._raw_requests) + tuple(self._fresh_jobs)
-                    waiting = self._commit_coalescer.waiting(bypass=self._coalesce_bypass_keys())
-                    claimed = tuple(self._raw_claims) + waiting
                     due = SourceCatalog(conn, clock=time.time).due_work(
-                        eligible_roots=raw_eligible_roots(parsers),
+                        eligible_roots=eligible_roots,
                         requested_paths=requested,
                         excluded_keys=claimed,
                     )
