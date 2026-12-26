@@ -110,7 +110,7 @@ from recall.db.fts_sidecar import KeywordIndexFailure
 from recall.db.lease import DbLease
 from recall.db.maintenance import IndexDivergenceReport
 from recall.db.read_snapshot import read_snapshot_on
-from recall.db.source_files import CatalogCursor, SourceCatalog, SourceProgress
+from recall.db.source_files import CatalogCursor, SourceCatalog, SourceProgress, source_key
 from recall.db.source_keywords import KeywordMembership, PendingKeywords, SourceSelection
 from recall.read_budget import (
     RESPONSIVE_READ_METHODS,
@@ -167,6 +167,9 @@ _INVENTORY_WALK_SECONDS = 3600.0
 # How often active transcripts are looked at. An event is observed only after its
 # debounce, so this look decides how soon an append to a live session is found.
 _ACTIVE_OBSERVATION_SECONDS = 1.0
+# Bounded flush budgets when a reader or graceful shutdown commits coalesced updates.
+_COALESCE_READER_FLUSH_SECONDS = 1.0
+_COALESCE_SHUTDOWN_FLUSH_SECONDS = 5.0
 # With nothing due, only an edge or a retry deadline needs a scheduling turn.
 _RAW_IDLE_RESCAN_SECONDS = 300.0
 # How soon a turn that left due work unserved, or could not look, is tried again.
@@ -1040,9 +1043,14 @@ class RpcServer:
         self._index_request_lock = asyncio.Lock()
         self._index_turns = IndexTurns()
         self._announced_index_yield = False
-        from recall.services.reconciler import FairScheduler
+        from recall.services.reconciler import Coalescer, FairScheduler
 
         self._raw_scheduler = FairScheduler(clock=time.time)
+        self._commit_coalescer = Coalescer(clock=time.monotonic)
+        self._commit_coalesced_paths: dict[str, SourcePath] = {}
+        self._flushing_coalesced: set[SourcePath] = set()
+        self._coalesce_scheduled_at: float | None = None
+        self._sync_coalescer_config(self._config)
         self._fresh_jobs: dict[SourcePath, asyncio.Future[GenerationReceipt]] = {}
         self._fresh_receipts: dict[SourcePath, _ReceiptWindow] = {}
         self._fresh_batches: set[asyncio.Task[None]] = set()
@@ -2406,6 +2414,7 @@ class RpcServer:
                         backup = await self._writer_call(
                             lambda: self._reset_database(config), "index recreate"
                         )
+                        self._coalesce_clear()
                     except Exception as err:
                         if self._recreate_backup is None:
                             raise
@@ -3210,6 +3219,28 @@ class RpcServer:
                         self._defer_search_fts_repair(retry_err)
                     raise
 
+        if self._commit_coalesced_paths or self._flushing_coalesced:
+            flush_paths: list[SourcePath] | None = None
+            if session:
+                from recall.services.sessions import resolve_session_header_on
+
+                with suppress(ValueError):
+                    header = await self._run_readonly_on(
+                        lambda lease: resolve_session_header_on(lease, session)
+                    )
+                    flush_paths = [SourcePath(header.source, header.source_path)]
+            elif filters.project is not None:
+                flush_paths = await self._resolve_project_coalesced_paths(
+                    filters.project,
+                    source=source.value if source is not None else None,
+                )
+            waiting_after_flush = await self._flush_coalesced(
+                paths=flush_paths,
+                source=source.value if source is not None and flush_paths is None else None,
+                timeout=_COALESCE_READER_FLUSH_SECONDS,
+            )
+            await self._notify_flush_incomplete(client, waiting_after_flush)
+
         read_started_at = time.monotonic()
         try:
             result = await read_with_recovery()
@@ -3296,6 +3327,14 @@ class RpcServer:
                 [SourcePath(header.source, header.source_path)],
                 timeout=self._config.live.fresh_timeout,
             )
+        elif self._commit_coalesced_paths or self._flushing_coalesced:
+            with suppress(ValueError):
+                header = await self._run_readonly_on(selection.header_on)
+                waiting_after_flush = await self._flush_coalesced(
+                    paths=[SourcePath(header.source, header.source_path)],
+                    timeout=_COALESCE_READER_FLUSH_SECONDS,
+                )
+                await self._notify_flush_incomplete(client, waiting_after_flush)
         return await self._run_readonly_snapshot_on(
             lambda lease: selection.read_on(
                 self._config, lease, departed_paths=refresh.departed_paths
@@ -3673,6 +3712,7 @@ class RpcServer:
         reconciliation: ReconciliationStatus = {
             **coverage,
             "noticed_pending": noticed_pending,
+            "coalesced_pending": self._coalesced_waiting_count(),
             "raw_indexing_ready": raw_indexing_ready,
             "keyword_search_ready": keyword_search_state is KeywordSearchState.READY,
             "keyword_search_state": keyword_search_state,
@@ -4637,8 +4677,277 @@ class RpcServer:
                     ),
                 )
 
+    def _sync_coalescer_config(self, config: AppConfig) -> None:
+        from recall.services.reconciler import COALESCE_SECONDS, QUIET_SECONDS
+
+        debounce = max(0.0, float(config.daemon.debounce))
+        self._commit_coalescer.configure(
+            quiet_seconds=min(QUIET_SECONDS, debounce),
+            max_seconds=min(COALESCE_SECONDS, 2.0 * debounce),
+        )
+        if not self._commit_coalescer.enabled:
+            self._commit_coalesced_paths.clear()
+
+    def _coalesce_bypass_keys(self) -> set[str]:
+        if self._shutdown_event.is_set():
+            return set(self._commit_coalesced_paths)
+        bypass = {
+            source_key(path.source, path.path) for path in (*self._raw_requests, *self._fresh_jobs)
+        }
+        for key, path in self._commit_coalesced_paths.items():
+            if self._session_indexed.has_subscribers(path.path):
+                bypass.add(key)
+        return bypass
+
+    def _coalesce_mark(
+        self, path: SourcePath, *, config: AppConfig, fingerprint: object = None
+    ) -> bool:
+        """Hold an already-captured source until its quiet/max window elapses."""
+        self._sync_coalescer_config(config)
+        if not self._commit_coalescer.enabled:
+            return False
+        key = source_key(path.source, path.path)
+        if key in self._coalesce_bypass_keys() or self._session_indexed.has_subscribers(path.path):
+            return False
+        if not self._commit_coalescer.mark(key, fingerprint=fingerprint):
+            return False
+        if self._commit_coalescer.is_held(key):
+            self._commit_coalesced_paths[key] = path
+            due = self._commit_coalescer.ready_at(key)
+            if due is not None and (
+                self._coalesce_scheduled_at is None or due < self._coalesce_scheduled_at
+            ):
+                self._coalesce_scheduled_at = due
+                self._raw_wakeup.set()
+            return True
+        return False
+
+    def _coalesce_consume(self, key: str) -> None:
+        self._commit_coalescer.consume(key)
+        self._commit_coalesced_paths.pop(key, None)
+
+    def _coalesce_clear(self) -> None:
+        self._commit_coalescer.clear()
+        self._commit_coalesced_paths.clear()
+        self._coalesce_scheduled_at = None
+
+    def _coalesced_waiting_count(
+        self,
+        *,
+        paths: Sequence[SourcePath] | None = None,
+        source: str | None = None,
+    ) -> int:
+        waiting = set(self._commit_coalesced_paths.values()) | self._flushing_coalesced
+        if not waiting:
+            return 0
+        if paths is not None:
+            requested = set(paths)
+            return sum(1 for sp in waiting if sp in requested)
+        if source is not None:
+            return sum(1 for sp in waiting if sp.source == source)
+        return len(waiting)
+
+    async def _resolve_project_coalesced_paths(
+        self,
+        project: str,
+        *,
+        source: str | None = None,
+    ) -> list[SourcePath]:
+        candidates = set(self._commit_coalesced_paths.values()) | self._flushing_coalesced
+        if source is not None:
+            candidates = {sp for sp in candidates if sp.source == source}
+        if not candidates:
+            return []
+        candidate_paths = tuple(dict.fromkeys(sp.path for sp in candidates))
+
+        def _query(lease: DbLease) -> list[SourcePath]:
+            from recall.db.queries import path_set_relation
+            from recall.services.search import _project_match_sql
+
+            relation, binding = path_set_relation(candidate_paths)
+            sql = (
+                "SELECT DISTINCT s.source, s.source_path "
+                "FROM sessions s "
+                "JOIN session_state ss ON ss.session_id = s.id "
+                f"WHERE s.source_path IN ({relation}) "
+                f"AND {_project_match_sql('ss')}"
+            )
+            params: list[object] = [binding, project]
+            if source is not None:
+                sql += " AND s.source = ?"
+                params.append(source)
+            rows = lease.call(
+                "coalesce:project_scope", lambda conn: conn.execute(sql, params).fetchall()
+            )
+            matched = {SourcePath(str(row[0]), str(row[1])) for row in rows}
+            return [sp for sp in candidates if sp in matched]
+
+        return await self._run_readonly_on(_query)
+
+    async def _notify_flush_incomplete(
+        self, client: ClientConnection | None, waiting_sessions: int
+    ) -> None:
+        if client is None or waiting_sessions <= 0:
+            return
+        window_seconds = max(1, round(self._commit_coalescer.max_seconds))
+        with suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await client.send_notification(
+                    "flush_incomplete",
+                    {
+                        "waiting_sessions": waiting_sessions,
+                        "window_seconds": window_seconds,
+                    },
+                )
+
+    async def _flush_coalesced(
+        self,
+        *,
+        paths: Sequence[SourcePath] | None = None,
+        source: str | None = None,
+        timeout: float,
+        allow_during_shutdown: bool = False,
+    ) -> int:
+        """Commit currently coalesced updates for matching sessions within `timeout`.
+
+        Returns the number of matching sessions still waiting when the flush ends.
+        """
+        from recall.services.coordinator import is_paused
+        from recall.services.reconciler import READY_LIMIT
+
+        if timeout <= 0 or (not allow_during_shutdown and self._shutdown_event.is_set()):
+            return self._coalesced_waiting_count(paths=paths, source=source)
+        if is_paused(self._load_runtime_config()):
+            return self._coalesced_waiting_count(paths=paths, source=source)
+        if paths is not None:
+            requested_set = set(paths)
+            target_keys = tuple(source_key(p.source, p.path) for p in paths)
+            in_flight = tuple(p for p in self._flushing_coalesced if p in requested_set)
+        elif source is not None:
+            target_keys = tuple(
+                key for key, sp in self._commit_coalesced_paths.items() if sp.source == source
+            )
+            in_flight = tuple(p for p in self._flushing_coalesced if p.source == source)
+        else:
+            target_keys = tuple(self._commit_coalesced_paths)
+            in_flight = tuple(self._flushing_coalesced)
+        ordered_keys = self._commit_coalescer.ordered_keys(target_keys) if target_keys else ()
+        if not ordered_keys and not in_flight:
+            return 0
+        deadline = time.monotonic() + timeout
+        # First await any already-flushing matching paths within the remaining budget.
+        if in_flight:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._coalesced_waiting_count(paths=paths, source=source)
+            wait_batch = tuple(dict.fromkeys(in_flight))[:READY_LIMIT]
+            task = self._jobs.spawn(
+                "async:flush_coalesced_wait",
+                lambda: self._index_sessions_now(wait_batch, allow_stored_read=True),
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(task), remaining)
+            except TimeoutError:
+                logger.debug(
+                    "coalesced flush timed out waiting on %d in-flight paths", len(wait_batch)
+                )
+                task.add_done_callback(self._consume_refresh_result)
+                return self._coalesced_waiting_count(paths=paths, source=source)
+            except asyncio.CancelledError:
+                task.add_done_callback(self._consume_refresh_result)
+                raise
+
+        # Flush held keys one at a time, most recently written first, so a budget
+        # expiry commits the newest sessions and leaves the rest coalesced.
+        for key in ordered_keys[:READY_LIMIT]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.debug("coalesced flush budget exhausted with paths still waiting")
+                break
+            released = self._commit_coalescer.flush((key,))
+            if not released:
+                continue
+            path = self._commit_coalesced_paths.pop(key, None)
+            if path is None:
+                continue
+            self._flushing_coalesced.add(path)
+
+            async def run_one(target: SourcePath = path) -> frozenset[SourcePath]:
+                try:
+                    return await self._index_sessions_now((target,), allow_stored_read=True)
+                finally:
+                    self._flushing_coalesced.discard(target)
+
+            task = self._jobs.spawn("async:flush_coalesced", run_one)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), remaining)
+            except TimeoutError:
+                logger.debug("coalesced flush timed out on %s", path.path)
+                task.add_done_callback(self._consume_refresh_result)
+                break
+            except asyncio.CancelledError:
+                task.add_done_callback(self._consume_refresh_result)
+                raise
+
+        return self._coalesced_waiting_count(paths=paths, source=source)
+
+    async def _flush_coalesced_on_shutdown(self) -> None:
+        """Commit coalesced updates on graceful shutdown within a bounded window."""
+        from recall.services.coordinator import is_paused
+
+        if not self._commit_coalesced_paths:
+            return
+        if is_paused(self._load_runtime_config()):
+            return
+        released = self._commit_coalescer.flush()
+        self._commit_coalesced_paths.clear()
+        if not released:
+            return
+        deadline = time.monotonic() + _COALESCE_SHUTDOWN_FLUSH_SECONDS
+        for flushed in range(len(released)):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "shutdown coalesced flush budget exhausted with %d/%d sources remaining; "
+                    "continuing shutdown because pending observations are already durable in "
+                    "source_files and will commit on next start",
+                    len(released) - flushed,
+                    len(released),
+                )
+                break
+            try:
+                worked = await asyncio.wait_for(
+                    self._serve_raw_turn(allow_during_shutdown=True),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                # Safe to continue shutdown: every coalesced source's observation was
+                # persisted to source_files before it entered the coalescer, so the next
+                # daemon start will pick up and commit any remaining pending rows.
+                logger.warning(
+                    "shutdown coalesced flush timed out with %d/%d sources remaining; "
+                    "continuing shutdown because pending observations are durable in source_files",
+                    len(released) - flushed,
+                    len(released),
+                )
+                break
+            except Exception as err:
+                # Safe to continue shutdown: observations are already durable in
+                # source_files and transcripts remain on disk, so skipping the remaining
+                # best-effort flush cannot lose data and allows clean DB close.
+                logger.warning(
+                    "shutdown coalesced flush failed after %d/%d sources (%s); "
+                    "continuing shutdown because pending observations are durable in source_files",
+                    flushed,
+                    len(released),
+                    err,
+                )
+                break
+            if not worked:
+                break
+
     @measured_async(Stage.RAW_TURN, process_cpu=True)
-    async def _serve_raw_turn(self) -> bool:
+    async def _serve_raw_turn(self, *, allow_during_shutdown: bool = False) -> bool:
         """Claim briefly, prepare independently, and publish through the sole writer."""
         from functools import partial as bind
 
@@ -4657,17 +4966,22 @@ class RpcServer:
         async with self._raw_slots:
             async with self._raw_turn_lock:
                 config = self._load_runtime_config()
-                if is_paused(config) or self._shutdown_event.is_set():
+                if is_paused(config) or (
+                    not allow_during_shutdown and self._shutdown_event.is_set()
+                ):
                     return False
+                self._sync_coalescer_config(config)
                 parsers = {parser.source.value: parser for parser in all_parsers(config.sources)}
                 active = self._active_source_paths(config)
                 epoch = self._database_epoch
+                eligible_roots = raw_eligible_roots(parsers)
+                requested = tuple(self._raw_requests) + tuple(self._fresh_jobs)
+                waiting = self._commit_coalescer.waiting(bypass=self._coalesce_bypass_keys())
+                claimed = tuple(self._raw_claims) + waiting
 
                 def select(conn: duckdb.DuckDBPyConnection) -> tuple[ScheduledSource, ...]:
-                    requested = tuple(self._raw_requests) + tuple(self._fresh_jobs)
-                    claimed = tuple(self._raw_claims)
                     due = SourceCatalog(conn, clock=time.time).due_work(
-                        eligible_roots=raw_eligible_roots(parsers),
+                        eligible_roots=eligible_roots,
                         requested_paths=requested,
                         excluded_keys=claimed,
                     )
@@ -4704,6 +5018,7 @@ class RpcServer:
                 item = selected[0].source
                 key = source_key(item.source, item.source_path)
                 assert key not in self._raw_claims and len(self._raw_claims) < 2
+                self._coalesce_consume(key)
                 self._raw_claims[key] = self._reserve_raw_preparation(
                     item, historical=not selected[0].is_active
                 )
@@ -4984,6 +5299,36 @@ class RpcServer:
                 )
                 if timeout > 0:
                     refresh = await self._refresh_now(behind, timeout=timeout)
+        elif self._commit_coalesced_paths or self._flushing_coalesced:
+            live_flush_paths: list[SourcePath] | None = None
+            if params.get("session") is not None:
+                from recall.services.sessions import resolve_session_header_on
+
+                with suppress(ValueError):
+                    header = await self._run_readonly_on(
+                        lambda lease: resolve_session_header_on(lease, str(params["session"]))
+                    )
+                    live_flush_paths = [SourcePath(header.source, header.source_path)]
+            elif isinstance(project, str) and project:
+                live_flush_paths = await self._resolve_project_coalesced_paths(
+                    project,
+                    source=source,
+                )
+            budget = SERVER_READ_BUDGET.get()
+            flush_timeout = (
+                min(
+                    _COALESCE_READER_FLUSH_SECONDS,
+                    budget.remaining(reserve=_FINAL_SNAPSHOT_RESERVE_SECONDS),
+                )
+                if budget is not None
+                else _COALESCE_READER_FLUSH_SECONDS
+            )
+            waiting_after_flush = await self._flush_coalesced(
+                paths=live_flush_paths,
+                source=source if live_flush_paths is None else None,
+                timeout=flush_timeout,
+            )
+            await self._notify_flush_incomplete(client, waiting_after_flush)
 
         return await self._cohort_snapshot((*key, "final", refresh.departed_paths), epoch, read)
 
@@ -5143,6 +5488,11 @@ class RpcServer:
         deadline = loop.time() + timeout
         reason = "timeout"
         with self._session_indexed.subscribe(path) as subscription:
+            if self._commit_coalesced_paths or self._flushing_coalesced:
+                await self._flush_coalesced(
+                    paths=[SourcePath(header.source, path)],
+                    timeout=_COALESCE_READER_FLUSH_SECONDS,
+                )
             while True:
                 messages, observed_epoch = await self._follow_snapshot(
                     resolved_id, path, after_idx=last_idx, tools=include_tools
@@ -6375,7 +6725,12 @@ class RpcServer:
         )
 
     async def _observe_known_sources(
-        self, config: AppConfig, targets: tuple[SourcePath, ...], *, epoch: int
+        self,
+        config: AppConfig,
+        targets: tuple[SourcePath, ...],
+        *,
+        epoch: int,
+        coalesce: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
         """Capture and catalog one batch; return changed existing paths, failures and refusals.
 
@@ -6403,21 +6758,63 @@ class RpcServer:
             return (), failures, refusals
 
         @self._database.unit("persist_observations")
-        def persist_observations(conn: duckdb.DuckDBPyConnection) -> tuple[str, ...] | None:
+        def persist_observations(
+            conn: duckdb.DuckDBPyConnection,
+        ) -> tuple[tuple[str, ...], tuple[SourcePath, ...]] | None:
             if epoch != self._database_epoch:
                 return None
-            return persist_inventory_batch(SourceCatalog(conn, clock=time.time), batch)
+            catalog = SourceCatalog(conn, clock=time.time)
+            changed_paths = persist_inventory_batch(catalog, batch)
+            captured: tuple[SourcePath, ...] = ()
+            if coalesce and changed_paths:
+                changed_set = set(changed_paths)
+                keys = tuple(
+                    (item.source, item.source_path)
+                    for item in batch.files
+                    if item.source_path in changed_set
+                )
+                if keys:
+                    progress = catalog.progress(keys)
+                    captured = tuple(
+                        SourcePath(src, path)
+                        for (src, path), item in progress.items()
+                        if item.committed_generation > 0
+                    )
+            return changed_paths, captured
 
-        changed = await self._writer_call(
+        persisted = await self._writer_call(
             persist_observations, "known source batch", affects_enrichment=False
         )
-        if changed is None:
+        if persisted is None:
             return (), failures, refusals
+        changed, captured = persisted
         runtime = self._watch_runtime
         if runtime is not None:
             for item in batch.files:
                 runtime.settle(item.source_path, observed_from)
-        self._raw_wakeup.set()
+        held_any = False
+        wake_needed = not coalesce
+        if coalesce:
+            sig_by_path = {
+                SourcePath(item.source, item.source_path): (
+                    item.signature.mtime_ns,
+                    item.signature.size,
+                )
+                for item in batch.files
+            }
+            captured_set = set(captured)
+            for item in batch.files:
+                sp = SourcePath(item.source, item.source_path)
+                if sp in captured_set and self._coalesce_mark(
+                    sp, config=config, fingerprint=sig_by_path.get(sp)
+                ):
+                    held_any = True
+                else:
+                    wake_needed = True
+            if not batch.files:
+                wake_needed = True
+        if wake_needed or not held_any:
+            self._raw_wakeup.set()
         return changed, failures, refusals
 
     async def _run_active_observation_loop(self) -> None:
@@ -6444,7 +6841,8 @@ class RpcServer:
                 cursor = page.next_cursor if epoch == self._database_epoch else None
 
                 def written(
-                    config: AppConfig = config, active: tuple[HeldTranscript, ...] = page.targets
+                    config: AppConfig = config,
+                    active: tuple[HeldTranscript, ...] = page.targets,
                 ) -> tuple[SourcePath, ...]:
                     parsers = {item.source.value: item for item in all_parsers(config.sources)}
                     return tuple(
@@ -6461,7 +6859,7 @@ class RpcServer:
                     )
                 if targets:
                     changed, errors, _refusals = await self._observe_known_sources(
-                        config, targets, epoch=epoch
+                        config, targets, epoch=epoch, coalesce=True
                     )
                     for path in changed:
                         self._note_source_activity(path)
@@ -6809,10 +7207,14 @@ class RpcServer:
                             logger.warning("index migration admission failed: %s", err)
                         except Exception as err:
                             logger.warning("index migration admission failed: %s", err)
+                    coalesce_due_at = self._commit_coalescer.next_ready_at(
+                        bypass=self._coalesce_bypass_keys()
+                    )
                     if (
                         raw_woken
                         or time.monotonic() >= self._raw_rescan_at
                         or (self._raw_retry_at is not None and time.time() >= self._raw_retry_at)
+                        or (coalesce_due_at is not None and time.monotonic() >= coalesce_due_at)
                     ):
                         worked = await self._serve_raw_turn()
                     repaired = await self._repair_keyword_batch()
@@ -6831,9 +7233,15 @@ class RpcServer:
                 # catalogued source, a released claim, a request left to the
                 # drain, or lifted write pressure. The deadlines cover what
                 # becomes due with time alone: an expiring retry backoff, the
-                # keyword repair's debounce, and the keyword read probe's idle
-                # interval or failure backoff.
+                # commit coalescer window, the keyword repair's debounce, and
+                # the keyword read probe's idle interval or failure backoff.
                 due_at = min(self._raw_rescan_at, self._next_fts_repair_at)
+                coalesce_due_at = self._commit_coalescer.next_ready_at(
+                    bypass=self._coalesce_bypass_keys()
+                )
+                self._coalesce_scheduled_at = coalesce_due_at
+                if coalesce_due_at is not None:
+                    due_at = min(due_at, coalesce_due_at)
                 if self._raw_retry_at is not None:
                     until_retry = min(self._raw_retry_at - time.time(), _RAW_CLOCK_CHECK_SECONDS)
                     due_at = min(due_at, time.monotonic() + until_retry)
@@ -6884,6 +7292,16 @@ class RpcServer:
 
     async def stop(self) -> None:
         self._shutdown_event.set()
+        try:
+            await self._flush_coalesced_on_shutdown()
+        except Exception as err:
+            # Safe to continue shutdown: coalesced observations were already persisted
+            # to source_files before entering the coalescer and will commit on next start.
+            logger.warning(
+                "shutdown coalesced flush aborted (%s); continuing shutdown because pending "
+                "observations are durable in source_files",
+                err,
+            )
         errors: list[BaseException] = []
 
         @contextmanager
@@ -6978,16 +7396,34 @@ class RpcServer:
             batch, failures = observations.inventory, observations.failures
 
             @self._database.unit("persist")
-            def persist(conn: duckdb.DuckDBPyConnection, batch=batch) -> tuple[str, ...] | None:
+            def persist(
+                conn: duckdb.DuckDBPyConnection, batch=batch
+            ) -> tuple[tuple[str, ...], tuple[SourcePath, ...]] | None:
                 if epoch != self._database_epoch:
                     return None
-                return persist_inventory_batch(
-                    SourceCatalog(conn, clock=time.time), batch, notification=True
-                )
+                catalog = SourceCatalog(conn, clock=time.time)
+                changed_paths = persist_inventory_batch(catalog, batch, notification=True)
+                captured: tuple[SourcePath, ...] = ()
+                if changed_paths:
+                    changed_set = set(changed_paths)
+                    keys = tuple(
+                        (item.source, item.source_path)
+                        for item in batch.files
+                        if item.source_path in changed_set
+                    )
+                    if keys:
+                        progress = catalog.progress(keys)
+                        captured = tuple(
+                            SourcePath(src, path)
+                            for (src, path), item in progress.items()
+                            if item.committed_generation > 0
+                        )
+                return changed_paths, captured
 
-            changed = await self._writer_call(persist, "watch observation batch")
-            if changed is None:
+            persisted = await self._writer_call(persist, "watch observation batch")
+            if persisted is None:
                 return observed_any
+            changed, captured = persisted
             for item in batch.refused:
                 self._source_views.discard(item.source)
             for item in (*batch.files, *batch.refused):
@@ -7000,7 +7436,21 @@ class RpcServer:
                 self._note_source_activity(path)
             if batch.files:
                 observed_any = True
-                self._raw_wakeup.set()
+                captured_set = set(captured)
+                wake_needed = False
+                for item in batch.files:
+                    sp = SourcePath(item.source, item.source_path)
+                    fingerprint = (
+                        item.signature.mtime_ns,
+                        item.signature.size,
+                    )
+                    if sp in captured_set and self._coalesce_mark(
+                        sp, config=config, fingerprint=fingerprint
+                    ):
+                        continue
+                    wake_needed = True
+                if wake_needed:
+                    self._raw_wakeup.set()
             if not failures:
                 return observed_any
             for failure in failures:

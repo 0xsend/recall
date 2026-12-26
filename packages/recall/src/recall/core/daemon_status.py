@@ -303,6 +303,7 @@ class ReconciliationStatus(ReconciliationCoverage):
     """
 
     noticed_pending: int
+    coalesced_pending: int
     keyword_search_state: KeywordSearchState
     keyword_repair_error: str | None
     # The last deferred keyword publication's cause, until a publication or
