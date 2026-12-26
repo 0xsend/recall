@@ -876,6 +876,9 @@ def select_raw_sources(
         active_paths,
         limit=limit,
         max_bytes=max_bytes,
+        # A line written during a turn waits for the rest of it, so only active
+        # sessions share one; history and first captures are served one a turn.
+        inactive_alone=True,
         eligible_roots=eligible_roots,
         requested_paths=requested_paths,
         active_since_ns=active_since_ns,

@@ -512,6 +512,7 @@ class FairScheduler:
         *,
         limit: int = READY_LIMIT,
         max_bytes: int | None = None,
+        inactive_alone: bool = False,
         eligible_roots: tuple[tuple[str, str], ...] | None = None,
         requested_paths: tuple[SourcePath, ...] = (),
         active_since_ns: int | None = None,
@@ -577,10 +578,11 @@ class FairScheduler:
                     used.add(key)
                     continue
                 candidate_bytes = claimed.signature.size if claimed.signature is not None else 0
-                if (
-                    max_bytes is not None
-                    and selected
-                    and selected_bytes + candidate_bytes > max_bytes
+                # A turn that ends here leaves the slot, and so the 4:2:1 order,
+                # to the next one.
+                if selected and (
+                    (max_bytes is not None and selected_bytes + candidate_bytes > max_bytes)
+                    or (inactive_alone and not (candidate.is_active and selected[-1].is_active))
                 ):
                     budget_reached = True
                     break
