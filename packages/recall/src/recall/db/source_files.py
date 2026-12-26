@@ -55,7 +55,8 @@ _SOURCE_FILE_COLUMNS_SLIM = (
     "first_pending_at, retry_count, next_retry_at, last_serviced_seq, missing, "
     "committed_offset, committed_prefix_sha256, content_epoch, last_error, "
     "NULL, dev, inode, ctime_ns, mtime_ns, size, "
-    "sidecar_mtime_ns, sidecar_signature, NULL, session_id"
+    "sidecar_mtime_ns, sidecar_signature, NULL, session_id, "
+    "normalization_checkpoint IS NOT NULL"
 )
 
 # A source owed reconciliation now. Lane reads and claims share this text, so a
@@ -157,6 +158,7 @@ class SourceFile:
     diagnostics: str | None = None
     signature: SourceSignature | None = None
     session_id: str | None = None
+    has_checkpoint: bool = False
 
     @property
     def current(self) -> bool:
@@ -632,6 +634,9 @@ class SourceCatalog:
         semantic_rewrite: bool = False,
         checkpoint: str | None = None,
         full_parse: bool = True,
+        current: SourceFile | None = None,
+        observed: tuple[str, SourceSignature] | None = None,
+        acknowledge_observed: bool = False,
     ) -> bool:
         """Commit the prefix this generation reconciled, with its resume proof.
 
@@ -650,23 +655,48 @@ class SourceCatalog:
         if checkpoint is not None and len(checkpoint) > NORMALIZATION_CHECKPOINT_BYTES_MAX:
             raise ValueError("acknowledgment checkpoint exceeds the durable size bound")
         key = source_key(source, source_path)
-        row = self._conn.execute(
-            """SELECT desired_generation, committed_generation, committed_offset, last_error,
-                      size, first_pending_at, normalization_checkpoint IS NOT NULL
-               FROM source_files WHERE source_key = ?""",
-            [key],
-        ).fetchone()
-        if row is None:
-            return False
-        (
-            desired_gen,
-            committed_gen,
-            committed_off,
-            last_error,
-            size,
-            first_pending_at,
-            has_checkpoint,
-        ) = row
+        if current is not None and current.signature is not None:
+            desired_gen = current.desired_generation
+            committed_gen = current.committed_generation
+            committed_off = current.committed_offset
+            last_error = current.last_error
+            size = current.signature.size
+            first_pending_at = current.first_pending_at
+            has_checkpoint = current.has_checkpoint
+            current_sig = current.signature
+        else:
+            row = self._conn.execute(
+                """SELECT desired_generation, committed_generation, committed_offset, last_error,
+                          size, first_pending_at, normalization_checkpoint IS NOT NULL
+                   FROM source_files WHERE source_key = ?""",
+                [key],
+            ).fetchone()
+            if row is None:
+                return False
+            (
+                desired_gen,
+                committed_gen,
+                committed_off,
+                last_error,
+                size,
+                first_pending_at,
+                has_checkpoint,
+            ) = row
+            current_sig = None
+
+        obs_root: str | None = None
+        obs_sig: SourceSignature | None = None
+        if observed is not None:
+            obs_root, obs_sig = observed
+            content_changed = current_sig is None or content_identity(
+                current_sig
+            ) != content_identity(obs_sig)
+            if content_changed:
+                desired_gen += 1
+                if acknowledge_observed:
+                    generation = desired_gen
+            size = obs_sig.size
+
         if not (
             desired_gen >= generation
             and committed_gen <= generation
@@ -674,33 +704,73 @@ class SourceCatalog:
         ):
             return False
         stored_checkpoint = checkpoint if (full_parse or has_checkpoint) else None
+        now = self._clock()
         next_pending_at = (
             None
             if desired_gen == generation and size == offset
-            else (first_pending_at if first_pending_at is not None else self._clock())
+            else (first_pending_at if first_pending_at is not None else now)
         )
-        count = execute_count(
-            self._conn,
-            """UPDATE source_files SET committed_generation = ?, committed_offset = ?,
-                   committed_prefix_sha256 = ?, normalization_checkpoint = ?,
-                   retry_count = 0, next_retry_at = 0,
-                   last_error = NULL, diagnostics = NULL,
-                   content_epoch = content_epoch + ?,
-                   last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
-                                        FROM source_files),
-                   first_pending_at = ?
-               WHERE source_key = ?
-            """,
-            [
-                generation,
-                offset,
-                prefix,
-                stored_checkpoint,
-                1 if semantic_rewrite else 0,
-                next_pending_at,
-                key,
-            ],
-        )
+        if obs_sig is not None and obs_root is not None:
+            count = execute_count(
+                self._conn,
+                """UPDATE source_files SET
+                       root_path = ?, dev = ?, inode = ?, ctime_ns = ?,
+                       mtime_ns = ?, size = ?, sidecar_mtime_ns = ?,
+                       sidecar_signature = ?, missing = FALSE,
+                       observed_at = ?, desired_generation = ?,
+                       committed_generation = ?, committed_offset = ?,
+                       committed_prefix_sha256 = ?, normalization_checkpoint = ?,
+                       retry_count = 0, next_retry_at = 0,
+                       last_error = NULL, diagnostics = NULL,
+                       content_epoch = content_epoch + ?,
+                       last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
+                                            FROM source_files),
+                       first_pending_at = ?
+                   WHERE source_key = ?
+                """,
+                [
+                    obs_root,
+                    obs_sig.dev,
+                    obs_sig.inode,
+                    obs_sig.ctime_ns,
+                    obs_sig.mtime_ns,
+                    obs_sig.size,
+                    obs_sig.sidecar_mtime_ns,
+                    obs_sig.sidecar_signature,
+                    now,
+                    desired_gen,
+                    generation,
+                    offset,
+                    prefix,
+                    stored_checkpoint,
+                    1 if semantic_rewrite else 0,
+                    next_pending_at,
+                    key,
+                ],
+            )
+        else:
+            count = execute_count(
+                self._conn,
+                """UPDATE source_files SET committed_generation = ?, committed_offset = ?,
+                       committed_prefix_sha256 = ?, normalization_checkpoint = ?,
+                       retry_count = 0, next_retry_at = 0,
+                       last_error = NULL, diagnostics = NULL,
+                       content_epoch = content_epoch + ?,
+                       last_serviced_seq = (SELECT COALESCE(MAX(last_serviced_seq), 0) + 1
+                                            FROM source_files),
+                       first_pending_at = ?
+                   WHERE source_key = ?
+                """,
+                [
+                    generation,
+                    offset,
+                    prefix,
+                    stored_checkpoint,
+                    1 if semantic_rewrite else 0,
+                    next_pending_at,
+                    key,
+                ],
+            )
         assert count == 1
         return True
 
@@ -1377,6 +1447,7 @@ class SourceCatalog:
             normalization_checkpoint=cast(str | None, row[22]),
             session_id=cast(str | None, row[23]),
             signature=signature,
+            has_checkpoint=bool(row[24]) if len(row) > 24 else (row[22] is not None),
         )
 
     def issued_cursor(self, token: str) -> CatalogCursor:

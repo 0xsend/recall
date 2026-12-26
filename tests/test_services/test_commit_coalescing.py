@@ -1555,3 +1555,99 @@ def test_live_never_first_indexes_unindexed_transcript(lane: Lane) -> None:
         assert any("unindexed_queued_needle_904" in str(hit) for hit in hits)
 
     asyncio.run(scenario())
+
+
+def test_turn_interrupted_between_two_sessions_stores_every_line_once(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill between two sessions of a batched turn persists the first and retries the second."""
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "kill-between-s1-line", uuid="kill-between-s1")
+    lane.append(lane.unwatched, "kill-between-s2-line", uuid="kill-between-s2")
+
+    original_commit = lane.server._commit_raw_sources
+    commits_seen = 0
+
+    def fail_on_second_session(prepared, config, request, *, scope):
+        nonlocal commits_seen
+        commits_seen += 1
+        if commits_seen == 2:
+            raise asyncio.CancelledError("simulated kill between sessions")
+        return original_commit(prepared, config, request, scope=scope)
+
+    monkeypatch.setattr(lane.server, "_commit_raw_sources", fail_on_second_session)
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        now[0] = 110.0
+        with pytest.raises(asyncio.CancelledError):
+            await lane.server._serve_raw_turn()
+        assert commits_seen == 2
+
+        # Restore normal commit (simulating daemon recovery) and finish remaining work.
+        monkeypatch.setattr(lane.server, "_commit_raw_sources", original_commit)
+        assert await lane.server._serve_raw_turn()
+
+        shown_w = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        shown_u = await lane.server._handle_show({"session_id": UNWATCHED_SESSION}, None)
+        w_texts = [m["content"] for m in shown_w["messages"]]
+        u_texts = [m["content"] for m in shown_u["messages"]]
+        assert w_texts.count("kill-between-s1-line") == 1
+        assert u_texts.count("kill-between-s2-line") == 1
+
+    asyncio.run(scenario())
+
+
+def test_turn_interrupted_inside_one_session_rolls_back_and_stores_every_line_once(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mid-transaction crash rolls back that session without duplicating lines."""
+    from recall.db.source_files import SourceCatalog
+
+    now = _inject_clock(lane)
+    lane.append(lane.watched, "kill-inside-s1-line", uuid="kill-inside-s1")
+    lane.append(lane.unwatched, "kill-inside-s2-line", uuid="kill-inside-s2")
+
+    original_ack = SourceCatalog.acknowledge
+    failed_once = False
+
+    def fail_first_ack(self, *args, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("simulated mid-transaction crash")
+        return original_ack(self, *args, **kwargs)
+
+    monkeypatch.setattr(SourceCatalog, "acknowledge", fail_first_ack)
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        await _observe_coalesced(lane, lane.unwatched)
+        now[0] = 110.0
+        assert await lane.server._serve_raw_turn()
+        assert failed_once
+
+        # Clear retry backoff and recover the failed session cleanly.
+        await lane.server._writer_call(
+            lambda: lane.server._database.run(
+                "clear_retry",
+                lambda lease: lease.call(
+                    "reset_retry",
+                    lambda conn: conn.execute(
+                        "UPDATE source_files SET next_retry_at = 0"
+                    ).fetchone(),
+                ),
+            ),
+            "reset retry",
+        )
+        assert await lane.server._serve_raw_turn()
+
+        shown_w = await lane.server._handle_show({"session_id": WATCHED_SESSION}, None)
+        shown_u = await lane.server._handle_show({"session_id": UNWATCHED_SESSION}, None)
+        w_texts = [m["content"] for m in shown_w["messages"]]
+        u_texts = [m["content"] for m in shown_u["messages"]]
+        assert w_texts.count("kill-inside-s1-line") == 1
+        assert u_texts.count("kill-inside-s2-line") == 1
+
+    asyncio.run(scenario())

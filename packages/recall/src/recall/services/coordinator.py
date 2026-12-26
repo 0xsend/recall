@@ -1407,6 +1407,7 @@ def _commit_raw_content(
     catalog = SourceCatalog(conn, clock=time.time)
     committed = 0
     searchable_changed = False
+    known_outcomes: dict[str, RawSourceOutcome] = {}
 
     for capture in prepared:
         if is_paused(config):
@@ -1414,6 +1415,8 @@ def _commit_raw_content(
                 scope.incomplete("reconciliation paused before the captured batch settled")
             break
         item = capture.item
+        item_key = catalog_key(item.source, item.source_path)
+        deferred_observation: tuple[str, str, SourceSignature] | None = None
         try:
             current = catalog.get(item.source, item.source_path, include_payload=False)
             if current is None or (
@@ -1471,8 +1474,17 @@ def _commit_raw_content(
                 # while later appends remain pending; observations never move back.
                 # Prefix validation below still rejects growth plus a prefix edit.
                 if current.missing or current.signature != capture.observed[2]:
-                    current = observe_path(capture.parser, capture.observed, conn=conn)
-                if capture.read_observed:
+                    if (
+                        capture.read_observed
+                        and capture.error is None
+                        and capture.result is not None
+                    ):
+                        deferred_observation = capture.observed
+                    else:
+                        current = observe_path(capture.parser, capture.observed, conn=conn)
+                        if capture.read_observed:
+                            item = current
+                elif capture.read_observed:
                     item = current
             elif (
                 capture.observed is not None
@@ -1489,7 +1501,7 @@ def _commit_raw_content(
             # A current parked source may have been explicitly reopened to
             # refresh an older diagnostic. Its bytes are current, but that
             # requested publication must still carry the captured diagnostic.
-            if current.current and current.last_error is None:
+            if current.current and current.last_error is None and deferred_observation is None:
                 continue
 
             def acknowledge(
@@ -1498,8 +1510,13 @@ def _commit_raw_content(
                 rewrite: bool,
                 *,
                 source: SourceFile = item,
+                current_row: SourceFile = current,
+                obs: tuple[str, str, SourceSignature] | None = deferred_observation,
+                key_for_outcome: str = item_key,
+                prepared_item: SourceFile = capture.item,
                 revision: str = parser_revision(type(capture.parser)),
             ) -> None:
+                nonlocal deferred_observation
                 prefix = result.committed_prefix_sha256
                 if prefix is None:
                     raise RuntimeError("raw reconciliation requires a captured prefix digest")
@@ -1512,12 +1529,13 @@ def _commit_raw_content(
                     checkpoint = claude_usage.bind_checkpoint(conn, session.id, checkpoint)
                 if source.session_id != session.id:
                     catalog.bind_session(source.source, source.source_path, session.id)
+                ack_gen = (
+                    source.desired_generation if result.reached_end else source.committed_generation
+                )
                 if not catalog.acknowledge(
                     source.source,
                     source.source_path,
-                    source.desired_generation
-                    if result.reached_end
-                    else source.committed_generation,
+                    ack_gen,
                     result.next_byte_offset,
                     prefix,
                     semantic_rewrite=rewrite,
@@ -1528,8 +1546,22 @@ def _commit_raw_content(
                     if checkpoint is not None
                     else None,
                     full_parse=result.is_full_parse,
+                    current=current_row,
+                    observed=(obs[0], obs[2]) if obs is not None else None,
+                    acknowledge_observed=obs is not None and result.reached_end,
                 ):
                     raise RuntimeError("catalog generation changed before acknowledgement")
+                deferred_observation = None
+                effective_gen = (
+                    ack_gen + 1
+                    if obs is not None
+                    and result.reached_end
+                    and (
+                        current_row.signature is None
+                        or content_identity(current_row.signature) != content_identity(obs[2])
+                    )
+                    else ack_gen
+                )
                 # The park rides in the same transaction, so committed bytes
                 # and their parser limitation become visible together. A
                 # bounded chunk is not parked, because the rest of its suffix
@@ -1545,7 +1577,7 @@ def _commit_raw_content(
                             source.source_path,
                             details,
                             parser_revision=revision,
-                            expected_generation=source.desired_generation,
+                            expected_generation=effective_gen,
                         )
                     else:
                         catalog.defer_until_changed(
@@ -1553,12 +1585,14 @@ def _commit_raw_content(
                             source.source_path,
                             "incomplete capture",
                             {**details, "parser_revision": revision},
-                            expected_generation=source.desired_generation,
+                            expected_generation=effective_gen,
                         )
                 if result.reached_end and migrating:
                     mark_captured_complete_in_tx(
                         conn, catalog_key(source.source, source.source_path)
                     )
+                if effective_gen >= prepared_item.desired_generation:
+                    known_outcomes[key_for_outcome] = SettledSource(prepared_item)
 
             result = index_single_session_on(
                 lease,
@@ -1571,16 +1605,21 @@ def _commit_raw_content(
                 prepared_result=capture.result,
                 host=request.host if request else None,
                 context_counts=request.context if request else None,
+                known_session_id=current.session_id,
             )
             committed += int(result.changed)
             searchable_changed = searchable_changed or result.searchable_changed
         except StoredPrefixRewritten:
+            if deferred_observation is not None:
+                observe_path(capture.parser, deferred_observation, conn=conn)
             # Nothing was published, and no later suffix can be either. Asking
             # for an explicit reparse keeps the source owed without an error or
             # a retry delay, and makes its next turn a full parse.
             logger.info("stored prefix rewritten, reparsing in full path=%s", item.source_path)
             catalog.force_reconcile(item.source, item.source_path)
         except Exception as err:
+            if deferred_observation is not None:
+                observe_path(capture.parser, deferred_observation, conn=conn)
             if lease.observe(err, "source_commit"):
                 raise
             # An unsupported record alone never rejects a capture, so the
@@ -1595,7 +1634,11 @@ def _commit_raw_content(
                 )
             catalog.fail(item.source, item.source_path, str(err), details)
     publication = turn.publish(attempt=attempt_publication, sidecar_session=sidecar_session)
-    sources = tuple(_raw_source_outcome(catalog, capture.item) for capture in prepared)
+    sources = tuple(
+        known_outcomes.get(catalog_key(capture.item.source, capture.item.source_path))
+        or _raw_source_outcome(catalog, capture.item)
+        for capture in prepared
+    )
     return RawCommitResult(
         changed=committed,
         searchable_changed=searchable_changed,

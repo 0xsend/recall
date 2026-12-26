@@ -55,6 +55,7 @@ from recall.services.indexer import (
     ContextRun,
     SessionContextStats,
     SessionWriteSnapshot,
+    _ExistingSessionState,
     _load_session_write_snapshot,
     _normalize_session_identity,
     _path_is_indexed,
@@ -1625,6 +1626,7 @@ def index_single_session_on(
     on_commit: Callable[[Session, ParseResult, bool], None] | None = None,
     prepared_result: ParseResult | None = None,
     host: str | None = None,
+    known_session_id: str | None = None,
 ) -> SessionIndexResult:
     return lease.call(
         "index_single_session",
@@ -1640,6 +1642,7 @@ def index_single_session_on(
             on_commit=on_commit,
             prepared_result=prepared_result,
             host=host,
+            known_session_id=known_session_id,
         ),
     )
 
@@ -1657,6 +1660,7 @@ def _index_single_session(
     on_commit: Callable[[Session, ParseResult, bool], None] | None = None,
     prepared_result: ParseResult | None = None,
     host: str | None = None,
+    known_session_id: str | None = None,
 ) -> SessionIndexResult:
     """Write one session on the caller's writer connection and run `on_commit` in its transaction.
 
@@ -1673,12 +1677,16 @@ def _index_single_session(
     a path preserves keyword document identities and needs no keyword rebuild.
     """
 
+    bound_identity = None
+    existing_state: _ExistingSessionState | None = None
     if prepared_result is None:
         path = transcript_identity(path)
         # Only a checkpoint proven against the catalog may resume a suffix, and
         # this caller holds none.
         parse_result = parser.parse(path, offset=0)
-        _normalize_session_identity(conn, parse_result.session)
+        bound_identity = _normalize_session_identity(
+            conn, parse_result.session, known_session_id=known_session_id
+        )
     else:
         require_transcript_path(path)
         if prepared_result.session.source_path != str(path):
@@ -1691,23 +1699,40 @@ def _index_single_session(
         parse_result = replace(
             prepared_result, session=prepared_result.session.model_copy(deep=True)
         )
-        _normalize_session_identity(conn, parse_result.session)
-        if not parse_result.is_full_parse and not _session_state_exists(
-            conn, parse_result.session.id
-        ):
-            # The proof describes rows this database no longer holds -- a
-            # restored backup, a partial repair, a manual purge. Appending onto
-            # nothing would strand the prefix behind an acknowledged offset, so
-            # take the reference path, which rebuilds the whole session exactly
-            # as the raw path did before it could resume (REQ-INDEX-025).
-            logger.warning(
-                "resume discarded, session rows missing path=%s session_id=%s",
-                path,
-                parse_result.session.id,
-            )
-            require_transcript_path(path)
-            parse_result = parser.parse(path, offset=0)
-            _normalize_session_identity(conn, parse_result.session)
+        bound_identity = _normalize_session_identity(
+            conn, parse_result.session, known_session_id=known_session_id
+        )
+        if not parse_result.is_full_parse:
+            state_row = conn.execute(
+                "SELECT started_at, cwd, git_repo, input_tokens, output_tokens, host "
+                "FROM session_state WHERE session_id = ?",
+                [parse_result.session.id],
+            ).fetchone()
+            if state_row is None:
+                # The proof describes rows this database no longer holds -- a
+                # restored backup, a partial repair, a manual purge. Appending onto
+                # nothing would strand the prefix behind an acknowledged offset, so
+                # take the reference path, which rebuilds the whole session exactly
+                # as the raw path did before it could resume (REQ-INDEX-025).
+                logger.warning(
+                    "resume discarded, session rows missing path=%s session_id=%s",
+                    path,
+                    parse_result.session.id,
+                )
+                require_transcript_path(path)
+                parse_result = parser.parse(path, offset=0)
+                bound_identity = _normalize_session_identity(
+                    conn, parse_result.session, known_session_id=known_session_id
+                )
+            else:
+                existing_state = _ExistingSessionState(
+                    started_at=state_row[0],
+                    cwd=state_row[1],
+                    git_repo=state_row[2],
+                    input_tokens=state_row[3],
+                    output_tokens=state_row[4],
+                    host=state_row[5],
+                )
     session = parse_result.session
 
     # A watch write is the same destructive full-normalization boundary
@@ -1741,11 +1766,14 @@ def _index_single_session(
         return SessionIndexResult()
     parse_result = capture.result
     if host is None:
-        existing_host = conn.execute(
-            "SELECT host FROM session_state WHERE session_id = ?", [session.id]
-        ).fetchone()
-        if existing_host is not None:
-            host = existing_host[0]
+        if existing_state is not None:
+            host = existing_state.host
+        else:
+            existing_host = conn.execute(
+                "SELECT host FROM session_state WHERE session_id = ?", [session.id]
+            ).fetchone()
+            if existing_host is not None:
+                host = existing_host[0]
     context_config = (
         _lightweight_watch_context(config.embedding.context)
         if lightweight_context
@@ -1766,6 +1794,8 @@ def _index_single_session(
         turn=turn,
         host=host,
         snapshot=snapshot,
+        existing_state=existing_state,
+        bound_identity=bound_identity,
         on_commit=(
             (lambda: on_commit(session, parse_result, capture.rewrites_history))
             if on_commit is not None

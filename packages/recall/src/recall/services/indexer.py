@@ -552,13 +552,35 @@ def _load_session_write_snapshot(
     return SessionWriteSnapshot(_load_persisted_session_rows(conn, session.id))
 
 
+@dataclass(frozen=True)
+class _BoundSessionIdentity:
+    """Session binding facts read once during identity normalization."""
+
+    session_id: str
+    catalog_session_id: str | None
+    identity: tuple[object, ...] | None
+
+
+@dataclass(frozen=True)
+class _ExistingSessionState:
+    """Existing session_state row read once on the incremental suffix path."""
+
+    started_at: datetime | None
+    cwd: str | None
+    git_repo: str | None
+    input_tokens: int | None
+    output_tokens: int | None
+    host: str | None
+
+
 def _normalize_session_identity(
     conn: duckdb.DuckDBPyConnection,
     session: Session,
     *,
     host: str | None = None,
     capture: ParseResult | None = None,
-) -> None:
+    known_session_id: str | None = None,
+) -> _BoundSessionIdentity | None:
     """Use the persisted path binding, or adopt one uniquely proven move.
 
     Adapters allocate path-derived ids without a database. All publication paths
@@ -568,27 +590,45 @@ def _normalize_session_identity(
     from recall.core.types import default_session_host
     from recall.db.source_files import source_key
 
-    catalog_row = conn.execute(
-        "SELECT session_id FROM source_files WHERE source_key = ?",
-        [source_key(session.source.value, session.source_path)],
-    ).fetchone()
-    if catalog_row is not None and catalog_row[0] is not None:
-        session_row = conn.execute(
-            "SELECT id, source, source_path FROM sessions WHERE id = ?",
-            [str(catalog_row[0])],
+    if known_session_id is not None:
+        catalog_sid: str | None = known_session_id
+    else:
+        catalog_row = conn.execute(
+            "SELECT session_id FROM source_files WHERE source_key = ?",
+            [source_key(session.source.value, session.source_path)],
         ).fetchone()
-        bound = (
-            (session_row[0],)
-            if session_row is not None
+        catalog_sid = (
+            str(catalog_row[0]) if catalog_row is not None and catalog_row[0] is not None else None
+        )
+    stored_identity: tuple[object, ...] | None = None
+    if catalog_sid is not None:
+        session_row = conn.execute(
+            """SELECT id, source, source_path, source_session_id,
+                      root_source_session_id, agent_id, agent_type, agent_description
+               FROM sessions WHERE id = ?""",
+            [catalog_sid],
+        ).fetchone()
+        if (
+            session_row is not None
             and session_row[1] == session.source.value
             and session_row[2] == session.source_path
-            else None
-        )
+        ):
+            bound: tuple[object, ...] | None = (session_row[0],)
+            stored_identity = tuple(session_row[3:])
+        else:
+            bound = None
     else:
-        bound = conn.execute(
-            "SELECT id FROM sessions WHERE source = ? AND source_path = ?",
+        bound_row = conn.execute(
+            """SELECT id, source_session_id, root_source_session_id,
+                      agent_id, agent_type, agent_description
+               FROM sessions WHERE source = ? AND source_path = ?""",
             [session.source.value, session.source_path],
         ).fetchone()
+        if bound_row is not None:
+            bound = (bound_row[0],)
+            stored_identity = tuple(bound_row[1:])
+        else:
+            bound = None
     predecessors: tuple[str, ...] = ()
     if bound is not None:
         identity = str(bound[0])
@@ -621,23 +661,34 @@ def _normalize_session_identity(
         )
         identity = hashlib.sha256(incarnation.encode()).hexdigest()[:32]
         assert conn.execute("SELECT 1 FROM sessions WHERE id = ?", [identity]).fetchone() is None
-    if identity == session.id:
-        return
-    session.id = identity
-    for message in session.messages:
-        message.id = make_message_id(identity, message.idx)
-        message.session_id = identity
-        for call in message.tool_calls:
+    if identity != session.id:
+        session.id = identity
+        for message in session.messages:
+            message.id = make_message_id(identity, message.idx)
+            message.session_id = identity
+            for call in message.tool_calls:
+                call.session_id = identity
+                call.message_id = message.id
+                call.id = make_tool_call_id(message.id, call.idx)
+        for call in session.orphan_tool_calls:
             call.session_id = identity
-            call.message_id = message.id
-            call.id = make_tool_call_id(message.id, call.idx)
-    for call in session.orphan_tool_calls:
-        call.session_id = identity
-        call.message_id = None
-        call.id = make_tool_call_id(None, call.idx, identity)
+            call.message_id = None
+            call.id = make_tool_call_id(None, call.idx, identity)
+    if bound is not None:
+        return _BoundSessionIdentity(
+            session_id=identity,
+            catalog_session_id=catalog_sid,
+            identity=stored_identity,
+        )
+    return None
 
 
-def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) -> None:
+def _publish_session_binding(
+    conn: duckdb.DuckDBPyConnection,
+    session: Session,
+    *,
+    bound_identity: _BoundSessionIdentity | None = None,
+) -> None:
     """Transfer catalog ownership and publish native identity inside the content transaction."""
     from recall.db.source_files import source_key as catalog_key
 
@@ -653,24 +704,35 @@ def _publish_session_binding(conn: duckdb.DuckDBPyConnection, session: Session) 
         )
     )
     identity = (session.source_session_id, *lineage_values)
-    stored = conn.execute(
-        """SELECT source_session_id, root_source_session_id,
-               agent_id, agent_type, agent_description
-           FROM sessions WHERE id = ?""",
-        [session.id],
-    ).fetchone()
+    if (
+        bound_identity is not None
+        and bound_identity.session_id == session.id
+        and bound_identity.identity is not None
+    ):
+        stored: tuple[object, ...] | None = bound_identity.identity
+        catalog_bound = bound_identity.catalog_session_id == session.id
+    else:
+        stored_row = conn.execute(
+            """SELECT source_session_id, root_source_session_id,
+                   agent_id, agent_type, agent_description
+               FROM sessions WHERE id = ?""",
+            [session.id],
+        ).fetchone()
+        stored = tuple(stored_row) if stored_row is not None else None
+        catalog_bound = False
     if stored is None:
         return
-    key = catalog_key(session.source.value, session.source_path)
-    sf_row = conn.execute(
-        "SELECT session_id FROM source_files WHERE source_key = ?",
-        [key],
-    ).fetchone()
-    if sf_row is not None and sf_row[0] != session.id:
-        conn.execute(
-            "UPDATE source_files SET session_id = ? WHERE source_key = ?",
-            [session.id, key],
-        )
+    if not catalog_bound:
+        key = catalog_key(session.source.value, session.source_path)
+        sf_row = conn.execute(
+            "SELECT session_id FROM source_files WHERE source_key = ?",
+            [key],
+        ).fetchone()
+        if sf_row is not None and sf_row[0] != session.id:
+            conn.execute(
+                "UPDATE source_files SET session_id = ? WHERE source_key = ?",
+                [session.id, key],
+            )
     # Only a changed identity rewrites its row (REQ-SCHEMA-007).
     if tuple(stored) != identity:
         conn.execute(
@@ -2222,6 +2284,8 @@ def _write_parsed_session(
     host: str | None = None,
     on_commit: Callable[[], None] | None = None,
     snapshot: SessionWriteSnapshot | None = None,
+    existing_state: _ExistingSessionState | None = None,
+    bound_identity: _BoundSessionIdentity | None = None,
 ) -> bool:
     """Publish one parsed capture, routing full and suffix paths through one typed boundary."""
     if parse_result.is_full_parse:
@@ -2246,6 +2310,8 @@ def _write_parsed_session(
         tail_facts=parse_result.tail_facts,
         capture=parse_result,
         on_commit=on_commit,
+        existing_state=existing_state,
+        bound_identity=bound_identity,
     )
 
 
@@ -2262,6 +2328,8 @@ def _incremental_write_session(
     tail_facts: TailFacts,
     capture: ParseResult,
     on_commit: Callable[[], None] | None = None,
+    existing_state: _ExistingSessionState | None = None,
+    bound_identity: _BoundSessionIdentity | None = None,
 ) -> bool:
     """Append-only write for incrementally parsed sessions (offset > 0).
 
@@ -2280,15 +2348,29 @@ def _incremental_write_session(
             _log_failed_transaction, session_id=session.id, site="_incremental_write_session"
         ),
     ) as stage:
-        row = conn.execute(
-            "SELECT started_at, cwd, git_repo, input_tokens, output_tokens, host "
-            "FROM session_state WHERE session_id = ?",
-            [session.id],
-        ).fetchone()
+        if existing_state is not None:
+            row: tuple[object, ...] | None = (
+                existing_state.started_at,
+                existing_state.cwd,
+                existing_state.git_repo,
+                existing_state.input_tokens,
+                existing_state.output_tokens,
+                existing_state.host,
+            )
+        else:
+            row = conn.execute(
+                "SELECT started_at, cwd, git_repo, input_tokens, output_tokens, host "
+                "FROM session_state WHERE session_id = ?",
+                [session.id],
+            ).fetchone()
         if row is None:
             # A suffix cannot establish the missing parent or acknowledge its prefix.
             raise RuntimeError(f"no indexed session to append to: {session.id}")
-        previous = _SessionIndexedFields(row[0], row[1], row[2])
+        previous = _SessionIndexedFields(
+            cast(datetime | None, row[0]),
+            cast(str | None, row[1]),
+            cast(str | None, row[2]),
+        )
         claude_resolved = False
         resolved_input = session.input_tokens
         resolved_output = session.output_tokens
@@ -2406,7 +2488,7 @@ def _incremental_write_session(
                 _stage_tool_calls(stage, tool_calls)
             _write_tail_facts(conn, session.id, tool_calls, tail_facts)
             _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
-        _publish_session_binding(conn, session)
+        _publish_session_binding(conn, session, bound_identity=bound_identity)
         if on_commit is not None:
             on_commit()
     return has_searchable
