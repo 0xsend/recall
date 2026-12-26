@@ -55,6 +55,7 @@ packages/recall/src/recall/
 
 Dependencies flow `cli/ → services/ → parsers/, db/ → core/`.
 
+- [VISION.md](VISION.md): what comes first when goals compete; use it to order work.
 - [SPEC.md](SPEC.md): requirements (`REQ-*`), schema, CLI contract, architecture. REQ ids are append-only.
 - [packages/recall/src/recall/parsers/SPEC.md](packages/recall/src/recall/parsers/SPEC.md): parser requirements.
 - [BRIEF.md](BRIEF.md): daemon quality floors; [RECONCILIATION_QA.md](RECONCILIATION_QA.md): how they are verified.

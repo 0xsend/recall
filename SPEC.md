@@ -4,9 +4,11 @@ Session recall and analytics for AI agents (Claude Code, Codex, Pi Agent, Grok, 
 
 ## Overview
 
-`recall` indexes AI agent session files into a unified DuckDB database, enabling search, analytics, and permission suggestions based on actual usage patterns.
+`recall` indexes AI agent session files into a unified DuckDB database, so that operators and agents can follow running sessions, continue earlier work, and search past sessions. The same index provides analytics and permission suggestions based on actual usage patterns.
 
-**Primary use case:** Analyze tool usage across Claude Code, Codex, and Pi Agent sessions to identify safe auto-approve permissions and understand development patterns.
+**Primary use case:** Follow what agents are doing now, and continue a session where its work left off.
+
+**Also supported:** Analyze tool usage across Claude Code, Codex, and Pi Agent sessions to identify safe auto-approve permissions and understand development patterns.
 
 ## Design Decisions
 
