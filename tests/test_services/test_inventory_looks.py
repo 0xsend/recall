@@ -451,3 +451,144 @@ def test_a_retry_that_fell_due_while_the_host_slept_is_served(
             await poll
 
     asyncio.run(scenario())
+
+
+def test_every_catalog_writer_advances_database_version_and_invalidates_look_cache(
+    server: RpcServer,
+) -> None:
+    """Every writer to `source_files` or `reconciliation_roots` invalidates the look snapshot."""
+    import duckdb
+    from recall.services.coordinator import capture_path
+    from recall.services.source_view import Explained, Unexplained
+
+    transcript = write(projects() / "p" / "a.jsonl")
+    source = "claude_code"
+    resolved_path = str(transcript.resolve())
+    key = source_key(source, resolved_path)
+    root_path = str(projects().resolve())
+
+    async def scenario() -> None:
+        # Quiet look #1 populates snapshot; quiet look #2 reuses the exact same snapshot object.
+        await server._look(server._config, files=True)
+        snap1 = server._catalog_snapshot
+        assert snap1 is not None
+        await server._look(server._config, files=True)
+        assert server._catalog_snapshot is snap1
+
+        parser = next(p for p in all_parsers(server._config.sources) if p.source.value == source)
+        root, path, signature = capture_path(parser, transcript)
+
+        writers: list[tuple[str, Callable[[duckdb.DuckDBPyConnection], object]]] = [
+            (
+                "observe",
+                lambda conn: SourceCatalog(conn, clock=time.time).observe(
+                    source, root, path, signature
+                ),
+            ),
+            (
+                "observe_batch",
+                lambda conn: SourceCatalog(conn, clock=time.time).observe_batch(
+                    [(source, root, path, signature)]
+                ),
+            ),
+            (
+                "bind_session",
+                lambda conn: SourceCatalog(conn, clock=time.time).bind_session(
+                    source, path, "sess-1"
+                ),
+            ),
+            (
+                "acknowledge",
+                lambda conn: SourceCatalog(conn, clock=time.time).acknowledge(
+                    source, path, 1, 0, "0" * 64
+                ),
+            ),
+            ("fail", lambda conn: SourceCatalog(conn, clock=time.time).fail(source, path, "err")),
+            (
+                "defer_unsupported",
+                lambda conn: SourceCatalog(conn, clock=time.time).defer_unsupported(
+                    source, path, {}, parser_revision="rev1", expected_generation=1
+                ),
+            ),
+            (
+                "force_reconcile",
+                lambda conn: SourceCatalog(conn, clock=time.time).force_reconcile(source, path),
+            ),
+            (
+                "retry_now",
+                lambda conn: SourceCatalog(conn, clock=time.time).retry_now(source, path),
+            ),
+            (
+                "raw_sql_update",
+                lambda conn: (
+                    conn.execute(
+                        "UPDATE source_files SET normalization_checkpoint = NULL "
+                        "WHERE source_key = ?",
+                        [key],
+                    ),
+                    None,
+                )[1],
+            ),
+            (
+                "start_scan",
+                lambda conn: SourceCatalog(conn, clock=time.time).start_scan(
+                    source, root_path, time.time()
+                ),
+            ),
+            (
+                "record_scan",
+                lambda conn: SourceCatalog(conn, clock=time.time).record_scan(
+                    source,
+                    root_path,
+                    started_at=time.time(),
+                    finished_at=time.time(),
+                    discovered_count=1,
+                    failures=[],
+                    complete=True,
+                ),
+            ),
+            (
+                "reassign_roots",
+                lambda conn: SourceCatalog(conn, clock=time.time).reassign_roots(
+                    [(key, "/elsewhere")]
+                ),
+            ),
+            (
+                "mark_missing",
+                lambda conn: SourceCatalog(conn, clock=time.time).mark_missing([key]),
+            ),
+        ]
+
+        for name, writer in writers:
+            before_token = server._database.snapshot_token()
+            before_snap = server._catalog_snapshot
+            assert before_token is not None and before_snap is not None
+            server._database.call(f"test_writer:{name}", writer)
+            after_token = server._database.snapshot_token()
+            assert after_token is not None and after_token > before_token, name
+            look = await server._look(server._config, files=True)
+            assert server._catalog_snapshot is not before_snap, name
+            if name == "reassign_roots":
+                assert isinstance(look.sources[source], Unexplained), name
+                # Restore original root so mark_missing runs against an owned row.
+                server._database.call(
+                    "restore_root",
+                    lambda conn: SourceCatalog(conn, clock=time.time).reassign_roots(
+                        [(key, root_path)]
+                    ),
+                )
+            elif name == "mark_missing":
+                found = look.sources[source]
+                assert isinstance(found, Explained) and resolved_path in found.due, name
+
+        # A write that raises or rolls back still leaves the generation even and advanced.
+        before_err = server._database.snapshot_token()
+        assert before_err is not None and before_err % 2 == 0
+        with pytest.raises(RuntimeError, match="boom"):
+            server._database.call(
+                "test_writer:raises", lambda _conn: (_ for _ in ()).throw(RuntimeError("boom"))
+            )
+        after_err = server._database.snapshot_token()
+        assert after_err is not None and after_err % 2 == 0 and after_err > before_err
+
+    with_inventory(server, scenario)
