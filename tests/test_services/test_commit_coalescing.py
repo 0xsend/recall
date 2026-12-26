@@ -1155,11 +1155,14 @@ def test_search_flushes_noticed_write_before_reading(lane: Lane) -> None:
 
 
 def test_search_flushes_observed_unheld_write_before_reading(lane: Lane) -> None:
-    """A write observed into source_files (not held in coalescer) is saved before search reads."""
+    """A recent write observed into source_files (not held in coalescer) is saved before search."""
     _inject_clock(lane)
     lane.append(lane.watched, "observed_stage_needle_772", uuid="observed-stage-1")
 
     async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
         await lane.server._observe_known_sources(
             lane.server._config,
             (SourcePath("claude_code", str(lane.watched)),),
@@ -1179,21 +1182,17 @@ def test_search_flushes_observed_unheld_write_before_reading(lane: Lane) -> None
 def test_search_waits_for_in_flight_raw_turn_before_reading(
     lane: Lane, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write already claimed by _serve_raw_turn is awaited before search reads."""
+    """A recent write already claimed by _serve_raw_turn is awaited before search reads."""
     import threading
 
     from recall.services import coordinator
 
-    _inject_clock(lane)
+    now = _inject_clock(lane)
     lane.append(lane.watched, "being_saved_stage_needle_773", uuid="being-saved-stage-1")
 
     async def scenario() -> None:
-        await lane.server._observe_known_sources(
-            lane.server._config,
-            (SourcePath("claude_code", str(lane.watched)),),
-            epoch=lane.server._database_epoch,
-            coalesce=False,
-        )
+        await _observe_coalesced(lane, lane.watched)
+        now[0] = 109.0
         entered_prepare = asyncio.Event()
         release_prepare = threading.Event()
         loop = asyncio.get_running_loop()
@@ -1208,7 +1207,7 @@ def test_search_waits_for_in_flight_raw_turn_before_reading(
 
         turn_task = asyncio.create_task(lane.server._serve_raw_turn())
         await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
-        assert lane.server._raw_claims
+        assert lane.server._saving_captured_paths
 
         search_task = asyncio.create_task(
             lane.server._handle_search(
@@ -1273,5 +1272,286 @@ def test_search_project_scope_flushes_noticed_matching_project_first(
         assert any("alpha_noticed_project_needle_88" in str(hit) for hit in hits)
         assert client.notifications == []
         assert lane.server._commit_coalescer.is_held(source_key("claude_code", str(lane.watched)))
+
+    asyncio.run(scenario())
+
+
+def _seed_old_transcripts(
+    directory: Path, count: int, *, age_seconds: float = 172_800.0
+) -> list[Path]:
+    """Create `count` valid Claude Code transcripts with mtime `age_seconds` in the past."""
+    import json
+    import os
+    import time
+
+    old_mtime = time.time() - age_seconds
+    paths: list[Path] = []
+    for idx in range(count):
+        sid = f"hist-session-{idx:04d}"
+        path = directory / f"{sid}.jsonl"
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": f"hist-u-{idx}",
+                "sessionId": sid,
+                "cwd": "/home/dev/project",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"role": "user", "content": f"historical transcript payload {idx}"},
+            }
+        )
+        path.write_text(line + "\n", encoding="utf-8")
+        os.utime(path, (old_mtime, old_mtime))
+        paths.append(path)
+    return paths
+
+
+def test_search_does_not_wait_or_warn_for_historical_backlog(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Historical catch-up pending or being saved must not stall search or emit flush_incomplete."""
+    import threading
+    import time
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 250)
+    targets = tuple(SourcePath("claude_code", str(p)) for p in old_paths)
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            targets,
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+
+        def paused_prepare(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_prepare.set)
+            assert release_prepare.wait(10.0)
+            return orig_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+        try:
+            assert not lane.server._has_pending_writes()
+
+            client = _RecordingClient()
+            t0 = time.monotonic()
+            await lane.server._handle_search(
+                {"query": "no_such_historical_needle_900", "mode": "keyword"},
+                client.as_connection(),
+            )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.8, f"search waited {elapsed:.3f}s on historical backlog"
+            assert client.notifications == []
+
+            project_client = _RecordingClient()
+            t1 = time.monotonic()
+            await lane.server._handle_search(
+                {"query": "no_such_historical_needle_900", "project": "project", "mode": "keyword"},
+                project_client.as_connection(),
+            )
+            elapsed_project = time.monotonic() - t1
+            assert elapsed_project < 0.8, (
+                f"--project search waited {elapsed_project:.3f}s on historical backlog"
+            )
+            assert project_client.notifications == []
+        finally:
+            release_prepare.set()
+            await turn_task
+
+    asyncio.run(scenario())
+
+
+def test_search_finds_one_fresh_line_amid_historical_backlog(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One fresh noticed line amid hundreds of old pending transcripts is found on first search."""
+    import threading
+
+    from recall.services import coordinator
+
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 250)
+    targets = tuple(SourcePath("claude_code", str(p)) for p in old_paths)
+
+    async def scenario() -> None:
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            targets,
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        entered_prepare = asyncio.Event()
+        release_prepare = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_prepare = coordinator.prepare_raw_sources_on
+        first_old_paused = False
+
+        def paused_prepare(sources, *args, **kwargs):
+            nonlocal first_old_paused
+            if not first_old_paused and any("hist-session-" in s.source_path for s in sources):
+                first_old_paused = True
+                loop.call_soon_threadsafe(entered_prepare.set)
+                assert release_prepare.wait(10.0)
+            return orig_prepare(sources, *args, **kwargs)
+
+        monkeypatch.setattr(coordinator, "prepare_raw_sources_on", paused_prepare)
+
+        turn_task = asyncio.create_task(lane.server._serve_raw_turn())
+        await asyncio.wait_for(entered_prepare.wait(), timeout=5.0)
+        assert lane.server._raw_claims
+        try:
+            runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+            lane.server._watch_runtime = runtime
+            lane.append(lane.watched, "fresh_amid_history_needle_901", uuid="fresh-hist-1")
+            runtime.queue.mark_canonical(str(lane.watched.resolve()), resumed=True)
+
+            client = _RecordingClient()
+            hits = await lane.server._handle_search(
+                {"query": "fresh_amid_history_needle_901", "mode": "keyword"},
+                client.as_connection(),
+            )
+            assert any("fresh_amid_history_needle_901" in str(hit) for hit in hits)
+            assert client.notifications == []
+        finally:
+            release_prepare.set()
+            await turn_task
+
+    asyncio.run(scenario())
+
+
+def test_session_with_history_and_recent_write_counts_as_recent(lane: Lane) -> None:
+    """A session observed via inventory while also having a noticed write counts as recent."""
+    _inject_clock(lane)
+    old_paths = _seed_old_transcripts(lane.watched.parent, 2)
+    target_path = old_paths[0]
+    other_old = old_paths[1]
+
+    async def scenario() -> None:
+        runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+        lane.server._watch_runtime = runtime
+        lane.append(target_path, "both_history_and_recent_needle_902", uuid="both-902")
+        runtime.queue.mark_canonical(str(target_path.resolve()), resumed=True)
+
+        # Inventory look observes both files and settles the noticed mark on target_path.
+        await lane.server._observe_known_sources(
+            lane.server._config,
+            (
+                SourcePath("claude_code", str(target_path)),
+                SourcePath("claude_code", str(other_old)),
+            ),
+            epoch=lane.server._database_epoch,
+            coalesce=False,
+        )
+
+        client = _RecordingClient()
+        hits = await lane.server._handle_search(
+            {"query": "both_history_and_recent_needle_902", "mode": "keyword"},
+            client.as_connection(),
+        )
+        assert any("both_history_and_recent_needle_902" in str(hit) for hit in hits)
+        assert client.notifications == []
+
+    asyncio.run(scenario())
+
+
+def test_noticed_resolution_is_bounded_on_large_arrival(lane: Lane) -> None:
+    """Even with 25,000 noticed arrivals, event-loop resolution stays bounded to READY_LIMIT."""
+    import time
+
+    from recall.services.reconciler import READY_LIMIT
+
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+    base = str(lane.watched.parent.resolve())
+    for idx in range(25_000):
+        runtime.discovered.mark_canonical(f"{base}/arrival-{idx:05d}.jsonl", now=float(idx))
+
+    t0 = time.monotonic()
+    resolved = lane.server._resolve_noticed_source_paths(limit=READY_LIMIT)
+    elapsed = time.monotonic() - t0
+    assert len(resolved) <= READY_LIMIT
+    assert elapsed < 0.5, f"bounded noticed resolution took {elapsed:.3f}s"
+    newest = SourcePath("claude_code", f"{base}/arrival-24999.jsonl")
+    assert newest in resolved
+
+
+def test_live_never_first_indexes_unindexed_transcript(lane: Lane) -> None:
+    """Neither plain `live` nor `live --fresh` indexes a transcript never stored; `search` may."""
+    import json
+
+    _inject_clock(lane)
+    runtime = build_live_watch_runtime(config=lane.server._config, source=None)
+    lane.server._watch_runtime = runtime
+
+    discovered_path = lane.watched.parent / "brand-new-discovered.jsonl"
+    queued_path = lane.watched.parent / "brand-new-queued.jsonl"
+    for path, sid, needle in (
+        (discovered_path, "brand-new-discovered", "unindexed_discovered_needle_903"),
+        (queued_path, "brand-new-queued", "unindexed_queued_needle_904"),
+    ):
+        line = json.dumps(
+            {
+                "type": "user",
+                "uuid": f"u-{sid}",
+                "sessionId": sid,
+                "cwd": "/home/dev/project",
+                "timestamp": "2026-12-26T00:00:00Z",
+                "message": {"role": "user", "content": f"fresh content {needle}"},
+            }
+        )
+        path.write_text(line + "\n", encoding="utf-8")
+
+    runtime.discovered.mark_canonical(str(discovered_path.resolve()), now=200.0)
+    runtime.queue.mark_canonical(str(queued_path.resolve()), now=201.0, resumed=True)
+
+    async def scenario() -> None:
+        client = _RecordingClient()
+        await lane.server._handle_live({"all": True}, client.as_connection())
+        assert client.notifications == []
+
+        # Neither unindexed transcript was first-indexed by plain `live`.
+        stored = await lane.server._run_readonly(
+            lambda conn: {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_path FROM sessions WHERE source_path IN (?, ?)",
+                    [str(discovered_path.resolve()), str(queued_path.resolve())],
+                ).fetchall()
+            }
+        )
+        assert stored == set()
+
+        # `live --fresh` also does not first-index them.
+        await lane.server._handle_live({"all": True, "fresh": True}, None)
+        stored_after_fresh = await lane.server._run_readonly(
+            lambda conn: {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_path FROM sessions WHERE source_path IN (?, ?)",
+                    [str(discovered_path.resolve()), str(queued_path.resolve())],
+                ).fetchall()
+            }
+        )
+        assert stored_after_fresh == set()
+
+        # `search` may index a freshly written transcript and find it on the first try.
+        hits = await lane.server._handle_search(
+            {"query": "unindexed_queued_needle_904", "mode": "keyword"},
+            None,
+        )
+        assert any("unindexed_queued_needle_904" in str(hit) for hit in hits)
 
     asyncio.run(scenario())
