@@ -2992,9 +2992,7 @@ class RpcServer:
                     logger.exception("daemon_run enrichment failed")
                     if self._shutdown_event.is_set():
                         raise
-            await self._writer_call(
-                lambda: _maybe_run_auto_compact(self, config), "daemon_run_auto_compact"
-            )
+            await _maybe_run_auto_compact(self, config, index_held=True)
             return DaemonCycleSummary(
                 index_summary=summary,
                 embed_summary=embed_summary,
@@ -3039,10 +3037,12 @@ class RpcServer:
         return await self._run_readonly_on(lambda lease: lease.call("rpc:execution.run", fn))
 
     @measured_async(Stage.READ)
-    async def _run_readonly_on(self, fn: Callable[[DbLease], Any]) -> Any:
+    async def _run_readonly_on(
+        self, fn: Callable[[DbLease], Any], *, yield_to_recovery: bool = False
+    ) -> Any:
         """Run bounded, independently cancellable reads outside the writer pool."""
         await self._read_slots.acquire()
-        execution = self._database.prepare_read()
+        execution = self._database.prepare_read(yield_to_recovery=yield_to_recovery)
         try:
             future = self._jobs.start(
                 JobLane.READ,
@@ -6529,31 +6529,10 @@ class RpcServer:
                 if self._shutdown_event.is_set():
                     break
                 try:
-                    async with self._index_request_lock, self._write_lock:
-                        if self._shutdown_event.is_set():
-                            break
-                        tick = self._jobs.start(
-                            JobLane.WRITER,
-                            "rpc:_maybe_run_auto_compact",
-                            bind(_maybe_run_auto_compact, self, self._config),
-                        )
-                        try:
-                            await asyncio.shield(tick)
-                        except asyncio.CancelledError:
-                            # The executor work cannot be interrupted once it
-                            # starts. Keep the write lock held until DuckDB has
-                            # been reopened so shutdown cannot close the shared
-                            # connection while file-level compaction still owns it.
-                            logger.info(
-                                "auto-compact monitor cancellation requested; "
-                                "waiting for active tick"
-                            )
-                            try:
-                                await asyncio.shield(tick)
-                            except Exception:
-                                logger.exception("auto-compact monitor tick failed during shutdown")
-                            raise
+                    await _maybe_run_auto_compact(self, self._config)
                 except Exception:
+                    if self._shutdown_event.is_set():
+                        raise
                     logger.exception("auto-compact monitor tick failed; daemon continuing")
         finally:
             logger.info("auto-compact monitor stopping")
@@ -6794,7 +6773,11 @@ class RpcServer:
                 memory_limit.applied,
             )
         from recall.services.compaction import estimate_bloat_ratio_on
-        from recall.services.daemon import run_startup_fts_sidecar_sync_on, run_startup_snapshot_gc
+        from recall.services.daemon import (
+            _meets_compaction_floor,
+            run_startup_fts_sidecar_sync_on,
+            run_startup_snapshot_gc,
+        )
 
         # Durable recovery admission and any armed rebuild finish before optional
         # scans or public requests can reach a canonical database writer.
@@ -6811,11 +6794,14 @@ class RpcServer:
             return stats.ratio
 
         try:
-            async with self._write_lock:
-                self._last_bloat_ratio = await self._await_shared_conn_work(
-                    self._jobs.start(JobLane.WRITER, "rpc:_estimate_bloat", estimate_bloat),
-                    "startup bloat estimate",
-                )
+            if _meets_compaction_floor(self._config):
+                async with self._write_lock:
+                    self._last_bloat_ratio = await self._await_shared_conn_work(
+                        self._jobs.start(JobLane.WRITER, "rpc:_estimate_bloat", estimate_bloat),
+                        "startup bloat estimate",
+                    )
+            else:
+                self._last_bloat_ratio = None
         except Exception as error:
             if self._stop_on_fatal_db(error, "startup_bloat"):
                 raise

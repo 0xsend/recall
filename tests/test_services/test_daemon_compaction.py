@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -142,7 +144,7 @@ def test_auto_compact_disabled_when_auto_trigger_false(
 
     monkeypatch.setattr(daemon_module, "compact_owned", compact_spy)
 
-    daemon_module._maybe_run_auto_compact(server, config)
+    asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
 
     assert compact_calls == 0
     assert server.last_compact_check_at is None
@@ -155,7 +157,7 @@ def test_auto_compact_skipped_when_ratio_below_threshold(
     config = _config(
         tmp_path,
         monkeypatch,
-        compaction=CompactionConfig(bloat_ratio_threshold=999.0),
+        compaction=CompactionConfig(min_bytes=0, bloat_ratio_threshold=999.0),
     )
     conn = _connect_schema(config)
     try:
@@ -172,7 +174,13 @@ def test_auto_compact_skipped_when_ratio_below_threshold(
 
     monkeypatch.setattr(daemon_module, "compact_owned", compact_spy)
 
-    daemon_module._maybe_run_auto_compact(server, config)
+    original = server._database._open()
+    try:
+        asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
+        assert server._database._connection is original
+        assert server._last_bloat_ratio is not None
+    finally:
+        _close_server(server)
 
     assert compact_calls == 0
     assert server.last_compact_check_at is not None
@@ -198,7 +206,7 @@ def test_auto_compact_skipped_when_interval_not_elapsed(
 
     monkeypatch.setattr(daemon_module, "compact_owned", compact_spy)
 
-    daemon_module._maybe_run_auto_compact(server, config)
+    asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
 
     assert compact_calls == 0
     assert server.last_compact_check_at == 100.0
@@ -240,7 +248,7 @@ def test_auto_compact_fires_on_dead_row_churn(
     monkeypatch.setattr(daemon_module, "compact_owned", compact_spy)
 
     try:
-        daemon_module._maybe_run_auto_compact(server, config)
+        asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
     finally:
         _close_server(server)
 
@@ -260,7 +268,7 @@ def test_auto_compact_fires_on_dead_row_churn(
 def test_auto_compact_check_does_not_compact_its_own_checkpoint_headroom(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The check closes the shared connection, and DuckDB checkpoints on close.
+    """A live checkpoint leaves reusable blocks after an ordinary write.
 
     That checkpoint rewrites every row group a commit touched into fresh blocks
     before freeing the old ones, so after one ordinary write the file is about
@@ -287,12 +295,15 @@ def test_auto_compact_check_does_not_compact_its_own_checkpoint_headroom(
         server = RpcServer(config=config)
         try:
             server._database.call("fixture", lambda conn: _rewrite_one_embedding(conn))
+            original = server._database._connection
+            assert original is not None
+            original.execute("CHECKPOINT")
             server.last_compact_check_at = None
-            daemon_module._maybe_run_auto_compact(server, config)
+            asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
             file_sizes.append(config.db_path.stat().st_size)
             fresh_live_bytes.append(fresh.live_bytes)
             assert compact_calls == 0
-            assert server._database._connection is not None
+            assert server._database._connection is original
             assert server._last_bloat_ratio == pytest.approx(fresh.ratio, abs=0.1)
         finally:
             _close_server(server)
@@ -319,7 +330,7 @@ def test_auto_compact_failure_does_not_crash_daemon(
     monkeypatch.setattr(daemon_module, "compact_owned", fail_compact)
 
     try:
-        daemon_module._maybe_run_auto_compact(server, config)
+        asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
     finally:
         _close_server(server)
 
@@ -354,7 +365,7 @@ def test_auto_compact_releases_and_reopens_db_connection(
     monkeypatch.setattr(daemon_module, "compact_owned", compact_spy)
 
     try:
-        daemon_module._maybe_run_auto_compact(server, config)
+        asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
         assert observed_closed_during_compact == [True]
         assert server._database._connection is not None
         assert server._database._connection is not original_conn
@@ -381,13 +392,166 @@ def test_auto_compact_clears_bloat_ratio_below_min_bytes(
     server = RpcServer(config=config)
     server._last_bloat_ratio = 3.1
 
-    def estimate_spy(_db_path: Path, _config: AppConfig, *, lifetime) -> Any:
-        return SimpleNamespace(ratio=3.1, file_size=16 * 1024 * 1024, used_bytes=5 * 1024 * 1024)
-
-    monkeypatch.setattr(daemon_module, "estimate_bloat_ratio_owned", estimate_spy)
-
+    original = server._database._open()
+    original.execute("CREATE TABLE dirty AS SELECT 1 AS value")
+    wal = Path(f"{config.db_path}.wal")
+    dirty = wal.stat().st_size
     try:
-        daemon_module._maybe_run_auto_compact(server, config)
+        asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
         assert server._last_bloat_ratio is None
+        assert wal.stat().st_size == dirty > 0
+        assert server._database._connection is original
     finally:
         _close_server(server)
+
+
+def test_folded_storage_matches_separate_block_and_row_counts(tmp_path: Path) -> None:
+    """Compare the ratio against independent scans, including overflow and dead rows."""
+    from recall.db.lease import StandaloneLifetime
+    from recall.services.compaction import estimate_bloat_ratio_on
+
+    path = tmp_path / "counts.duckdb"
+    with _native.duckdb_connect(str(path)) as conn:
+        conn.execute("""
+            CREATE TABLE sample AS
+            SELECT i, [i, i]::FLOAT[2] AS v,
+                   CASE WHEN i < 8 THEN repeat(md5(i::VARCHAR), 12000) END AS payload
+            FROM range(10000) t(i)
+        """)
+        conn.execute("CHECKPOINT")
+        conn.execute("DELETE FROM sample WHERE i >= 8000")
+        block_size, used = conn.execute("""
+            SELECT block_size, used_blocks FROM pragma_database_size()
+            WHERE database_name=current_database()
+        """).fetchall()[0]
+        blocks = conn.execute("""
+            SELECT count(*) FROM (
+                SELECT block_id AS id FROM pragma_storage_info('sample')
+                UNION SELECT unnest(additional_block_ids) FROM pragma_storage_info('sample')
+            ) WHERE id >= 0
+        """).fetchall()[0][0]
+        physical = conn.execute("""
+            SELECT min(n) FROM (
+                SELECT sum(count) AS n FROM pragma_storage_info('sample')
+                WHERE segment_type != 'VALIDITY' GROUP BY column_name
+            )
+        """).fetchall()[0][0]
+        assert physical == 10000
+        expected = int(blocks * block_size * (8000 / physical))
+        with StandaloneLifetime().lease(conn) as lease:
+            stats = estimate_bloat_ratio_on(lease, path)
+        assert stats.live_bytes == expected
+        assert stats.ratio == used * block_size / expected
+
+
+def test_auto_compact_rechecks_high_estimate_before_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _single_row_group_config(tmp_path, monkeypatch)
+    _seed_single_row_group(config)
+    fresh = estimate_bloat_ratio(config.db_path, config)
+    server = RpcServer(config=config)
+    original = server._database._open()
+    monkeypatch.setattr(
+        daemon_module, "estimate_bloat_ratio_on", lambda *_: replace(fresh, ratio=3.0)
+    )
+    monkeypatch.setattr(
+        daemon_module,
+        "compact_owned",
+        lambda *a, **kw: pytest.fail("stale estimate triggered rebuild"),
+    )
+    try:
+        asyncio.run(daemon_module._maybe_run_auto_compact(server, config))
+        assert server._last_bloat_ratio == fresh.ratio
+        assert server._database._connection is not original
+        assert server._database.call("health", lambda c: c.execute("SELECT 1").fetchone()) == (1,)
+    finally:
+        _close_server(server)
+
+
+def test_recovery_interrupts_background_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from recall.core.read_cancellation import check_read_cancelled
+    from recall.db.lease import DbLease
+
+    config = _single_row_group_config(tmp_path, monkeypatch)
+    _connect_schema(config).close()
+    server = RpcServer(config=config)
+    started = threading.Event()
+    finish = threading.Event()
+
+    def estimate(lease: DbLease, path: Path) -> None:
+        started.set()
+        for _ in range(600):
+            if finish.wait(0.005):
+                break
+            check_read_cancelled()
+        pytest.fail("recovery failed to cancel estimate")
+
+    monkeypatch.setattr(daemon_module, "estimate_bloat_ratio_on", estimate)
+
+    async def run() -> None:
+        tick = asyncio.create_task(daemon_module._maybe_run_auto_compact(server, config))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            with pytest.raises(duckdb.CatalogException):
+                await asyncio.wait_for(
+                    server._writer_call(
+                        lambda: server._database.call(
+                            "bad statement", lambda c: c.execute("INSERT INTO missing VALUES (1)")
+                        ),
+                        "failed write",
+                    ),
+                    2,
+                )
+            await tick
+            assert await server._run_readonly_on(
+                lambda lease: lease.call("health", lambda c: c.execute("SELECT 1").fetchone())
+            ) == (1,)
+        finally:
+            finish.set()
+            await tick
+            await server.stop()
+
+    asyncio.run(run())
+
+
+def test_cancel_waits_for_maintenance_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(
+        tmp_path, monkeypatch, compaction=CompactionConfig(min_bytes=0, bloat_ratio_threshold=0)
+    )
+    _connect_schema(config).close()
+    server = RpcServer(config=config)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def compact(*args, **kwargs):
+        entered.set()
+        if not release.wait(3):
+            pytest.fail("maintenance was never released")
+        raise CompactionError("simulated failure before replacement")
+
+    monkeypatch.setattr(daemon_module, "compact_owned", compact)
+
+    async def run() -> None:
+        tick = asyncio.create_task(daemon_module._maybe_run_auto_compact(server, config))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            tick.cancel()
+            await asyncio.sleep(0)
+            assert not tick.done()
+            assert server._write_lock.locked()
+            assert server._database._connection is None
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await tick
+            assert server._database._connection is not None
+            assert not server._write_lock.locked()
+        finally:
+            release.set()
+            await server.stop()
+
+    asyncio.run(run())
