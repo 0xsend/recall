@@ -6,10 +6,16 @@ import asyncio
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
-from lane_harness import UNWATCHED_SESSION, WATCHED_SESSION, Lane, build_lane
+from lane_harness import (
+    HANG_TIMEOUT_SECONDS,
+    UNWATCHED_SESSION,
+    WATCHED_SESSION,
+    Lane,
+    build_lane,
+)
 from recall.core.source_path import SourcePath
 from recall.db.source_files import SourceCatalog, source_key
 from recall.services.reconciler import Coalescer
@@ -783,7 +789,6 @@ def test_empty_schedule_cache_drops_on_disk_config_reload_and_pause_file_lift(
 ) -> None:
     """Disk config reload and pause-file lift drop the empty-schedule cache."""
     import os
-    from typing import Any
 
     from recall.services.coordinator import set_paused
 
@@ -1555,3 +1560,273 @@ def test_live_never_first_indexes_unindexed_transcript(lane: Lane) -> None:
         assert any("unindexed_queued_needle_904" in str(hit) for hit in hits)
 
     asyncio.run(scenario())
+
+
+_FAILING_SESSION = "cannot-be-saved"
+
+
+class _FailingSave:
+    """A lane whose newest session has a new line that no save can store.
+
+    `other` also has a new line, written just before, that a save can store unless
+    the daemon has no capacity left for either.
+    """
+
+    def __init__(self, lane: Lane, monkeypatch: pytest.MonkeyPatch, cause: str) -> None:
+        self.lane = lane
+        self.other = lane.unwatched
+        self.path = lane.watched.parent.parent / "locked" / "failing.jsonl"
+        self.path.parent.mkdir()
+        self._write("stored line of the failing session")
+        self._monkeypatch = monkeypatch
+        self._cause = cause
+        self._mended = False
+        self.attempts = 0
+
+    @property
+    def saves_other(self) -> bool:
+        return self._cause != "capacity"
+
+    @property
+    def waiting(self) -> int:
+        return 1 if self.saves_other else 2
+
+    def _write(self, text: str) -> None:
+        import json
+
+        record = {
+            "type": "user",
+            "uuid": text,
+            "sessionId": _FAILING_SESSION,
+            "cwd": "/home/dev/locked",
+            "timestamp": "2026-12-26T00:00:00Z",
+            "message": {"role": "user", "content": text},
+        }
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    async def arrange(self, now: list[float]) -> None:
+        await self.lane.server.index_session_now(self.path)
+        self.lane.append(self.other, "savable_other_line", uuid="savable-other-line")
+        await _observe_coalesced(self.lane, self.other)
+        now[0] += 1.0
+        self._write("unsavable line of the failing session")
+        await _observe_coalesced(self.lane, self.path)
+        self._break()
+
+    def _break(self) -> None:
+        from recall.services import coordinator
+
+        server = self.lane.server
+        if self._cause == "unreachable directory":
+            self.path.parent.chmod(0)
+        elif self._cause == "unreadable file":
+            self.path.chmod(0)
+        elif self._cause == "capacity":
+            loop = asyncio.get_running_loop()
+            for index in range(256):
+                server._fresh_jobs[SourcePath("claude_code", f"/busy/{index}")] = (
+                    loop.create_future()
+                )
+        elif self._cause == "parser":
+            parse = coordinator._parse_verified_source
+
+            def failing_parse(parser: Any, path: Path, *args: Any, **kwargs: Any) -> Any:
+                if path == self.path and not self._mended:
+                    self.attempts += 1
+                    raise ValueError("parser failure")
+                return parse(parser, path, *args, **kwargs)
+
+            self._monkeypatch.setattr(coordinator, "_parse_verified_source", failing_parse)
+        else:
+            assert self._cause == "turn"
+            prepare = coordinator.prepare_raw_sources_on
+
+            def failing_prepare(selected: Any, parsers: Any, **kwargs: Any) -> Any:
+                if selected[0].source_path == str(self.path) and not self._mended:
+                    raise RuntimeError("turn failure")
+                return prepare(selected, parsers, **kwargs)
+
+            self._monkeypatch.setattr(coordinator, "prepare_raw_sources_on", failing_prepare)
+
+    def mend(self) -> None:
+        self._mended = True
+        self.path.parent.chmod(0o755)
+        self.path.chmod(0o644)
+        self.lane.server._fresh_jobs.clear()
+
+
+@pytest.fixture(params=["unreachable directory", "unreadable file", "parser", "turn", "capacity"])
+def failing_save(
+    request: pytest.FixtureRequest, lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_FailingSave]:
+    failing = _FailingSave(lane, monkeypatch, request.param)
+    yield failing
+    failing.mend()
+
+
+def _waiting(client: _RecordingClient) -> list[object]:
+    return [p["waiting_sessions"] for m, p in client.notifications if m == "flush_incomplete"]
+
+
+def test_search_answers_when_one_session_cannot_be_saved(failing_save: _FailingSave) -> None:
+    now = _inject_clock(failing_save.lane)
+
+    async def scenario() -> None:
+        await failing_save.arrange(now)
+        client = _RecordingClient()
+        hits = await failing_save.lane.server._handle_search(
+            {"query": "savable_other_line", "mode": "keyword"}, client.as_connection()
+        )
+        assert bool(hits) is failing_save.saves_other
+        assert _waiting(client) == [failing_save.waiting]
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+def test_project_search_answers_when_a_session_elsewhere_cannot_be_saved(
+    failing_save: _FailingSave,
+) -> None:
+    now = _inject_clock(failing_save.lane)
+
+    async def scenario() -> None:
+        await failing_save.arrange(now)
+        client = _RecordingClient()
+        hits = await failing_save.lane.server._handle_search(
+            {"query": "savable_other_line", "mode": "keyword", "project": "project"},
+            client.as_connection(),
+        )
+        assert bool(hits) is failing_save.saves_other
+        assert _waiting(client) == ([] if failing_save.saves_other else [1])
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+def test_live_answers_when_one_session_cannot_be_saved(failing_save: _FailingSave) -> None:
+    now = _inject_clock(failing_save.lane)
+
+    async def scenario() -> None:
+        await failing_save.arrange(now)
+        client = _RecordingClient()
+        answer = await failing_save.lane.server._handle_live({"all": True}, client.as_connection())
+        current = {row.source_session_id: row.freshness.current for row in answer["sessions"]}
+        assert current[UNWATCHED_SESSION] is failing_save.saves_other
+        assert _waiting(client) == [failing_save.waiting]
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+@pytest.mark.parametrize("session", [UNWATCHED_SESSION, _FAILING_SESSION])
+def test_show_and_follow_answer_when_a_session_cannot_be_saved(
+    failing_save: _FailingSave, session: str
+) -> None:
+    now = _inject_clock(failing_save.lane)
+    saved = session == UNWATCHED_SESSION and failing_save.saves_other
+
+    async def scenario() -> None:
+        await failing_save.arrange(now)
+        server = failing_save.lane.server
+        client = _RecordingClient()
+        closed = await server._handle_show_follow(
+            {"session_id": session, "timeout": 0.2}, client.as_connection()
+        )
+        assert closed["reason"] == "timeout"
+        assert bool(client.notifications) is saved
+
+        client = _RecordingClient()
+        shown = await server._handle_show({"session_id": session}, client.as_connection())
+        texts = [message["content"] for message in shown["messages"]]
+        assert ("savable_other_line" in texts) is saved
+        assert "unsavable line of the failing session" not in texts
+        assert _waiting(client) == ([] if saved else [1])
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+def test_every_later_read_counts_the_unsaved_session_until_it_is_saved(
+    failing_save: _FailingSave,
+) -> None:
+    now = _inject_clock(failing_save.lane)
+
+    async def ask() -> list[object]:
+        client = _RecordingClient()
+        await failing_save.lane.server._handle_search(
+            {"query": "savable_other_line", "mode": "keyword"}, client.as_connection()
+        )
+        return _waiting(client)
+
+    async def scenario() -> None:
+        await failing_save.arrange(now)
+        assert [await ask() for _ in range(3)] == [[failing_save.waiting]] * 3
+        # A recorded failure waits for its retry time, however many reads arrive.
+        assert failing_save.attempts <= 1
+
+        failing_save.mend()
+        server = failing_save.lane.server
+        await server.index_session_now(failing_save.path)
+        assert await ask() == []
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+@pytest.mark.parametrize("trouble", ["stalls", "fails"])
+@pytest.mark.parametrize(
+    ("reader", "lookup"),
+    [
+        ("search project", "_resolve_project_coalesced_paths"),
+        ("live project", "_resolve_project_coalesced_paths"),
+        ("live", "_filter_captured_paths"),
+    ],
+)
+def test_readers_answer_when_the_lookup_before_the_save_gives_nothing(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, reader: str, lookup: str, trouble: str
+) -> None:
+    from recall.services import rpc_server
+
+    _inject_clock(lane)
+    lane.append(lane.watched, "line-behind-a-lookup", uuid="line-behind-a-lookup")
+
+    async def troubled(*_args: Any, **_kwargs: Any) -> Any:
+        if trouble == "fails":
+            raise RuntimeError("lookup failure")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(lane.server, lookup, troubled)
+    monkeypatch.setattr(rpc_server, "_COALESCE_READER_FLUSH_SECONDS", 0.05)
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        client = _RecordingClient()
+        if reader == "search project":
+            await lane.server._handle_search(
+                {"query": "anything", "mode": "keyword", "project": "project"},
+                client.as_connection(),
+            )
+        else:
+            scope = {"project": "project"} if reader == "live project" else {}
+            answer = await lane.server._handle_live({"all": True, **scope}, client.as_connection())
+            assert answer["sessions"]
+        assert _waiting(client) == [1]
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
+
+
+def test_a_fatal_database_error_in_the_save_still_fails_the_read_and_stops_the_daemon(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import duckdb
+
+    _inject_clock(lane)
+    lane.append(lane.watched, "line-behind-a-dead-database", uuid="dead-database")
+
+    async def fatal(*_args: Any, **_kwargs: Any) -> Any:
+        raise duckdb.FatalException("FATAL Error: database has been invalidated")
+
+    async def scenario() -> None:
+        await _observe_coalesced(lane, lane.watched)
+        monkeypatch.setattr(lane.server, "_index_sessions_now", fatal)
+        with pytest.raises(duckdb.FatalException):
+            await lane.server._handle_search({"query": "anything", "mode": "keyword"}, None)
+        assert lane.server._shutdown_event.is_set()
+
+    asyncio.run(asyncio.wait_for(scenario(), HANG_TIMEOUT_SECONDS))
