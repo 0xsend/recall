@@ -791,7 +791,11 @@ class DiscoveryScope:
             if self._stopped(directory.root):
                 return False
             try:
-                status = stat(str(directory.path))
+                status = (
+                    directory.path.stat()
+                    if directory.path == directory.root
+                    else stat(str(directory.path))
+                )
                 dev, ino, ctime_ns, mtime_ns = directory.identity
                 changed = (
                     status.st_mtime_ns != mtime_ns

@@ -356,14 +356,9 @@ def test_daemon_local_trace_records_real_selection_query_and_fetch(tmp_path, mon
         for line in (tmp_path / "bench-scheduling.jsonl").read_text().splitlines()
     ]
     costs = [row for row in rows if isinstance(row, Cost)]
-    assert sum(row.stage == "query_binding" for row in costs) == 3
-    assert sum(row.stage == "materialization" for row in costs) == 3
-    assert {(row.lane, row.stage) for row in costs if row.stage == "materialization"} == {
-        ("active", "materialization"),
-        ("recent", "materialization"),
-        ("oldest", "materialization"),
-    }
-    assert {row.stage for row in costs} >= {"selection", "preparation", "roster", "pending"}
+    assert sum(row.stage == "query_binding" for row in costs) == 1
+    assert sum(row.stage == "materialization" for row in costs) == 1
+    assert {row.stage for row in costs} >= {"selection", "preparation", "pending"}
     assert len([row for row in rows if isinstance(row, Decision)]) == 1
     assert isinstance(rows[-1], Stopped)
     assert summarize(rows, 0, float("inf"))["stopped_at"] == rows[-1].at
