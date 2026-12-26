@@ -1627,6 +1627,11 @@ def status_command(
 
     status_dict: dict[str, Any] = dict(status)
     status_dict.setdefault("reconciliation", _unreached_reconciliation(None))
+    if status_dict.get("recovery") is not None:
+        status_dict = {
+            "recovery": status_dict["recovery"],
+            **{key: value for key, value in status_dict.items() if key != "recovery"},
+        }
     ctas_list = (
         cta_for_daemon_status(status_dict, backup_refused=backup_refused)
         if (cta or output_format == OutputFormat.TEXT)
@@ -1952,8 +1957,15 @@ def _print_index_health_text(s: dict[str, Any], runtime: dict[str, Any]) -> None
         at = runtime.get("last_fatal_at")
         when = f" at {at}" if at else " at an unrecorded time"
         typer.echo(f"Last fatal: {runtime['last_fatal_signature']} (x{repeat}){when}")
+    repair_phase = s.get("index_repair_phase")
+    repair_phase_label = (
+        repair_phase if isinstance(repair_phase, str) and repair_phase != "idle" else None
+    )
     if runtime.get("last_index_repair_at") is not None:
-        typer.echo(f"Index repair: {runtime['last_index_repair_at']}")
+        suffix = f" ({repair_phase_label})" if repair_phase_label else ""
+        typer.echo(f"Index repair: {runtime['last_index_repair_at']}{suffix}")
+    elif repair_phase_label is not None:
+        typer.echo(f"Index repair: {repair_phase_label}")
     if runtime.get("needs_index_verification"):
         reason = s.get("index_verification_probe_reason")
         if isinstance(reason, str) and reason:
@@ -2029,6 +2041,9 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
     advisory itself stays on stderr per REQ-CLI-012 — this states the facts it
     derives from.
     """
+    recovery = s.get("recovery")
+    if isinstance(recovery, dict) and recovery.get("message"):
+        typer.echo(f"Recovery: {recovery['message']}")
     daemon_version = s.get("daemon_version")
     # With no daemon version in hand, naming the binary here would read as the
     # version that is running; the summary says it is unknown instead.
@@ -2118,6 +2133,8 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
         health_line += f" bloat={bloat:.2f}/{threshold:.2f}"
     if s.get("startup_refusal"):
         health_line += " startup_refused=yes"
+    if s.get("index_repair_phase") == "verified":
+        health_line += " index_repair=verified"
     typer.echo(health_line)
     typer.echo("")
 
@@ -2283,10 +2300,6 @@ def _print_daemon_status_text(
         )
     if s.get("runtime_unavailable_reason"):
         typer.echo(f"Database: {s['runtime_unavailable_reason']}")
-    recovery = s.get("recovery")
-    # While a live owner repairs, the database line above already says so.
-    if isinstance(recovery, dict) and recovery.get("state") in {"interrupted", "stale"}:
-        typer.echo(f"Recovery: {recovery['message']}")
     # A served status already carried the pid into the summary header; only the
     # local fallback above has a snapshot failure to add.
     typer.echo(f"Configured scheduler: {configured}")
