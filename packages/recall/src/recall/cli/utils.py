@@ -112,6 +112,8 @@ class FlushIncompleteNotice:
     window_seconds: int
     unknown_scope_sessions: int = 0
     uninspected_waiting: bool = False
+    # Counted in `waiting_sessions`: listed by `live`, but not on the returned page.
+    on_other_pages: int = 0
 
 
 def format_flush_incomplete_notice(
@@ -202,17 +204,16 @@ def format_flush_incomplete_notice(
             f"note: {waiting} {noun} recent lines (from the last {window_seconds}s) "
             f"not searchable yet{extra}; run the search again to include them."
         )
+    if action == "show" and waiting == 0:
+        return (
+            "note: whether this session has recent lines not saved yet could not be checked; "
+            "run `recall show --fresh` to catch up."
+        )
     if action == "show":
         noun = "session has" if waiting_sessions == 1 else "sessions have"
         return (
             f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
             "not saved yet; run `recall show --fresh` to catch up."
-        )
-    if action == "live":
-        return format_live_flush_incomplete_notice(
-            shown_lag=0,
-            waiting_sessions=waiting_sessions,
-            window_seconds=window_seconds,
         )
     noun = "session has" if waiting_sessions == 1 else "sessions have"
     return (
@@ -221,33 +222,65 @@ def format_flush_incomplete_notice(
     )
 
 
-def format_live_flush_incomplete_notice(
-    *,
-    shown_lag: int,
-    waiting_sessions: int,
-    window_seconds: int = 10,
-) -> str:
-    """Format the `recall live` notice matching the lag rows shown on the page."""
-    outside = max(0, waiting_sessions - shown_lag)
-    if shown_lag > 0 and outside > 0:
-        noun = "session" if shown_lag == 1 else "sessions"
-        return (
-            f"note: {shown_lag} {noun} shown (and {outside} more outside this page) have recent "
-            f"lines (from the last {window_seconds}s) not saved yet; "
-            "run `recall live --fresh` to catch up."
-        )
-    if shown_lag > 0:
-        noun = "session shown has" if shown_lag == 1 else "sessions shown have"
-        return (
-            f"note: {shown_lag} {noun} recent lines (from the last {window_seconds}s) "
-            "not saved yet; run `recall live --fresh` to catch up."
-        )
-    noun = "session" if waiting_sessions == 1 else "sessions"
-    verb = "has" if waiting_sessions == 1 else "have"
-    return (
-        f"note: {waiting_sessions} {noun} outside this page {verb} recent lines "
-        f"(from the last {window_seconds}s) not saved yet; run `recall live --fresh` to catch up."
+def seconds_behind(freshness: dict[str, Any]) -> float | None:
+    """How much older the stored copy of a transcript is than its file, when known."""
+    seconds = freshness.get("lag_seconds")
+    if not isinstance(seconds, int | float) or isinstance(seconds, bool) or seconds < 0:
+        return None
+    return float(seconds)
+
+
+def format_seconds_behind(seconds: float) -> str:
+    if seconds < 1.0:
+        return "<1s"
+    if seconds < 60.0:
+        return f"{seconds:.0f}s"
+    if seconds < 3600.0:
+        return f"{seconds / 60.0:.0f}m"
+    if seconds < 86400.0:
+        return f"{seconds / 3600.0:.0f}h"
+    return f"{seconds / 86400.0:.0f}d"
+
+
+def live_flush_incomplete_note(
+    notice: FlushIncompleteNotice, behind_rows: list[dict[str, Any]]
+) -> str | None:
+    """Say which sessions `recall live` lists without their newest lines.
+
+    The daemon counted them on the page it returned. The times are those its rows
+    print; `behind_rows` are the rows of that page that are not current, and one
+    whose file cannot be read prints that instead of a time.
+    """
+    elsewhere = notice.on_other_pages
+    shown = min(notice.waiting_sessions - elsewhere, len(behind_rows))
+    subjects: list[str] = []
+    if shown > 0:
+        times = [
+            seconds_behind(row.get("freshness") or {})
+            for row in behind_rows
+            if source_unreadable_note(row) is None
+        ]
+        known = [seconds for seconds in times if seconds is not None]
+        unknown = len(times) - len(known)
+        details: list[str] = []
+        if known:
+            details.append(f"up to {format_seconds_behind(max(known))} behind")
+        if unknown:
+            details.append(f"time unknown for {unknown}" if known else "time unknown")
+        noun = "session" if shown == 1 else "sessions"
+        subjects.append(f"{shown} {noun} shown" + (f" ({', '.join(details)})" if details else ""))
+    if elsewhere > 0:
+        noun = "" if subjects else " session" if elsewhere == 1 else " sessions"
+        subjects.append(f"{elsewhere}{noun} on other pages")
+    if not subjects:
+        return None
+    verb = "has" if shown + elsewhere == 1 else "have"
+    advice = (
+        "run `recall live --fresh` to catch up"
+        if elsewhere == 0
+        else "`recall live --fresh` catches up one page at a time"
     )
+    return f"note: {' and '.join(subjects)} {verb} lines not saved yet; {advice}."
 
 
 def parse_flush_incomplete_notice(
@@ -269,17 +302,19 @@ def parse_flush_incomplete_notice(
         if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0
         else 10
     )
-    unknown_raw = payload.get("unknown_scope_sessions", 0)
-    unknown_int = (
-        min(unknown_raw, waiting)
-        if isinstance(unknown_raw, int) and not isinstance(unknown_raw, bool) and unknown_raw > 0
-        else 0
-    )
+
+    def part_of_waiting(field: str) -> int:
+        count = payload.get(field, 0)
+        if not isinstance(count, int) or isinstance(count, bool):
+            return 0
+        return max(0, min(count, waiting))
+
     return FlushIncompleteNotice(
         waiting_sessions=waiting,
         window_seconds=window_int,
-        unknown_scope_sessions=unknown_int,
+        unknown_scope_sessions=part_of_waiting("unknown_scope_sessions"),
         uninspected_waiting=uninspected,
+        on_other_pages=part_of_waiting("on_other_pages"),
     )
 
 

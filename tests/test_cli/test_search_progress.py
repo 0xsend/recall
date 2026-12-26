@@ -207,7 +207,10 @@ def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
 
     def live_call(_method, _params, *, on_notification=None):
         if on_notification is not None:
-            on_notification("flush_incomplete", {"waiting_sessions": 2, "window_seconds": 10})
+            on_notification(
+                "flush_incomplete",
+                {"waiting_sessions": 2, "window_seconds": 10, "on_other_pages": 2},
+            )
         return {
             "sessions": [],
             "coverage": {"complete": True},
@@ -229,8 +232,8 @@ def test_show_and_live_flush_incomplete_notices_stay_on_stderr(monkeypatch):
     live_res = CliRunner().invoke(app, ["live", "--json"])
     assert live_res.exit_code == 0
     assert (
-        "note: 2 sessions outside this page have recent lines (from the last 10s) not saved yet; "
-        "run `recall live --fresh` to catch up."
+        "note: 2 sessions on other pages have lines not saved yet; "
+        "`recall live --fresh` catches up one page at a time."
     ) in live_res.stderr
     assert json.loads(live_res.stdout)["coverage"]["complete"] is True
 

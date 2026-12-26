@@ -30,8 +30,10 @@ from recall.cli.rpc import DaemonBusyError, DaemonUnreachableError, rpc_call_or_
 from recall.cli.utils import (
     FlushIncompleteNotice,
     format_datetime,
-    format_live_flush_incomplete_notice,
+    format_seconds_behind,
+    live_flush_incomplete_note,
     parse_flush_incomplete_notice,
+    seconds_behind,
     source_unreadable_note,
     stale_after_fresh_note,
     with_fleet_host,
@@ -246,20 +248,16 @@ def command(
                 if note is not None:
                     typer.echo(note, err=True)
             elif flush_incomplete is not None:
-                shown_lag = sum(
-                    1
-                    for row in sessions
-                    if source_unreadable_note(row) is None
-                    and not (row.get("freshness") or {}).get("current", False)
+                note = live_flush_incomplete_note(
+                    flush_incomplete,
+                    [
+                        row
+                        for row in sessions
+                        if not (row.get("freshness") or {}).get("current", False)
+                    ],
                 )
-                typer.echo(
-                    format_live_flush_incomplete_notice(
-                        shown_lag=shown_lag,
-                        waiting_sessions=flush_incomplete.waiting_sessions,
-                        window_seconds=flush_incomplete.window_seconds,
-                    ),
-                    err=True,
-                )
+                if note is not None:
+                    typer.echo(note, err=True)
 
         if result.get("next_cursor"):
             typer.echo(
@@ -335,35 +333,14 @@ def _format_lag_bytes(total: int) -> str:
     raise AssertionError("unreachable: the GiB branch always returns")
 
 
-def _format_lag_age(seconds: float) -> str:
-    if seconds < 1.0:
-        return "<1s"
-    if seconds < 60.0:
-        return f"{seconds:.0f}s"
-    if seconds < 3600.0:
-        return f"{seconds / 60.0:.0f}m"
-    if seconds < 86400.0:
-        return f"{seconds / 3600.0:.0f}h"
-    return f"{seconds / 86400.0:.0f}d"
-
-
 def _format_lag(freshness: dict[str, Any]) -> str:
-    """Format behind-disk byte count and age with explicit units."""
+    """Say how many bytes, and how much time, the stored copy is behind the file."""
     lag_bytes = freshness.get("lag_bytes")
-    lag_seconds = freshness.get("lag_seconds")
     has_bytes = isinstance(lag_bytes, int) and not isinstance(lag_bytes, bool) and lag_bytes > 0
-    has_age = (
-        isinstance(lag_seconds, int | float)
-        and not isinstance(lag_seconds, bool)
-        and lag_seconds >= 0
-    )
-    if has_bytes and has_age:
-        return f"lag={_format_lag_bytes(lag_bytes)} ({_format_lag_age(float(lag_seconds))})"
-    if has_bytes:
-        return f"lag={_format_lag_bytes(lag_bytes)}"
-    if has_age:
-        return f"lag={_format_lag_age(float(lag_seconds))}"
-    return "lag=?"
+    seconds = seconds_behind(freshness)
+    size = _format_lag_bytes(lag_bytes) if has_bytes else "?"
+    time_behind = "time unknown" if seconds is None else f"{format_seconds_behind(seconds)} behind"
+    return f"lag={size} ({time_behind})"
 
 
 # A mark is enrichment (REQ-LIVE-008): the harness hook that writes one runs

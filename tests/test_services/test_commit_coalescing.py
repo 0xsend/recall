@@ -2270,3 +2270,60 @@ def test_live_counts_an_unsaved_session_that_only_the_watcher_has_noticed(
         assert _waiting(client) == [1]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("limit", "second_page", "expected"),
+    [(3, False, (3, 0)), (1, False, (3, 2)), (1, True, (3, 2)), (2, True, (3, 2))],
+    ids=["complete", "first of three", "second of three", "last of two"],
+)
+def test_live_counts_waiting_sessions_on_and_off_the_page_it_returns(
+    lane: Lane, limit: int, second_page: bool, expected: tuple[int, int]
+) -> None:
+    third = lane.watched.parent / "third.jsonl"
+    third.write_text(lane.watched.read_text().replace(WATCHED_SESSION, "third-session"))
+
+    async def scenario() -> None:
+        await lane.server.index_session_now(third)
+        for path in (lane.watched, lane.unwatched, third):
+            lane.append(path, "waiting", uuid=f"waiting-{path.stem}")
+            await _observe_coalesced(lane, path)
+        await lane.server._handle_daemon_pause({}, None)
+        params: dict[str, Any] = {"all": True, "limit": limit}
+        client = _RecordingClient()
+        page = await lane.server._handle_live(params, client.as_connection())
+        if second_page:
+            client = _RecordingClient()
+            await lane.server._handle_live(
+                {**params, "cursor": page["next_cursor"]}, client.as_connection()
+            )
+        [(_, notice)] = client.notifications
+        assert (notice["waiting_sessions"], notice.get("on_other_pages", 0)) == expected
+
+    asyncio.run(scenario())
+
+
+def test_live_does_not_count_a_session_saved_while_it_reads(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The count belongs to the returned rows, not to the moment before them."""
+
+    async def scenario() -> None:
+        for path in (lane.watched, lane.unwatched):
+            lane.append(path, "waiting", uuid=f"waiting-{path.stem}")
+            await _observe_coalesced(lane, path)
+        await lane.server._handle_daemon_pause({}, None)
+        read = lane.server._cohort_snapshot
+
+        async def save_one_then_read(*args: Any, **kwargs: Any) -> Any:
+            await lane.server._handle_daemon_resume({}, None)
+            await lane.server.index_session_now(lane.unwatched)
+            return await read(*args, **kwargs)
+
+        monkeypatch.setattr(lane.server, "_cohort_snapshot", save_one_then_read)
+        client = _RecordingClient()
+        answer = await lane.server._handle_live({"all": True}, client.as_connection())
+        behind = [row for row in answer["sessions"] if not row.freshness.current]
+        assert _waiting(client) == [len(behind)] == [1]
+
+    asyncio.run(scenario())

@@ -605,7 +605,9 @@ TEXT_ROWS = {
     "list": f"[{_FIXTURE_LOCAL_TS}] {{label}} (codex) unknown messages=0 tools=0",
     "search": "[{score:.2f}] {label} (codex)",
     "show": f"[{_FIXTURE_LOCAL_TS}] Session {{label}} (codex)",
-    "live": f"[{_FIXTURE_LOCAL_TS}] active {{label}} (codex) None turn=unknown lag=?",
+    "live": (
+        f"[{_FIXTURE_LOCAL_TS}] active {{label}} (codex) None turn=unknown lag=? (time unknown)"
+    ),
 }
 ORDINARY_TEXT = {
     "list": f"[{_FIXTURE_LOCAL_TS}] caller-item (codex) unknown messages=0 tools=0\n",
@@ -614,7 +616,9 @@ ORDINARY_TEXT = {
         f"[{_FIXTURE_LOCAL_TS}] Session caller-item (codex)\n"
         "Duration: 0s | Messages: 0 | Tools: 0\n\n"
     ),
-    "live": f"[{_FIXTURE_LOCAL_TS}] active caller-item (codex) None turn=unknown lag=?\n",
+    "live": (
+        f"[{_FIXTURE_LOCAL_TS}] active caller-item (codex) None turn=unknown lag=? (time unknown)\n"
+    ),
 }
 
 
