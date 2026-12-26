@@ -360,13 +360,20 @@ def test_coalescer_aligns_held_keys_downwards_when_one_non_immediate_is_due() ->
     now = [100.0]
     coalescer = Coalescer(clock=lambda: now[0])
     assert coalescer.mark("a", fingerprint=1)
+    now[0] = 100.5
+    assert coalescer.mark("quiet", fingerprint=1)
     now[0] = 102.0
     assert coalescer.mark("b", fingerprint=1)
     now[0] = 104.0
     assert coalescer.mark("a", fingerprint=2)
     assert coalescer.mark("b", fingerprint=2)
-    # Neither is due yet; both are held back.
+    # None is due yet; all three are held back.
+    assert set(coalescer.waiting()) == {"a", "b", "quiet"}
+
+    # A quiet-window expiration releases only the quiet session, not active ones.
+    now[0] = 105.5
     assert set(coalescer.waiting()) == {"a", "b"}
+    coalescer.consume("quiet")
 
     # An immediate mark (resumed first write) becomes due right away without
     # pulling non-immediate held sessions ahead of their deadline.
