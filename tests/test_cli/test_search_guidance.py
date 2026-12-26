@@ -234,7 +234,7 @@ def _record_rpc(monkeypatch, calls: list, *, results: list, status: dict) -> Non
 
     def call(method: str, params: object = None, **_kwargs: object) -> object:
         calls.append((method, params))
-        if method == "recall.search":
+        if method in ("recall.search", "recall.search_filtered"):
             return results
         if method == "recall.daemon_status":
             return status
@@ -438,9 +438,8 @@ def test_search_notes_recent_writes_and_keeps_its_guidance(
     assert ready.stdout == recent.stdout
     assert "keyword index is not ready" not in recent.stderr
     expected_note = (
-        "note: active sessions may be missing their latest messages; "
-        "recent writes are still being indexed. "
-        "Run the search again, or run `recall show SESSION --fresh` for one session.\n"
+        "note: active sessions have recent lines not searchable yet; "
+        "run the search again to include them.\n"
     )
     if not rows:
         # When recent writes may be missing and nothing was found, omit the generic zero-hit advice.
@@ -480,3 +479,98 @@ def test_search_unready_notice_keeps_pending_coverage_once(tmp_path, monkeypatch
     assert result.stderr.count("keyword index is not ready") == 1
     assert result.stderr.count("27362") == 1
     assert "Widen" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "scope_args",
+    [
+        ["--project", "solo"],
+        ["--source", "claude_code"],
+        ["--session", "sess-1"],
+    ],
+)
+def test_scoped_watch_search_omits_global_recent_writes_note(
+    tmp_path, monkeypatch, scope_args
+) -> None:
+    """In watch mode, a scoped search without flush_incomplete prints no global note."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(tmp_path / "data"))
+    _record_rpc(
+        monkeypatch,
+        [],
+        results=[{"score": 1.0, "lexical_match": True, "snippet": "hit"}],
+        status={
+            "reconciliation": {
+                "runtime_mode": "watch",
+                "keyword_search_ready": False,
+                "keyword_search_state": "recent_writes",
+            }
+        },
+    )
+    result = CliRunner().invoke(app, ["search", "needle", *scope_args, "--format", "text"])
+    assert result.exit_code == 0
+    assert result.stderr == ""
+
+
+def test_scoped_poll_search_explains_unknown_scope_and_skips_clean_source(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(tmp_path / "data"))
+    status = {
+        "reconciliation": {
+            "runtime_mode": "poll",
+            "keyword_search_ready": False,
+            "keyword_search_state": "recent_writes",
+            "coverage": [
+                {"source": "claude_code", "pending": 0},
+                {"source": "codex", "pending": 3},
+            ],
+        }
+    }
+    _record_rpc(
+        monkeypatch,
+        [],
+        results=[{"score": 1.0, "lexical_match": True, "snippet": "ok"}],
+        status=status,
+    )
+
+    clean_src = CliRunner().invoke(
+        app, ["search", "needle", "--source", "claude_code", "--format", "text"]
+    )
+    assert clean_src.exit_code == 0
+    assert clean_src.stderr == ""
+
+    dirty_src = CliRunner().invoke(
+        app, ["search", "needle", "--source", "codex", "--format", "text"]
+    )
+    assert dirty_src.exit_code == 0
+    assert (
+        dirty_src.stderr == "note: codex sessions have recent lines not searchable yet; "
+        "run the search again to include them.\n"
+    )
+
+    proj = CliRunner().invoke(app, ["search", "needle", "--project", "solo", "--format", "text"])
+    assert proj.exit_code == 0
+    assert (
+        proj.stderr == "note: active sessions have recent lines not searchable yet "
+        "(whether project solo is affected is not known); run the search again to include them.\n"
+    )
+
+
+def test_vector_mode_reports_embeddings_disabled_immediately(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("RECALL_DATA_DIR", str(tmp_path / "data"))
+    _record_rpc(
+        monkeypatch,
+        [],
+        results=[],
+        status={"embed_phase_enabled": False, "embed_model_loaded": False},
+    )
+    result = CliRunner().invoke(app, ["search", "harbor", "--mode", "vector", "--format", "text"])
+    assert result.exit_code == 0
+    assert "No results." in result.stdout
+    assert result.stderr == (
+        "note: meaning-based search (--mode vector) is off because embeddings are disabled "
+        "and no vectors are stored; try --mode keyword.\n"
+    )

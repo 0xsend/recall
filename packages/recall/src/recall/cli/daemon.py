@@ -2112,9 +2112,12 @@ def _print_status_summary_text(s: dict[str, Any], *, limit: int, cursor: str | N
     pending = reconciliation.get("pending")
     paused = " paused=true" if reconciliation.get("paused") is True else ""
     if isinstance(pending, int):
+        coalesced_text = _coalesced_text(
+            reconciliation.get("coalesced_pending"), debounce=s.get("debounce")
+        )
         typer.echo(
             f"  reconciliation: pending={pending}"
-            f"{_coalesced_text(reconciliation.get('coalesced_pending'))} "
+            f"{coalesced_text} "
             f"{_noticed_text(reconciliation.get('noticed_pending'))}"
             f"catalog_scan_complete={_status_bool(reconciliation.get('catalog_scan_complete'))} "
             f"{_keyword_search_reconciliation_text(reconciliation)}"
@@ -2242,10 +2245,17 @@ def _readiness_text(reconciliation: dict[str, Any]) -> str:
     )
 
 
-def _coalesced_text(coalesced: object) -> str:
-    """Portion of `pending` currently held in the commit coalescer."""
+def _coalesced_text(coalesced: object, *, debounce: object = None) -> str:
+    """Portion of `pending` waiting in the batch window before commit."""
     if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > 0:
-        return f" ({coalesced} coalesced)"
+        from recall.services.reconciler import COALESCE_SECONDS
+
+        if isinstance(debounce, (int, float)) and not isinstance(debounce, bool) and debounce > 0:
+            max_wait = max(1, round(min(COALESCE_SECONDS, 2.0 * float(debounce))))
+        else:
+            max_wait = int(COALESCE_SECONDS)
+        noun = "session" if coalesced == 1 else "sessions"
+        return f" ({coalesced} {noun} waiting up to {max_wait}s to save)"
     return ""
 
 

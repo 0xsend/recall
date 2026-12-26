@@ -3136,6 +3136,7 @@ class RpcServer:
         from recall.services.search import (
             DAEMON_KEYWORD_ACCESS,
             KeywordIndexLockedError,
+            has_embeddings_on,
             resolve_search_mode_on,
             search_on,
         )
@@ -3166,6 +3167,18 @@ class RpcServer:
             if tool
             else await self._run_readonly_on(lambda lease: resolve_search_mode_on(lease, mode))
         )
+        # When embedding is disabled and no stored vectors exist, avoid loading
+        # an embedding model from disk or the network just to query empty tables.
+        # If stored vectors already exist, keep searching them.
+        if not self._config.daemon.embed and effective_mode in (
+            SearchMode.VECTOR,
+            SearchMode.HYBRID,
+        ):
+            has_vectors = await self._run_readonly_on(has_embeddings_on)
+            if not has_vectors:
+                if effective_mode is SearchMode.VECTOR:
+                    return []
+                effective_mode = SearchMode.KEYWORD
         timing = search_request.get() or SearchRequest(None, _READ_REQUEST_TIMEOUT)
         query_embedding = None
         if effective_mode in (SearchMode.VECTOR, SearchMode.HYBRID):
@@ -3294,25 +3307,41 @@ class RpcServer:
 
         if self._has_pending_writes():
             flush_paths: list[SourcePath] | None = None
+            unknown_scope_paths: list[SourcePath] | None = None
+            session_unknown = False
             if session:
                 from recall.services.sessions import resolve_session_header_on
 
-                with suppress(ValueError):
+                try:
                     header = await self._run_readonly_on(
                         lambda lease: resolve_session_header_on(lease, session)
                     )
                     flush_paths = [SourcePath(header.source, header.source_path)]
+                except ValueError:
+                    session_unknown = True
             elif filters.project is not None:
-                flush_paths = await self._resolve_project_coalesced_paths(
+                matched_paths, unknown_paths = await self._resolve_project_coalesced_scope(
                     filters.project,
                     source=source.value if source is not None else None,
                 )
+                flush_paths = matched_paths + unknown_paths
+                unknown_scope_paths = unknown_paths
             waiting_after_flush = await self._flush_coalesced(
                 paths=flush_paths,
                 source=source.value if source is not None and flush_paths is None else None,
                 timeout=_COALESCE_READER_FLUSH_SECONDS,
             )
-            await self._notify_flush_incomplete(client, waiting_after_flush)
+            unknown_waiting = 0
+            if waiting_after_flush > 0:
+                if session_unknown:
+                    unknown_waiting = waiting_after_flush
+                elif unknown_scope_paths:
+                    unknown_waiting = self._pending_writes_waiting_count(paths=unknown_scope_paths)
+            await self._notify_flush_incomplete(
+                client,
+                waiting_after_flush,
+                unknown_scope_sessions=unknown_waiting,
+            )
 
         read_started_at = time.monotonic()
         try:
@@ -4939,19 +4968,20 @@ class RpcServer:
             return sum(1 for sp in waiting if sp.source == source)
         return len(waiting)
 
-    async def _resolve_project_coalesced_paths(
+    async def _resolve_project_coalesced_scope(
         self,
         project: str,
         *,
         source: str | None = None,
-    ) -> list[SourcePath]:
+    ) -> tuple[list[SourcePath], list[SourcePath]]:
+        """Split pending paths into (matched_for_project, unindexed_unknown_project)."""
         being_saved, to_flush = self._collect_pending_write_stages(source=source)
         candidates = list(dict.fromkeys((*being_saved, *to_flush)))
         if not candidates:
-            return []
+            return [], []
         candidate_paths = tuple(dict.fromkeys(sp.path for sp in candidates))
 
-        def _query(lease: DbLease) -> list[SourcePath]:
+        def _query(lease: DbLease) -> tuple[list[SourcePath], list[SourcePath]]:
             from recall.db.queries import path_set_relation
             from recall.services.search import _project_match_sql
 
@@ -4979,27 +5009,41 @@ class RpcServer:
                     matched.add(sp)
             # Project's own sessions first; brand-new unindexed sessions whose project is not yet
             # in the catalog follow; sessions known to belong to other projects stay untouched.
-            return [sp for sp in candidates if sp in matched] + [
-                sp for sp in candidates if sp not in known
-            ]
+            return (
+                [sp for sp in candidates if sp in matched],
+                [sp for sp in candidates if sp not in known],
+            )
 
         return await self._run_readonly_on(_query)
 
+    async def _resolve_project_coalesced_paths(
+        self,
+        project: str,
+        *,
+        source: str | None = None,
+    ) -> list[SourcePath]:
+        matched, unknown = await self._resolve_project_coalesced_scope(project, source=source)
+        return matched + unknown
+
     async def _notify_flush_incomplete(
-        self, client: ClientConnection | None, waiting_sessions: int
+        self,
+        client: ClientConnection | None,
+        waiting_sessions: int,
+        *,
+        unknown_scope_sessions: int = 0,
     ) -> None:
         if client is None or waiting_sessions <= 0:
             return
         window_seconds = max(1, round(self._commit_coalescer.max_seconds))
+        payload: dict[str, int] = {
+            "waiting_sessions": waiting_sessions,
+            "window_seconds": window_seconds,
+        }
+        if unknown_scope_sessions > 0:
+            payload["unknown_scope_sessions"] = min(unknown_scope_sessions, waiting_sessions)
         with suppress(TimeoutError):
             async with asyncio.timeout(0.05):
-                await client.send_notification(
-                    "flush_incomplete",
-                    {
-                        "waiting_sessions": waiting_sessions,
-                        "window_seconds": window_seconds,
-                    },
-                )
+                await client.send_notification("flush_incomplete", payload)
 
     async def _flush_coalesced(
         self,

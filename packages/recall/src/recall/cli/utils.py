@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -106,29 +106,127 @@ def stale_after_fresh_note(rows: list[dict[str, Any]]) -> str | None:
     return "note: " + " ".join([*sentences, parts[-1]])
 
 
+@dataclass(frozen=True)
+class FlushIncompleteNotice:
+    waiting_sessions: int
+    window_seconds: int
+    unknown_scope_sessions: int = 0
+
+
 def format_flush_incomplete_notice(
     waiting_sessions: int,
     *,
     window_seconds: int = 10,
     action: str = "search",
+    project: str | None = None,
+    source: str | None = None,
+    session: str | None = None,
+    unknown_scope_sessions: int = 0,
 ) -> str:
     """Format the plain-language notice when a bounded reader flush leaves sessions waiting."""
-    noun = "session has" if waiting_sessions == 1 else "sessions have"
+    unknown = min(max(0, unknown_scope_sessions), waiting_sessions)
     if action == "search":
-        effect = "not searchable yet; run the search again to include them."
-    else:
-        effect = f"not saved yet; run {action} again to include them."
+        if session is not None:
+            if unknown > 0:
+                noun = "session has" if waiting_sessions == 1 else "sessions have"
+                return (
+                    f"note: {waiting_sessions} {noun} recent lines (from the last "
+                    f"{window_seconds}s) not searchable yet (session {session} is not indexed "
+                    "yet, so it may be among them); run the search again to include them."
+                )
+            return (
+                f"note: session {session} has recent lines (from the last {window_seconds}s) "
+                f"not searchable yet; run the search again, or run `recall show {session} --fresh`."
+            )
+        if project is not None:
+            matched = waiting_sessions - unknown
+            if matched > 0 and unknown > 0:
+                m_noun = "session" if matched == 1 else "sessions"
+                u_noun = "new session" if unknown == 1 else "new sessions"
+                return (
+                    f"note: {matched} {m_noun} in project {project} and {unknown} {u_noun} "
+                    f"(project not yet known) have recent lines (from the last {window_seconds}s) "
+                    "not searchable yet; run the search again to include them."
+                )
+            if unknown > 0:
+                u_noun = "new session" if unknown == 1 else "new sessions"
+                verb = "has" if unknown == 1 else "have"
+                return (
+                    f"note: {unknown} {u_noun} (project not yet known) {verb} recent lines "
+                    f"(from the last {window_seconds}s) not searchable yet; "
+                    "run the search again to include them."
+                )
+            m_noun = "session" if waiting_sessions == 1 else "sessions"
+            verb = "has" if waiting_sessions == 1 else "have"
+            return (
+                f"note: {waiting_sessions} {m_noun} in project {project} {verb} recent lines "
+                f"(from the last {window_seconds}s) not searchable yet; "
+                "run the search again to include them."
+            )
+        if source is not None:
+            noun = "session has" if waiting_sessions == 1 else "sessions have"
+            return (
+                f"note: {waiting_sessions} {source} {noun} recent lines (from the last "
+                f"{window_seconds}s) not searchable yet; run the search again to include them."
+            )
+        noun = "session has" if waiting_sessions == 1 else "sessions have"
+        return (
+            f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
+            "not searchable yet; run the search again to include them."
+        )
+    if action == "show":
+        noun = "session has" if waiting_sessions == 1 else "sessions have"
+        return (
+            f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
+            "not saved yet; run `recall show --fresh` to catch up."
+        )
+    if action == "live":
+        return format_live_flush_incomplete_notice(
+            shown_lag=0,
+            waiting_sessions=waiting_sessions,
+            window_seconds=window_seconds,
+        )
+    noun = "session has" if waiting_sessions == 1 else "sessions have"
     return (
-        f"Warning: {waiting_sessions} {noun} lines from the last {window_seconds} seconds "
-        f"that are {effect}"
+        f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
+        f"not saved yet; run {action} again to include them."
+    )
+
+
+def format_live_flush_incomplete_notice(
+    *,
+    shown_lag: int,
+    waiting_sessions: int,
+    window_seconds: int = 10,
+) -> str:
+    """Format the `recall live` notice matching the lag rows shown on the page."""
+    outside = max(0, waiting_sessions - shown_lag)
+    if shown_lag > 0 and outside > 0:
+        noun = "session" if shown_lag == 1 else "sessions"
+        return (
+            f"note: {shown_lag} {noun} shown (and {outside} more outside this page) have recent "
+            f"lines (from the last {window_seconds}s) not saved yet; "
+            "run `recall live --fresh` to catch up."
+        )
+    if shown_lag > 0:
+        noun = "session shown has" if shown_lag == 1 else "sessions shown have"
+        return (
+            f"note: {shown_lag} {noun} recent lines (from the last {window_seconds}s) "
+            "not saved yet; run `recall live --fresh` to catch up."
+        )
+    noun = "session" if waiting_sessions == 1 else "sessions"
+    verb = "has" if waiting_sessions == 1 else "have"
+    return (
+        f"note: {waiting_sessions} {noun} outside this page {verb} recent lines "
+        f"(from the last {window_seconds}s) not saved yet; run `recall live --fresh` to catch up."
     )
 
 
 def parse_flush_incomplete_notice(
     method: str,
     payload: dict[str, Any],
-) -> tuple[int, int] | None:
-    """Validate a `flush_incomplete` notification; return `(waiting, window_seconds)` or None."""
+) -> FlushIncompleteNotice | None:
+    """Validate a `flush_incomplete` notification."""
     if method != "flush_incomplete":
         return None
     waiting = payload.get("waiting_sessions")
@@ -140,7 +238,17 @@ def parse_flush_incomplete_notice(
         if isinstance(window, (int, float)) and not isinstance(window, bool) and window > 0
         else 10
     )
-    return waiting, window_int
+    unknown_raw = payload.get("unknown_scope_sessions", 0)
+    unknown_int = (
+        min(unknown_raw, waiting)
+        if isinstance(unknown_raw, int) and not isinstance(unknown_raw, bool) and unknown_raw > 0
+        else 0
+    )
+    return FlushIncompleteNotice(
+        waiting_sessions=waiting,
+        window_seconds=window_int,
+        unknown_scope_sessions=unknown_int,
+    )
 
 
 def render_flush_incomplete_notice(
@@ -148,14 +256,24 @@ def render_flush_incomplete_notice(
     payload: dict[str, Any],
     *,
     action: str = "search",
+    project: str | None = None,
+    source: str | None = None,
+    session: str | None = None,
 ) -> None:
-    """Emit a bounded-flush warning on stderr for any output format."""
+    """Emit a bounded-flush note on stderr for any output format."""
     parsed = parse_flush_incomplete_notice(method, payload)
     if parsed is None:
         return
-    waiting, window_int = parsed
     typer.echo(
-        format_flush_incomplete_notice(waiting, window_seconds=window_int, action=action),
+        format_flush_incomplete_notice(
+            parsed.waiting_sessions,
+            window_seconds=parsed.window_seconds,
+            action=action,
+            project=project,
+            source=source,
+            session=session,
+            unknown_scope_sessions=parsed.unknown_scope_sessions,
+        ),
         err=True,
     )
     sys.stderr.flush()
