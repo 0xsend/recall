@@ -862,6 +862,8 @@ def select_raw_sources(
     conn: duckdb.DuckDBPyConnection,
     scheduler: FairScheduler,
     active_paths: set[str],
+    limit: int = 1,
+    max_bytes: int | None = None,
     requested_paths: tuple[SourcePath, ...] = (),
     active_since_ns: int | None = None,
     excluded_keys: tuple[str, ...] = (),
@@ -872,7 +874,8 @@ def select_raw_sources(
     selected = scheduler.select(
         catalog,
         active_paths,
-        limit=1,
+        limit=limit,
+        max_bytes=max_bytes,
         eligible_roots=eligible_roots,
         requested_paths=requested_paths,
         active_since_ns=active_since_ns,

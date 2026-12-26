@@ -187,6 +187,11 @@ _RAW_PREPARATION_BYTES = 512 * 1024 * 1024
 _RAW_ACTIVE_PROTECTED_BYTES = 128 * 1024 * 1024
 _RAW_MIN_RESERVATION_BYTES = 8 * 1024 * 1024
 _RAW_CAPTURE_MULTIPLIER = 4
+# Bounded batch for one raw scheduling turn: one catalog scan selects up to this
+# many due sources and source bytes; each source still prepares and commits in
+# its own transaction while releasing the writer and waking readers between them.
+_RAW_TURN_MAX_SOURCES = 32
+_RAW_TURN_MAX_BYTES = 256 * 1024 * 1024
 # How long a requested path waits on a scheduler that serves nobody at all
 # before the request gives up and says so. Reset by every served turn, so a
 # large backlog is patience rather than a stall.
@@ -1044,6 +1049,7 @@ class RpcServer:
         self._raw_slots = asyncio.Semaphore(2)
         self._raw_turn_lock = asyncio.Lock()
         self._raw_claims: dict[str, _RawReservation] = {}
+        self._raw_batch_claims: dict[str, SourcePath] = {}
         self._raw_reserved_bytes = 0
         self._raw_historical_reserved_bytes = 0
         self._raw_oversized_reserved_bytes = 0
@@ -4714,7 +4720,11 @@ class RpcServer:
                             )
                         self._finish_fresh_job(path, jobs[path], receipt)
                         pending.pop(path)
-                progressed = self._raw_turns_served != served or bool(self._raw_claims)
+                progressed = (
+                    self._raw_turns_served != served
+                    or bool(self._raw_claims)
+                    or bool(self._raw_batch_claims)
+                )
                 served = self._raw_turns_served
                 if progressed:
                     stall_deadline = loop.time() + _REQUESTED_SERVICE_STALL_SECONDS
@@ -4832,6 +4842,7 @@ class RpcServer:
             or self._flushing_coalesced
             or self._observed_pending_paths
             or self._raw_claims
+            or self._raw_batch_claims
         ):
             return True
         runtime = self._watch_runtime
@@ -4884,6 +4895,9 @@ class RpcServer:
         for reservation in self._raw_claims.values():
             if matches(reservation.path):
                 being_saved_set.add(reservation.path)
+        for sp in self._raw_batch_claims.values():
+            if matches(sp):
+                being_saved_set.add(sp)
 
         pending_latest: dict[SourcePath, float] = {}
 
@@ -5175,7 +5189,7 @@ class RpcServer:
                 eligible_roots = raw_eligible_roots(parsers)
                 requested = tuple(self._raw_requests) + tuple(self._fresh_jobs)
                 waiting = self._commit_coalescer.waiting(bypass=self._coalesce_bypass_keys())
-                claimed = tuple(self._raw_claims) + waiting
+                claimed = tuple(self._raw_claims) + tuple(self._raw_batch_claims) + waiting
                 claimed_set = frozenset(claimed)
 
                 token_before = self._database.snapshot_token()
@@ -5204,6 +5218,8 @@ class RpcServer:
                         conn=conn,
                         scheduler=self._raw_scheduler,
                         active_paths=active,
+                        limit=_RAW_TURN_MAX_SOURCES,
+                        max_bytes=_RAW_TURN_MAX_BYTES,
                         active_since_ns=int(
                             (time.time() - config.daemon.live_idle_threshold) * 1e9
                         ),
@@ -5241,55 +5257,140 @@ class RpcServer:
                             )
                     return False
                 self._empty_raw_schedule = None
-                assert len(selected) == 1
-                item = selected[0].source
-                key = source_key(item.source, item.source_path)
-                assert key not in self._raw_claims and len(self._raw_claims) < 2
+                queue: deque[ScheduledSource] = deque(selected)
                 wake_after_turn = self._raw_scheduler.last_has_more_due or bool(self._raw_claims)
-                self._coalesce_consume(key)
-                self._raw_claims[key] = self._reserve_raw_preparation(
-                    item, historical=not selected[0].is_active
+                current_scheduled = queue.popleft()
+                current_item = current_scheduled.source
+                current_key: str | None = source_key(current_item.source, current_item.source_path)
+                assert (
+                    current_key not in self._raw_claims
+                    and current_key not in self._raw_batch_claims
                 )
-                request = self._raw_requests.get(SourcePath(item.source, item.source_path))
-                if request is not None:
-                    if request.config is not None:
-                        config = request.config
-                    parsers[item.source] = request.parser
+                assert len(self._raw_claims) < 2
+                self._coalesce_consume(current_key)
+                self._raw_claims[current_key] = self._reserve_raw_preparation(
+                    current_item, historical=not current_scheduled.is_active
+                )
+                for queued in queue:
+                    q_key = source_key(queued.source.source, queued.source.source_path)
+                    assert q_key not in self._raw_claims and q_key not in self._raw_batch_claims
+                    self._coalesce_consume(q_key)
+                    self._raw_batch_claims[q_key] = SourcePath(
+                        queued.source.source, queued.source.source_path
+                    )
             try:
-                prepared = await self._await_shared_conn_work(
-                    self._jobs.start(
-                        JobLane.WRITER,
-                        "prepare_raw_sources",
-                        bind(
-                            prepare_raw_sources_on,
-                            (item,),
-                            parsers,
-                            full=request is not None and request.full,
-                            observer=self._jobs,
+                while True:
+                    assert current_key is not None
+                    item = current_scheduled.source
+                    item_path = SourcePath(item.source, item.source_path)
+                    request = self._raw_requests.get(item_path)
+                    item_config = (
+                        request.config
+                        if request is not None and request.config is not None
+                        else config
+                    )
+                    item_parsers = (
+                        {**parsers, item.source: request.parser} if request is not None else parsers
+                    )
+                    prepared = await self._await_shared_conn_work(
+                        self._jobs.start(
+                            JobLane.WRITER,
+                            "prepare_raw_sources",
+                            bind(
+                                prepare_raw_sources_on,
+                                (item,),
+                                item_parsers,
+                                full=request is not None and request.full,
+                                observer=self._jobs,
+                            ),
                         ),
-                    ),
-                    "raw preparation",
-                )
-                scope = RunScope()
-                worker = self._jobs.spawn(
-                    "raw commit",
-                    lambda: self._writer_call(
-                        lambda: (
-                            self._commit_raw_sources(prepared, config, request, scope=scope)
-                            if epoch == self._database_epoch
-                            else RawCommitResult()
-                        ),
-                        "raw commit",
-                    ),
-                )
-                result = await self._await_run_completion(worker, scope, "raw commit")
-                if epoch == self._database_epoch:
-                    for receipt in result.receipts:
-                        window = self._fresh_receipts.get(receipt.path)
-                        if window is not None and window.database_epoch == epoch:
-                            window.record(receipt)
-                    await self._publish_session_indexed(item.source_path, source=item.source)
-                self._note_raw_turn_served()
+                        "raw preparation",
+                    )
+                    scope = RunScope()
+
+                    def _commit_one(
+                        prepared=prepared,
+                        item_config=item_config,
+                        request=request,
+                        scope=scope,
+                    ):
+                        return self._writer_call(
+                            lambda: (
+                                self._commit_raw_sources(
+                                    prepared, item_config, request, scope=scope
+                                )
+                                if epoch == self._database_epoch
+                                else RawCommitResult()
+                            ),
+                            "raw commit",
+                        )
+
+                    worker = self._jobs.spawn("raw commit", _commit_one)
+                    result = await self._await_run_completion(worker, scope, "raw commit")
+                    if epoch == self._database_epoch:
+                        for receipt in result.receipts:
+                            window = self._fresh_receipts.get(receipt.path)
+                            if window is not None and window.database_epoch == epoch:
+                                window.record(receipt)
+                        await self._publish_session_indexed(item.source_path, source=item.source)
+                    self._note_raw_turn_served()
+
+                    async with self._raw_turn_lock:
+                        reservation = self._raw_claims.pop(current_key)
+                        self._release_raw_preparation(reservation)
+                        current_key = None
+                        if not queue:
+                            break
+                        config = self._load_runtime_config()
+                        if (
+                            is_paused(config)
+                            or (not allow_during_shutdown and self._shutdown_event.is_set())
+                            or epoch != self._database_epoch
+                        ):
+                            wake_after_turn = True
+                            break
+                        queued_paths = {
+                            SourcePath(entry.source.source, entry.source.source_path)
+                            for entry in queue
+                        }
+                        if (
+                            self._fresh_jobs
+                            and self._raw_slots.locked()
+                            and any(path not in queued_paths for path in self._fresh_jobs)
+                        ):
+                            wake_after_turn = True
+                            break
+                        # Promote any session a waiting reader asked for to run next.
+                        urgent = set(self._fresh_jobs) | set(self._raw_requests)
+                        if urgent:
+                            for idx, entry in enumerate(queue):
+                                entry_path = SourcePath(
+                                    entry.source.source, entry.source.source_path
+                                )
+                                if entry_path in urgent:
+                                    if idx > 0:
+                                        del queue[idx]
+                                        queue.appendleft(entry)
+                                    break
+                        next_scheduled = queue[0]
+                        if not self._raw_candidate_admitted(
+                            next_scheduled.source,
+                            is_active=next_scheduled.is_active,
+                        ).admitted:
+                            wake_after_turn = True
+                            break
+                        current_scheduled = queue.popleft()
+                        current_key = source_key(
+                            current_scheduled.source.source,
+                            current_scheduled.source.source_path,
+                        )
+                        self._raw_batch_claims.pop(current_key, None)
+                        self._coalesce_consume(current_key)
+                        assert current_key not in self._raw_claims and len(self._raw_claims) < 2
+                        self._raw_claims[current_key] = self._reserve_raw_preparation(
+                            current_scheduled.source,
+                            historical=not current_scheduled.is_active,
+                        )
                 return True
             except BaseException:
                 wake_after_turn = True
@@ -5297,9 +5398,21 @@ class RpcServer:
             finally:
                 # Executor cancellation is drained before this point, so the
                 # reservation includes prepared-but-uncommitted payloads too.
-                reservation = self._raw_claims.pop(key)
-                self._release_raw_preparation(reservation)
-                if wake_after_turn or self._raw_claims or self._fresh_jobs:
+                if current_key is not None:
+                    reservation = self._raw_claims.pop(current_key)
+                    self._release_raw_preparation(reservation)
+                if queue:
+                    for queued in queue:
+                        self._raw_batch_claims.pop(
+                            source_key(queued.source.source, queued.source.source_path), None
+                        )
+                    wake_after_turn = True
+                if (
+                    wake_after_turn
+                    or self._raw_claims
+                    or self._raw_batch_claims
+                    or self._fresh_jobs
+                ):
                     self._raw_wakeup.set()
 
     async def _refresh_now(self, paths: Sequence[SourcePath], *, timeout: float) -> FreshReadResult:

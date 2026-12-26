@@ -356,6 +356,79 @@ def test_coalescer_fingerprint_bypass_and_flush() -> None:
     assert coalescer.next_ready_at() is None
 
 
+def test_coalescer_aligns_held_keys_downwards_when_one_non_immediate_is_due() -> None:
+    now = [100.0]
+    coalescer = Coalescer(clock=lambda: now[0])
+    assert coalescer.mark("a", fingerprint=1)
+    now[0] = 102.0
+    assert coalescer.mark("b", fingerprint=1)
+    now[0] = 104.0
+    assert coalescer.mark("a", fingerprint=2)
+    assert coalescer.mark("b", fingerprint=2)
+    # Neither is due yet; both are held back.
+    assert set(coalescer.waiting()) == {"a", "b"}
+
+    # An immediate mark (resumed first write) becomes due right away without
+    # pulling non-immediate held sessions ahead of their deadline.
+    now[0] = 106.0
+    assert coalescer.mark("resumed", fingerprint=1, immediate=True)
+    assert set(coalescer.waiting()) == {"a", "b"}
+    assert coalescer.next_ready_at() == 106.0
+    coalescer.consume("resumed")
+
+    # Add a freshly marked session "c" at t=108; keep "b" active so its own
+    # deadline is 112.0. When "a" hits its 10 s max deadline at t=110.0, "b"
+    # (aged 8 s >= 7 s) aligns downwards with "a", while "c" (aged 2 s) stays held.
+    now[0] = 108.0
+    assert coalescer.mark("a", fingerprint=3)
+    assert coalescer.mark("b", fingerprint=3)
+    assert coalescer.mark("c", fingerprint=1)
+    now[0] = 110.0
+    assert coalescer.waiting() == ("c",)
+
+
+def test_fair_scheduler_respects_max_bytes_without_advancing_unserved_slot(
+    tmp_path: Path,
+) -> None:
+    import duckdb
+    from recall.db.schema import ensure_schema
+    from recall.db.source_files import SourceCatalog, SourceSignature, source_key
+    from recall.services.reconciler import FairScheduler
+
+    conn = duckdb.connect(":memory:")
+    ensure_schema(conn, embed_dim=8)
+    catalog = SourceCatalog(conn, clock=lambda: 100.0)
+    root = str(tmp_path)
+    for idx, size in enumerate((100, 100, 200)):
+        catalog.observe(
+            "claude_code",
+            root,
+            f"{root}/s{idx}.jsonl",
+            SourceSignature(1, idx + 1, 100, 100 - idx, size),
+        )
+    scheduler = FairScheduler(clock=lambda: 100.0)
+
+    # First two sources fit inside 250 bytes; the third (200 bytes) waits for the next turn.
+    first = scheduler.select(catalog, set(), limit=10, max_bytes=250)
+    assert len(first) == 2
+    assert scheduler.last_has_more_due is True
+
+    # An oversized single source is still admitted when selected is empty.
+    second = scheduler.select(
+        catalog,
+        set(),
+        limit=10,
+        max_bytes=50,
+        excluded_keys=tuple(
+            source_key(item.source.source, item.source.source_path) for item in first
+        ),
+    )
+    assert len(second) == 1
+    assert second[0].source.signature is not None
+    assert second[0].source.signature.size == 200
+    conn.close()
+
+
 @pytest.mark.parametrize("compressed_present", [False, True])
 def test_inventory_selects_compressed_sibling_of_dangling_plain_alias(
     tmp_path: Path, compressed_present: bool

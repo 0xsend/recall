@@ -511,6 +511,7 @@ class FairScheduler:
         active_paths: set[str],
         *,
         limit: int = READY_LIMIT,
+        max_bytes: int | None = None,
         eligible_roots: tuple[tuple[str, str], ...] | None = None,
         requested_paths: tuple[SourcePath, ...] = (),
         active_since_ns: int | None = None,
@@ -519,6 +520,8 @@ class FairScheduler:
     ) -> list[ScheduledSource]:
         if not 1 <= limit <= READY_LIMIT:
             raise ValueError(f"limit must be between 1 and {READY_LIMIT}")
+        if max_bytes is not None and max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
         if type(catalog).priority_pending is not SourceCatalog.priority_pending:
             active, recent, oldest = catalog.priority_pending(
                 active_paths,
@@ -545,10 +548,12 @@ class FairScheduler:
         all_due_keys = {item.key for item in (*active, *recent, *oldest)}
         reserved_oldest = oldest[0].key if oldest and not oldest[0].is_active else None
         selected: list[ScheduledSource] = []
+        selected_bytes = 0
         used: set[str] = set()
         refused: dict[str, RefusedSource] = {}
         claims: dict[str, SourceFile | None] = {}
         sequence = self._sequence
+        budget_reached = False
         for _ in range(limit):
             lane = self._LANES[sequence % len(self._LANES)]
             candidates = active if lane == "active" else recent if lane == "recent" else oldest
@@ -571,6 +576,14 @@ class FairScheduler:
                 if claimed is None:
                     used.add(key)
                     continue
+                candidate_bytes = claimed.signature.size if claimed.signature is not None else 0
+                if (
+                    max_bytes is not None
+                    and selected
+                    and selected_bytes + candidate_bytes > max_bytes
+                ):
+                    budget_reached = True
+                    break
                 scheduled = ScheduledSource(claimed, lane, is_active=candidate.is_active)
                 refusal = refused.get(key)
                 if refusal is None and can_admit is not None:
@@ -585,12 +598,15 @@ class FairScheduler:
                     continue
                 used.add(key)
                 selected.append(scheduled)
+                selected_bytes += candidate_bytes
                 # Other lanes may borrow a refused slot, but cannot consume its
                 # service obligation. Retry it first once capacity returns.
                 if not slot_refused:
                     sequence += 1
                 break
             else:
+                break
+            if budget_reached:
                 break
         self._sequence = sequence
         self.last_has_more_due = bool(all_due_keys - used) or bool(refused)
@@ -726,12 +742,27 @@ class Coalescer:
         return due is None or self._clock() >= due
 
     def waiting(self, *, bypass: Collection[str] = ()) -> tuple[str, ...]:
-        """Keys currently held back by their quiet/max window."""
+        """Keys currently held back by their quiet/max window.
+
+        Once any non-immediate held key reaches its deadline, other held keys
+        that have already waited at least 70% of `max_seconds` align downwards
+        to become due in the same turn (no key waits longer than quiet_seconds
+        or max_seconds, while newly marked sessions are not flushed prematurely).
+        Immediate marks do not pull held keys.
+        """
         now = self._clock()
+        align_age = self._max_seconds * 0.7
+        has_due_non_immediate = any(
+            not mark.immediate and now >= self._deadline(mark)
+            for key, mark in self._marks.items()
+            if key not in bypass
+        )
         return tuple(
             key
             for key, mark in self._marks.items()
-            if key not in bypass and now < self._deadline(mark)
+            if key not in bypass
+            and now < self._deadline(mark)
+            and not (has_due_non_immediate and not mark.immediate and now - mark.first >= align_age)
         )
 
     def next_ready_at(self, *, bypass: Collection[str] = ()) -> float | None:
