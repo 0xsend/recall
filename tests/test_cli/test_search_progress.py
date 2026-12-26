@@ -289,3 +289,54 @@ def test_scoped_search_flush_incomplete_names_scope_and_unknown_sessions(monkeyp
         "(session s1 is not indexed yet, so it may be among them); "
         "run the search again to include them.\n"
     )
+
+
+def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch) -> None:
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+
+    def run(args: list[str], payload: dict[str, int | bool]) -> str:
+        def call(_method, _params, *, on_notification):
+            on_notification("flush_incomplete", payload)
+            return []
+
+        monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+        res = CliRunner().invoke(app, ["search", "needle", *args, "--format", "text"])
+        assert res.exit_code == 0
+        return res.stderr
+
+    assert (
+        run(
+            ["--project", "alpha"],
+            {"waiting_sessions": 0, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: some waiting sessions were not checked "
+        "(whether project alpha is among them is not known); "
+        "run the search again to include them.\n"
+    )
+    assert (
+        run(
+            ["--source", "codex"],
+            {"waiting_sessions": 0, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: some waiting sessions were not checked "
+        "(whether codex sessions are among them is not known); "
+        "run the search again to include them.\n"
+    )
+    assert (
+        run(
+            ["--session", "s1"],
+            {"waiting_sessions": 0, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: some waiting sessions were not checked "
+        "(whether session s1 is among them is not known); "
+        "run the search again, or run `recall show s1 --fresh`.\n"
+    )
+    assert (
+        run(
+            ["--project", "alpha"],
+            {"waiting_sessions": 1, "window_seconds": 10, "uninspected_waiting": True},
+        )
+        == "note: 1 session in project alpha has recent lines (from the last 10s) "
+        "not searchable yet, and other waiting sessions were not checked; "
+        "run the search again to include them.\n"
+    )

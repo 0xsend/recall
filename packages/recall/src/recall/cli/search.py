@@ -290,10 +290,22 @@ def _scoped_recent_writes_note(
             "note: active sessions have recent lines not searchable yet; "
             "run the search again to include them."
         )
-    # In watch mode, the daemon's pre-read flush already resolved and flushed
-    # all in-scope live writes (and any unindexed sessions whose scope could not
-    # be known). Absence of `flush_incomplete` means this scope had nothing waiting.
+    # In watch mode, the daemon's pre-read flush inspects every waiting session
+    # (or emits `flush_incomplete` with `uninspected_waiting` when any waiting
+    # list was cut or a new directory is unwalked). Absence of `flush_incomplete`
+    # means this scope had nothing waiting — unless per-source coverage still
+    # reports pending rows for a requested `--source`.
     if isinstance(reconciliation, Mapping) and reconciliation.get("runtime_mode") == "watch":
+        if (
+            source is not None
+            and project is None
+            and session is None
+            and _source_has_pending_coverage(reconciliation, source) is True
+        ):
+            return (
+                f"note: {source} sessions have recent lines not searchable yet; "
+                "run the search again to include them."
+            )
         return None
     if session is not None:
         return (

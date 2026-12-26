@@ -111,6 +111,7 @@ class FlushIncompleteNotice:
     waiting_sessions: int
     window_seconds: int
     unknown_scope_sessions: int = 0
+    uninspected_waiting: bool = False
 
 
 def format_flush_incomplete_notice(
@@ -122,57 +123,84 @@ def format_flush_incomplete_notice(
     source: str | None = None,
     session: str | None = None,
     unknown_scope_sessions: int = 0,
+    uninspected_waiting: bool = False,
 ) -> str:
     """Format the plain-language notice when a bounded reader flush leaves sessions waiting."""
-    unknown = min(max(0, unknown_scope_sessions), waiting_sessions)
+    waiting = max(0, waiting_sessions)
+    unknown = min(max(0, unknown_scope_sessions), waiting)
     if action == "search":
+        if uninspected_waiting and waiting == 0:
+            if session is not None:
+                return (
+                    "note: some waiting sessions were not checked "
+                    f"(whether session {session} is among them is not known); "
+                    f"run the search again, or run `recall show {session} --fresh`."
+                )
+            if project is not None:
+                return (
+                    "note: some waiting sessions were not checked "
+                    f"(whether project {project} is among them is not known); "
+                    "run the search again to include them."
+                )
+            if source is not None:
+                return (
+                    "note: some waiting sessions were not checked "
+                    f"(whether {source} sessions are among them is not known); "
+                    "run the search again to include them."
+                )
+            return (
+                "note: some waiting sessions were not checked and may have recent lines "
+                "not searchable yet; run the search again to include them."
+            )
+        extra = ", and other waiting sessions were not checked" if uninspected_waiting else ""
         if session is not None:
             if unknown > 0:
-                noun = "session has" if waiting_sessions == 1 else "sessions have"
+                noun = "session has" if waiting == 1 else "sessions have"
                 return (
-                    f"note: {waiting_sessions} {noun} recent lines (from the last "
-                    f"{window_seconds}s) not searchable yet (session {session} is not indexed "
-                    "yet, so it may be among them); run the search again to include them."
+                    f"note: {waiting} {noun} recent lines (from the last "
+                    f"{window_seconds}s) not searchable yet{extra} (session {session} is not "
+                    "indexed yet, so it may be among them); run the search again to include them."
                 )
             return (
                 f"note: session {session} has recent lines (from the last {window_seconds}s) "
                 f"not searchable yet; run the search again, or run `recall show {session} --fresh`."
             )
         if project is not None:
-            matched = waiting_sessions - unknown
+            matched = waiting - unknown
             if matched > 0 and unknown > 0:
                 m_noun = "session" if matched == 1 else "sessions"
                 u_noun = "new session" if unknown == 1 else "new sessions"
                 return (
                     f"note: {matched} {m_noun} in project {project} and {unknown} {u_noun} "
                     f"(project not yet known) have recent lines (from the last {window_seconds}s) "
-                    "not searchable yet; run the search again to include them."
+                    f"not searchable yet{extra}; run the search again to include them."
                 )
             if unknown > 0:
                 u_noun = "new session" if unknown == 1 else "new sessions"
                 verb = "has" if unknown == 1 else "have"
                 return (
                     f"note: {unknown} {u_noun} (project not yet known) {verb} recent lines "
-                    f"(from the last {window_seconds}s) not searchable yet; "
+                    f"(from the last {window_seconds}s) not searchable yet{extra}; "
                     "run the search again to include them."
                 )
-            m_noun = "session" if waiting_sessions == 1 else "sessions"
-            verb = "has" if waiting_sessions == 1 else "have"
+            m_noun = "session" if waiting == 1 else "sessions"
+            verb = "has" if waiting == 1 else "have"
             return (
-                f"note: {waiting_sessions} {m_noun} in project {project} {verb} recent lines "
-                f"(from the last {window_seconds}s) not searchable yet; "
+                f"note: {waiting} {m_noun} in project {project} {verb} recent lines "
+                f"(from the last {window_seconds}s) not searchable yet{extra}; "
                 "run the search again to include them."
             )
         if source is not None:
-            noun = "session has" if waiting_sessions == 1 else "sessions have"
+            noun = "session has" if waiting == 1 else "sessions have"
             return (
-                f"note: {waiting_sessions} {source} {noun} recent lines (from the last "
-                f"{window_seconds}s) not searchable yet; run the search again to include them."
+                f"note: {waiting} {source} {noun} recent lines (from the last "
+                f"{window_seconds}s) not searchable yet{extra}; "
+                "run the search again to include them."
             )
-        noun = "session has" if waiting_sessions == 1 else "sessions have"
+        noun = "session has" if waiting == 1 else "sessions have"
         return (
-            f"note: {waiting_sessions} {noun} recent lines (from the last {window_seconds}s) "
-            "not searchable yet; run the search again to include them."
+            f"note: {waiting} {noun} recent lines (from the last {window_seconds}s) "
+            f"not searchable yet{extra}; run the search again to include them."
         )
     if action == "show":
         noun = "session has" if waiting_sessions == 1 else "sessions have"
@@ -229,8 +257,11 @@ def parse_flush_incomplete_notice(
     """Validate a `flush_incomplete` notification."""
     if method != "flush_incomplete":
         return None
+    uninspected = payload.get("uninspected_waiting") is True
     waiting = payload.get("waiting_sessions")
-    if not isinstance(waiting, int) or isinstance(waiting, bool) or waiting <= 0:
+    if not isinstance(waiting, int) or isinstance(waiting, bool) or waiting < 0:
+        return None
+    if waiting == 0 and not uninspected:
         return None
     window = payload.get("window_seconds", 10)
     window_int = (
@@ -248,6 +279,7 @@ def parse_flush_incomplete_notice(
         waiting_sessions=waiting,
         window_seconds=window_int,
         unknown_scope_sessions=unknown_int,
+        uninspected_waiting=uninspected,
     )
 
 
@@ -273,6 +305,7 @@ def render_flush_incomplete_notice(
             source=source,
             session=session,
             unknown_scope_sessions=parsed.unknown_scope_sessions,
+            uninspected_waiting=parsed.uninspected_waiting,
         ),
         err=True,
     )
