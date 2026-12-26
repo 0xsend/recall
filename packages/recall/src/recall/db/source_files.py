@@ -962,16 +962,18 @@ class SourceCatalog:
         """Own one transaction so the returned generation belongs to this scan."""
         self._conn.execute("BEGIN")
         try:
-            row = self._conn.execute(
+            # Avoid UPDATE ... RETURNING: DuckDB 1.5.5 turns RETURNING updates into
+            # delete+insert, replacing rowid and accumulating dead rows.
+            updated = execute_count(
+                self._conn,
                 """UPDATE reconciliation_roots
                    SET scan_started_at = ?,
                        scan_complete = FALSE,
                        scan_generation = scan_generation + 1
-                   WHERE source = ? AND root_path = ?
-                   RETURNING scan_generation""",
+                   WHERE source = ? AND root_path = ?""",
                 [started_at, source, root_path],
-            ).fetchone()
-            if row is None:
+            )
+            if updated == 0:
                 self._conn.execute(
                     """INSERT INTO reconciliation_roots (
                            source, root_path, scan_started_at, scan_complete, scan_generation)
@@ -982,11 +984,11 @@ class SourceCatalog:
                            scan_generation = reconciliation_roots.scan_generation + 1""",
                     [source, root_path, started_at],
                 )
-                row = self._conn.execute(
-                    "SELECT scan_generation FROM reconciliation_roots "
-                    "WHERE source = ? AND root_path = ?",
-                    [source, root_path],
-                ).fetchone()
+            row = self._conn.execute(
+                "SELECT scan_generation FROM reconciliation_roots "
+                "WHERE source = ? AND root_path = ?",
+                [source, root_path],
+            ).fetchone()
             assert row is not None
             generation = cast(int, row[0])
             self._conn.execute("COMMIT")

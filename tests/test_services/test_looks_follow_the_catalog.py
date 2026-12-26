@@ -264,7 +264,14 @@ class Host:
                 self.server._config, look, {}, interval=30, reported=True
             )
         present = {path: row.facts for path, row in (await self.rows()).items() if self.owns(row)}
-        assert present == self.on_disk(), self.history
+        on_disk = self.on_disk()
+        if any(p.is_symlink() and not p.exists() for p in self.root.rglob("*")):
+            # REQ-RECON-031: a dangling link makes discovery incomplete, so absence
+            # cannot be finalized; every file still on disk must still be admitted.
+            for path, facts in on_disk.items():
+                assert present.get(path) == facts, (path, self.history)
+        else:
+            assert present == on_disk, self.history
         found = (await self.server._look(self.server._config, files=True)).sources[SOURCE]
         if not any(p.is_symlink() for p in self.root.rglob("*")):
             assert isinstance(found, Explained), (found, self.history)
