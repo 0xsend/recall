@@ -655,8 +655,7 @@ def test_zero_item_rpc_payload_does_not_hide_a_failed_capture(
 
     def unavailable(scope, directory, owner):
         if directory == tmp_path / "sessions":
-            scope.fail(owner, PermissionError("selected root unavailable"))
-            return None
+            raise PermissionError("selected root unavailable")
         return entries(scope, directory, owner)
 
     def usage_unavailable(*args, **kwargs):
