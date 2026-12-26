@@ -257,6 +257,9 @@ class DaemonSchedulerStatus:
     # expiry). Never updated by live `recall.check_indexes`; reset to None on
     # any mid-run disk-full error so advisories reflect startup accurately.
     index_verification_probe_reason: str | None = None
+    # Durable phase of the `daemon_index_repair` singleton (`idle`, `required`,
+    # `running`, `verified`, `refused`), or None when unread.
+    index_repair_phase: str | None = None
     # Message left by a refused start (`<data_dir>/daemon-refused`); while it
     # exists the scheduler will not relaunch the daemon, so the status the
     # operator can still run must say why (REQ-RESIL-024).

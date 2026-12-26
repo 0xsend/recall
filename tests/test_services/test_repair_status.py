@@ -840,3 +840,92 @@ def test_without_a_repair_restart_does_not_claim_a_repair(scratch, forks, effect
     payload = json.loads(result.stdout)
     assert _REPAIR not in (payload["message"] or "")
     assert "nothing was stopped" not in (payload["message"] or "")
+
+
+def test_daemon_status_leads_with_active_repair_in_text_toon_and_json(
+    scratch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("recall.cli.rpc._in_process_server", None)
+    config, _ = scratch
+    with _owner(config):
+        text = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+        toon = CliRunner().invoke(app, ["daemon", "status", "--format", "toon"])
+        structured = CliRunner().invoke(app, ["daemon", "status", "--json"])
+
+    assert text.exit_code == 0, text.output
+    text_lines = text.stdout.splitlines()
+    assert text_lines[0].startswith("Recovery: automatic index repair in progress")
+    assert sum(line.startswith("Recovery:") for line in text_lines) == 1
+
+    assert toon.exit_code == 0, toon.output
+    assert toon.stdout.splitlines()[0] == "recovery:"
+
+    assert structured.exit_code == 0, structured.output
+    payload = json.loads(structured.stdout)
+    assert next(iter(payload)) == "recovery"
+    assert payload["recovery"]["state"] == "running"
+
+
+def test_daemon_status_leads_with_interrupted_repair(
+    scratch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("recall.cli.rpc._in_process_server", None)
+    _, environment = scratch
+    killed = _child(environment, "repair_with_progress", "after_arm_commit", "kill")
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+
+    text = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+    toon = CliRunner().invoke(app, ["daemon", "status", "--format", "toon"])
+
+    assert text.exit_code == 0, text.output
+    text_lines = text.stdout.splitlines()
+    assert text_lines[0].startswith("Recovery: an automatic index repair was interrupted")
+    assert sum(line.startswith("Recovery:") for line in text_lines) == 1
+
+    assert toon.exit_code == 0, toon.output
+    assert toon.stdout.splitlines()[0] == "recovery:"
+
+
+def test_finished_repair_shows_verified_in_offline_and_live_status(
+    scratch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("recall.cli.rpc._in_process_server", None)
+    config, environment = scratch
+
+    idle = _status(config)
+    assert idle.index_repair_phase == "idle"
+
+    finished = _child(environment, "startup", "unused", "unused")
+    assert finished.returncode == 0, finished.stderr
+
+    offline = _status(config)
+    assert offline.recovery is None
+    assert offline.index_repair_phase == "verified"
+
+    with duckdb.connect(str(config.db_path), read_only=True) as conn:
+        live = daemon_service.daemon_status(config, conn=conn)
+    assert live.index_repair_phase == "verified"
+
+    text = CliRunner().invoke(app, ["daemon", "status", "--format", "text"])
+    structured = CliRunner().invoke(app, ["daemon", "status", "--json"])
+    projected = CliRunner().invoke(
+        app, ["daemon", "status", "--json", "--fields", "index_repair_phase"]
+    )
+
+    assert text.exit_code == 0, text.output
+    assert any(
+        line.startswith("  health:") and "index_repair=verified" in line
+        for line in text.stdout.splitlines()
+    )
+    assert any(
+        line.startswith("Index repair:") and "(verified)" in line
+        for line in text.stdout.splitlines()
+    )
+
+    assert structured.exit_code == 0, structured.output
+    payload = json.loads(structured.stdout)
+    assert payload["index_repair_phase"] == "verified"
+    assert payload["recovery"] is None
+
+    assert projected.exit_code == 0, projected.output
+    assert json.loads(projected.stdout) == {"index_repair_phase": "verified"}
