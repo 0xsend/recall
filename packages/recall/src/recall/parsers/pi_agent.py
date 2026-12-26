@@ -40,6 +40,7 @@ from recall.parsers.common import (
     resolve_home,
     summarize_tool_result,
 )
+from recall.parsers.discovery import ALL_DIRECTORIES, DirectoryRule
 from recall.parsers.protocol import (
     default_discover,
     default_live_candidates,
@@ -58,6 +59,10 @@ class PiAgentParser:
     @property
     def file_pattern(self) -> str:
         return "*.jsonl"
+
+    @property
+    def directory_rule(self) -> DirectoryRule:
+        return ALL_DIRECTORIES
 
     def default_roots(self) -> list[Path]:
         return [resolve_home() / ".pi" / "agent" / "sessions"]

@@ -56,10 +56,54 @@ def discovery_cancellation(cancelled: Callable[[], bool]) -> Generator[None, Non
         _CANCELLED.reset(token)
 
 
+@dataclass(frozen=True)
+class DirectoryRule:
+    """Which subdirectories below a root a discovery walk skips.
+
+    Matches on folder names, never on depth from the root, so relocated roots
+    and future deeper layouts keep working. `skip_names` names folders that
+    never hold transcripts anywhere under the source. `only_in_parent` maps a
+    parent folder name to the only child folder names to enter directly inside
+    it (used only for Antigravity's `.system_generated`, where only `logs`
+    holds transcripts).
+    """
+
+    skip_names: frozenset[str] = frozenset()
+    only_in_parent: tuple[tuple[str, frozenset[str]], ...] = ()
+
+    def enters(self, parent_name: str, child_name: str) -> bool:
+        if child_name in self.skip_names:
+            return False
+        for parent, allowed in self.only_in_parent:
+            if parent_name == parent:
+                return child_name in allowed
+        return True
+
+    def enters_path(self, root_name: str, relative_parts: tuple[str, ...]) -> bool:
+        """Whether a relative directory path from a root is entered by this rule."""
+        parent = root_name
+        for child in relative_parts:
+            if not self.enters(parent, child):
+                return False
+            parent = child
+        return True
+
+
+ALL_DIRECTORIES = DirectoryRule()
+
+
+def directory_rule_for(parser: DiscoveryFacts) -> DirectoryRule:
+    rule = getattr(parser, "directory_rule", ALL_DIRECTORIES)
+    assert isinstance(rule, DirectoryRule), f"invalid directory_rule: {rule!r}"
+    return rule
+
+
 _SCOPE_LOCK = threading.Lock()
 # One entry per source: every capture walks all sources in turn, so a cache
 # smaller than the source set evicts each entry before its next use.
-_SCOPE_CACHE: dict[str, tuple[tuple[str, tuple[Path, ...]], float, DiscoveryScope]] = {}
+_SCOPE_CACHE: dict[
+    str, tuple[tuple[str, DirectoryRule, tuple[Path, ...]], float, DiscoveryScope]
+] = {}
 
 
 class DiscoveryFacts(Protocol):
@@ -144,11 +188,13 @@ class DiscoveryScope:
         pattern: str,
         roots: tuple[Path, ...],
         *,
+        directory_rule: DirectoryRule = ALL_DIRECTORIES,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
         assert "/" not in pattern, "discovery patterns match encountered filenames"
         self.source = source
         self.pattern = pattern
+        self.directory_rule = directory_rule
         self.roots = roots
         self.directories: dict[Path, Directory] = {}
         self.discovered_counts: dict[str, int] = {}
@@ -220,8 +266,9 @@ class DiscoveryScope:
             configured = configured_parser.roots
             raw_roots = configured_parser.default_roots() if configured is None else configured
         source = str(getattr(parser.source, "value", parser.source))
+        rule = directory_rule_for(parser)
         # Bound before canonicalization, including duplicate spellings.
-        scope = cls(source, parser.file_pattern, (), cancelled=cancelled)
+        scope = cls(source, parser.file_pattern, (), directory_rule=rule, cancelled=cancelled)
         scope.source_wide = roots is None
         scope._configured = tuple(raw_roots)
         if len(raw_roots) > ROOT_LIMIT:
@@ -242,7 +289,7 @@ class DiscoveryScope:
         if scope.source_wide:
             with _SCOPE_LOCK:
                 _SCOPE_CACHE[source] = (
-                    (parser.file_pattern, tuple(raw_roots)),
+                    (parser.file_pattern, rule, tuple(raw_roots)),
                     time.monotonic(),
                     scope,
                 )
@@ -316,9 +363,14 @@ class DiscoveryScope:
         self._unread[path] = [
             entry for entry in entries if transcript_name_matches(entry.name, self.pattern)
         ]
+        parent_name = path.name
         for entry in entries:
             if self._stopped(root):
                 return
+            named_like_transcript = transcript_name_matches(entry.name, self.pattern)
+            may_enter = self.directory_rule.enters(parent_name, entry.name)
+            if not may_enter and not named_like_transcript:
+                continue
             try:
                 # d_type supplies ordinary entry kinds on APFS and common Linux
                 # filesystems; DirEntry falls back to stat when it is unknown.
@@ -326,18 +378,15 @@ class DiscoveryScope:
                 if entry.is_symlink():
                     child = path / entry.name
                     status = entry.stat(follow_symlinks=False)
-                    selected = (
-                        transcript_file(child)
-                        if transcript_name_matches(entry.name, self.pattern)
-                        else child
-                    )
+                    selected = transcript_file(child) if named_like_transcript else child
                     target = Path(os.path.realpath(selected, strict=True))
                     target_status = target.stat()
                     if S_ISDIR(target_status.st_mode):
-                        if target not in self.directories:
-                            self.links.append(Link(child, target, root, _identity(status)))
-                        self._visit(target, root, depth + 1, parent=path, entrance=child)
-                    elif transcript_name_matches(entry.name, self.pattern):
+                        if may_enter:
+                            if target not in self.directories:
+                                self.links.append(Link(child, target, root, _identity(status)))
+                            self._visit(target, root, depth + 1, parent=path, entrance=child)
+                    elif named_like_transcript:
                         target = physical_leaf_spelling(target)
                         canonical = transcript_identity(child)
                         if canonical in self.file_links:
@@ -347,7 +396,7 @@ class DiscoveryScope:
                             return
                         self.links.append(Link(child, target, root, _identity(status)))
                         self.file_links.setdefault(canonical, root)
-                elif entry.is_dir(follow_symlinks=False):
+                elif may_enter and entry.is_dir(follow_symlinks=False):
                     child = path / entry.name
                     self._visit(child, root, depth + 1, parent=path)
             except (OSError, RuntimeError) as error:
@@ -356,17 +405,22 @@ class DiscoveryScope:
     def _names(
         self, path: Path, entries: list[os.DirEntry[str]]
     ) -> tuple[frozenset[str], frozenset[str]]:
-        """The transcripts and directories in one listing; note the first irregular entry."""
+        """Transcripts and entered directories in one listing; note the first irregular entry."""
         transcripts: set[str] = set()
         subdirectories: set[str] = set()
+        parent_name = path.name
         for entry in entries:
             named_like_transcript = transcript_name_matches(entry.name, self.pattern)
+            may_enter = self.directory_rule.enters(parent_name, entry.name)
+            if not may_enter and not named_like_transcript:
+                continue
             irregular: str | None = None
             try:
                 if entry.is_symlink():
                     irregular = "symbolic link"
                 elif entry.is_dir(follow_symlinks=False):
-                    subdirectories.add(entry.name)
+                    if may_enter:
+                        subdirectories.add(entry.name)
                     if named_like_transcript:
                         irregular = "directory named like a transcript"
                 elif named_like_transcript:
@@ -380,7 +434,11 @@ class DiscoveryScope:
     def covers(self, parser: DiscoveryParser) -> bool:
         """Whether this scope was built for the parser's present configuration."""
         roots = parser.default_roots() if parser.roots is None else parser.roots
-        return self.pattern == parser.file_pattern and self._configured == tuple(roots)
+        return (
+            self.pattern == parser.file_pattern
+            and self.directory_rule == directory_rule_for(parser)
+            and self._configured == tuple(roots)
+        )
 
     def listed(self) -> dict[str, str]:
         """The owning root of every transcript in the listings held here, by its path."""
@@ -420,7 +478,13 @@ class DiscoveryScope:
             changed.append((directory, identity))
         if not changed:
             return self
-        scope = DiscoveryScope(self.source, self.pattern, self.roots, cancelled=self._cancelled)
+        scope = DiscoveryScope(
+            self.source,
+            self.pattern,
+            self.roots,
+            directory_rule=self.directory_rule,
+            cancelled=self._cancelled,
+        )
         scope.directories = dict(self.directories)
         scope.discovered_counts = self.discovered_counts
         scope.root_spellings = self.root_spellings
@@ -679,7 +743,7 @@ def renew_scope(scope: DiscoveryScope) -> None:
     assert scope.source_wide and scope.complete
     with _SCOPE_LOCK:
         _SCOPE_CACHE[scope.source] = (
-            (scope.pattern, scope._configured),
+            (scope.pattern, scope.directory_rule, scope._configured),
             time.monotonic(),
             scope,
         )
@@ -693,11 +757,12 @@ def current_scope(parser: DiscoveryParser, *, path: Path | None = None) -> Disco
     """
     roots = parser.default_roots() if parser.roots is None else parser.roots
     source = str(getattr(parser.source, "value", parser.source))
+    rule = directory_rule_for(parser)
     with _SCOPE_LOCK:
         cached = _SCOPE_CACHE.get(source)
     if (
         cached is not None
-        and cached[0] == (parser.file_pattern, tuple(roots))
+        and cached[0] == (parser.file_pattern, rule, tuple(roots))
         and time.monotonic() - cached[1] < _SCOPE_MAX_AGE_SECONDS
     ):
         scope = cached[2]
