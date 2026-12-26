@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -28,7 +28,9 @@ from recall.db.connection import (
 from recall.db.lease import TransactionCapability
 from recall.db.mutations import execute_count
 from recall.db.pending_embeds import (
+    _pending_by_session_for_ids,
     delete_session_pending_embeds,
+    record_pending_embed_deltas,
     track_pending_embeds,
 )
 
@@ -506,7 +508,7 @@ def _bound_identifiers(
         yield
 
 
-def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str]) -> None:
+def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str]) -> Counter[str]:
     """Drop any rows already standing on the ids about to be written.
 
     The prior-row inner join cannot see a message without its state, or state
@@ -517,7 +519,9 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
     before insertion and those real-database repair cases still pass.
 
     New messages have no such rows, so one keyed read finds the tables that do:
-    an empty delete still scans its table.
+    an empty delete still scans its table. Returns the pre-delete unembedded
+    message counts per session so callers can maintain `session_pending_embeds`
+    without re-probing `messages` and `message_embeddings`.
     """
     owned = {
         table: id_set_predicate(key, message_ids)
@@ -536,9 +540,15 @@ def _clear_message_rows(conn: duckdb.DuckDBPyConnection, message_ids: list[str])
         [value for _, parameters in owned.values() for value in parameters],
     ).fetchall()
     occupied = {row[0] for row in rows}
+    before_pending: Counter[str] = Counter()
+    if "messages" in occupied:
+        before_pending = _pending_by_session_for_ids(
+            conn, "messages", "message_embeddings", "message_id", message_ids
+        )
     for table, (predicate, parameters) in owned.items():
         if table in occupied:
             conn.execute(f"DELETE FROM {table} WHERE {predicate}", parameters)
+    return before_pending
 
 
 def insert_messages(
@@ -556,11 +566,12 @@ def insert_messages(
     if not materialized:
         return
 
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
+    def work(conn: duckdb.DuckDBPyConnection) -> Counter[str]:
         # Clear all owned identities before inserting: a replacement may move an
         # existing (session_id, idx) onto an id in a different batch.
+        before_pending: Counter[str] = Counter()
         for batch in batched(materialized, 256):
-            _clear_message_rows(conn, [message.id for message in batch])
+            before_pending += _clear_message_rows(conn, [message.id for message in batch])
         schema = pa.schema(
             [
                 ("id", pa.string()),
@@ -627,9 +638,17 @@ def insert_messages(
                     FROM _recall_message_inserts
                     """
                 )
+        return before_pending
 
-    with track_pending_embeds(transaction, message_ids=(m.id for m in materialized)):
-        transaction.call("queries:insert_messages", work)
+    before_pending = transaction.call("queries:insert_messages", work)
+    # `_clear_message_rows` deleted any prior `message_embeddings` for these ids,
+    # so every newly inserted message is currently unembedded.
+    after_pending = Counter(message.session_id for message in materialized)
+    deltas = {
+        sid: after_pending.get(sid, 0) - before_pending.get(sid, 0)
+        for sid in set(after_pending) | set(before_pending)
+    }
+    record_pending_embed_deltas(transaction, message_deltas=deltas)
 
 
 def insert_tool_calls(transaction: TransactionCapability, tool_calls: Iterable[ToolCall]) -> None:
@@ -639,7 +658,7 @@ def insert_tool_calls(transaction: TransactionCapability, tool_calls: Iterable[T
     if not materialized:
         return
 
-    def work(conn: duckdb.DuckDBPyConnection) -> None:
+    def work(conn: duckdb.DuckDBPyConnection) -> set[str]:
         schema = pa.schema(
             [
                 ("id", pa.string()),
@@ -659,6 +678,7 @@ def insert_tool_calls(transaction: TransactionCapability, tool_calls: Iterable[T
                 ("skill_name", pa.string()),
             ]
         )
+        embedded: set[str] = set()
         for batch in batched(materialized, 256):
             rows = [
                 (
@@ -701,9 +721,21 @@ def insert_tool_calls(transaction: TransactionCapability, tool_calls: Iterable[T
                     FROM _recall_tool_inserts
                     """
                 )
+            pred, params = id_set_predicate("tool_call_id", [tool.id for tool in batch])
+            embedded.update(
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT tool_call_id FROM tool_call_embeddings WHERE {pred}", params
+                ).fetchall()
+            )
+        return embedded
 
-    with track_pending_embeds(transaction, tool_call_ids=(tc.id for tc in materialized)):
-        transaction.call("queries:insert_tool_calls", work)
+    # Primary-key insertion proves none of these ids existed in `tool_calls`
+    # before, so the delta is every newly inserted call without an existing
+    # embedding row.
+    embedded = transaction.call("queries:insert_tool_calls", work)
+    deltas = Counter(tool.session_id for tool in materialized if tool.id not in embedded)
+    record_pending_embed_deltas(transaction, tool_call_deltas=deltas)
 
 
 def _insert_arrow_rows(

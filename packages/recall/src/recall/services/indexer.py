@@ -58,6 +58,7 @@ from recall.db.fts_sidecar import ensure_sidecar
 from recall.db.fts_sidecar_stage import KeywordStage, KeywordTurn, OwnedKeywordTurn, Publication
 from recall.db.lease import DbLease, StandaloneLifetime, TransactionCapability
 from recall.db.mutations import execute_count
+from recall.db.pending_embeds import batch_pending_embeds
 from recall.db.queries import (
     delete_removed_messages,
     delete_removed_tool_calls,
@@ -2390,20 +2391,21 @@ def _incremental_write_session(
         assert merged == 1, "session changed outside its transaction owner"
         if host is None or host != row[5]:
             _set_session_host(conn, session.id, host)
-        if session.messages:
-            _insert_messages(
-                conn,
-                session.messages,
-                stage=stage,
-                context_text=context_text,
-                context_mode=context_mode,
-            )
-        tool_calls = list(_collect_tool_calls(session))
-        if tool_calls:
-            insert_tool_calls(stage.transaction, tool_calls)
-            _stage_tool_calls(stage, tool_calls)
-        _write_tail_facts(conn, session.id, tool_calls, tail_facts)
-        _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
+        with batch_pending_embeds(stage.transaction):
+            if session.messages:
+                _insert_messages(
+                    conn,
+                    session.messages,
+                    stage=stage,
+                    context_text=context_text,
+                    context_mode=context_mode,
+                )
+            tool_calls = list(_collect_tool_calls(session))
+            if tool_calls:
+                insert_tool_calls(stage.transaction, tool_calls)
+                _stage_tool_calls(stage, tool_calls)
+            _write_tail_facts(conn, session.id, tool_calls, tail_facts)
+            _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
         _publish_session_binding(conn, session)
         if on_commit is not None:
             on_commit()
@@ -2491,18 +2493,19 @@ def _insert_new_session(
         ),
     ) as stage:
         insert_session(conn, session, last_byte_offset=last_byte_offset)
-        _insert_messages(
-            conn,
-            session.messages,
-            stage=stage,
-            context_text=context_text,
-            context_mode=context_mode,
-        )
-        tool_calls = list(_collect_tool_calls(session))
-        insert_tool_calls(stage.transaction, tool_calls)
-        _stage_tool_calls(stage, tool_calls)
-        _write_tail_facts(conn, session.id, tool_calls, tail_facts)
-        _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
+        with batch_pending_embeds(stage.transaction):
+            _insert_messages(
+                conn,
+                session.messages,
+                stage=stage,
+                context_text=context_text,
+                context_mode=context_mode,
+            )
+            tool_calls = list(_collect_tool_calls(session))
+            insert_tool_calls(stage.transaction, tool_calls)
+            _stage_tool_calls(stage, tool_calls)
+            _write_tail_facts(conn, session.id, tool_calls, tail_facts)
+            _insert_session_embeddings(stage.transaction, session.messages, tool_calls)
         _publish_session_binding(conn, session)
         if on_commit is not None:
             on_commit()
@@ -2678,37 +2681,38 @@ def _sync_existing_session(
                 f"UPDATE sessions SET {assignments} WHERE id = ?",
                 [*(value for _, value in changed_identity), session.id],
             )
-        _delete_removed_rows(
-            conn,
-            "tool_calls",
-            existing_tool_call_rows.keys(),
-            desired_tool_calls.keys(),
-            stage=stage,
-        )
-        _delete_removed_rows(
-            conn,
-            "messages",
-            existing_message_rows.keys(),
-            desired_messages.keys(),
-            stage=stage,
-        )
-        _update_session_row(
-            conn, previous_rows.session_row, session, last_byte_offset=last_byte_offset
-        )
-        _upsert_messages(
-            conn,
-            existing_message_rows,
-            desired_messages,
-            stage=stage,
-            context_text=context_text,
-            context_mode=context_mode,
-        )
-        _upsert_tool_calls(
-            conn,
-            existing_tool_call_rows,
-            desired_tool_calls,
-            stage=stage,
-        )
+        with batch_pending_embeds(stage.transaction):
+            _delete_removed_rows(
+                conn,
+                "tool_calls",
+                existing_tool_call_rows.keys(),
+                desired_tool_calls.keys(),
+                stage=stage,
+            )
+            _delete_removed_rows(
+                conn,
+                "messages",
+                existing_message_rows.keys(),
+                desired_messages.keys(),
+                stage=stage,
+            )
+            _update_session_row(
+                conn, previous_rows.session_row, session, last_byte_offset=last_byte_offset
+            )
+            _upsert_messages(
+                conn,
+                existing_message_rows,
+                desired_messages,
+                stage=stage,
+                context_text=context_text,
+                context_mode=context_mode,
+            )
+            _upsert_tool_calls(
+                conn,
+                existing_tool_call_rows,
+                desired_tool_calls,
+                stage=stage,
+            )
         # This parse replaces the session, so positions its predecessor left
         # behind go with the messages `_delete_removed_rows` just retired.
         retire_stop_markers(conn, session.id, tail_facts.stop_markers)
