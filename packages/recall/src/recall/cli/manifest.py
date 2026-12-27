@@ -14,7 +14,11 @@ from recall.cli.fleet_help import (
     FLEET_TEXT_NOTE,
     INVENTORY_ONLY_HELP,
 )
-from recall.core.daemon_status import DaemonSchedulerStatus, ReconciliationStatus
+from recall.core.daemon_status import (
+    DaemonSchedulerStatus,
+    KeywordSearchState,
+    ReconciliationStatus,
+)
 from recall.core.fleet_page import FLEET_PAGE_VERSION, FleetCoverage, FleetPage
 from recall.core.models import SessionSummary
 from recall.core.search_filters import VALID_SEARCH_ROLES
@@ -91,11 +95,48 @@ def _with_cta_envelope(output: dict[str, Any]) -> dict[str, Any]:
     return {**output, "cta_envelope": cta_envelope}
 
 
-def _fleet_query_output(fields: list[str]) -> dict[str, Any]:
+MISSING_HELP = "Wrap local JSON hits in sessions and report possible gaps in missing"
+
+
+class SearchMissing(TypedDict, total=False):
+    waiting_sessions: int
+    unknown_scope_sessions: int
+    uninspected_waiting: bool
+    retry_after_seconds: int
+    unreadable: bool
+    stored_copy_behind: bool
+    keyword_search_state: KeywordSearchState
+    pending: int
+    catalog_scan_complete: bool
+
+
+def _fleet_query_output(fields: list[str], *, search: bool = False) -> dict[str, Any]:
     rows = {"type": "array", "fields": fields}
+    envelopes = {}
+    if search:
+        envelopes["missing_envelope"] = {
+            "when": {"with_missing": True, "format": "json"},
+            "type": "object",
+            "fields": ["sessions", "missing"],
+            "projection_target": "sessions",
+            "projection_fields": fields,
+            "properties": {
+                "sessions": rows,
+                "missing": {
+                    "type": "object",
+                    "fields": list(SearchMissing.__annotations__),
+                    "description": (
+                        "Empty if no gap was reported. Retry after retry_after_seconds. "
+                        "For unready wait for keyword_search_ready, for pending wait for indexing, "
+                        "and for unreadable check file access."
+                    ),
+                },
+            },
+        }
     return _with_cta_envelope(
         {
             **rows,
+            **envelopes,
             "coverage_envelope": {
                 "when": {"fleet": True, "with_coverage": True},
                 "type": "object",
@@ -507,6 +548,12 @@ COMMANDS: dict[str, dict[str, Any]] = {
             {"name": "limit", "type": "integer", "default": 20},
             {"name": "fleet", "type": "boolean", "default": False},
             {
+                "name": "with_missing",
+                "type": "boolean",
+                "default": False,
+                "description": MISSING_HELP,
+            },
+            {
                 "name": "with_coverage",
                 "type": "boolean",
                 "default": False,
@@ -544,11 +591,13 @@ COMMANDS: dict[str, dict[str, Any]] = {
                 "lexical_match",
                 "host",
                 "snippet",
-            ]
+            ],
+            search=True,
         ),
         "safety": {"mutates": False, "destructive": False, "idempotent": True},
         "examples": [
             "recall search git",
+            "recall search git --json --with-missing",
             "recall search git --fleet --with-coverage --limit 2 --json",
             "recall search git --role user --project recall --since 7d --per-session 2",
             'recall search --params \'{"query":"git","limit":5}\'',

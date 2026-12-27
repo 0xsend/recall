@@ -308,8 +308,18 @@ def render_flush_incomplete_notice(
 ) -> None:
     """Emit a bounded-flush note on stderr for any output format."""
     parsed = parse_flush_incomplete_notice(method, payload)
-    if parsed is None:
-        return
+    if parsed is not None:
+        emit_flush_notice(parsed, action=action, project=project, source=source, session=session)
+
+
+def emit_flush_notice(
+    parsed: FlushIncompleteNotice,
+    *,
+    action: Literal["search", "show"],
+    project: str | None,
+    source: str | None,
+    session: str | None,
+) -> None:
     typer.echo(
         format_flush_incomplete_notice(
             parsed.waiting_sessions,

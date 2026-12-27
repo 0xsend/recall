@@ -79,6 +79,7 @@ When piped or captured (non-TTY), recall already emits compact structured **TOON
 
 A search returning nothing — or only junk — almost never means the daemon missed a session. It usually means the query didn't match or was over-filtered. Two signals make this explicit, so **don't `2>/dev/null` recall** — read its stderr:
 
+- For local JSON, add `--with-missing`. Read hits from `sessions` and check `missing` even on an empty page. Retry after `missing.retry_after_seconds` when present. See the CLI reference for unreadable files and indexing delays. An empty object means no gap was reported.
 - `recall search` prints a `note:` on stderr when results are empty or semantic-only, often with the exact next step (e.g. "0 results with --tool Bash; 12 without it").
 - Every result carries `lexical_match`. `true` = matched your query terms textually; `false` = a semantic neighbor that may be unrelated. **All rows `false` means there were no keyword matches at all** — vector search always returns ~`limit` nearest neighbors even for gibberish, so a wall of `lexical_match: false` is the "nothing really matched" signal.
 

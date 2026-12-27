@@ -376,3 +376,108 @@ def test_scoped_search_warns_once_before_widening(monkeypatch, unreadable, waiti
             assert "behind" in result.stderr
             assert "recall show s1 --fresh" in result.stderr
     assert len(found.stderr) < len(empty.stderr)
+
+
+@pytest.mark.parametrize("mode", ["keyword", "vector", "hybrid", "auto"])
+def test_missing_project_writes_survive_empty_projection(monkeypatch, mode):
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+
+    def call(_method, _params, *, on_notification):
+        on_notification(
+            "flush_incomplete",
+            {
+                "waiting_sessions": 2,
+                "unknown_scope_sessions": 1,
+                "window_seconds": 7,
+                "uninspected_waiting": True,
+            },
+        )
+        return []
+
+    monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+    args = [
+        "search",
+        "needle",
+        "--mode",
+        mode,
+        "--project",
+        "alpha",
+        "--json",
+        "--fields",
+        "snippet",
+    ]
+    plain = CliRunner().invoke(app, args)
+    result = CliRunner().invoke(app, [*args, "--with-missing"])
+    assert result.exit_code == 0, result.output
+    assert result.stderr == plain.stderr
+    assert json.loads(result.stdout) == {
+        "sessions": [],
+        "missing": {
+            "waiting_sessions": 2,
+            "unknown_scope_sessions": 1,
+            "retry_after_seconds": 7,
+            "uninspected_waiting": True,
+        },
+    }
+
+
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_missing_session_observation_overrides_flush(monkeypatch, unreadable):
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+
+    def call(_method, _params, *, on_notification):
+        on_notification("flush_incomplete", {"waiting_sessions": 1})
+        on_notification("_search_session", {"unreadable": unreadable})
+        return [{"lexical_match": True, "snippet": ""}]
+
+    monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+    result = CliRunner().invoke(
+        app,
+        [
+            "search",
+            "needle",
+            "--session",
+            "s1",
+            "--fields",
+            "snippet",
+            "--params",
+            '{"with_missing":true,"json":true}',
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "sessions": [{"snippet": ""}],
+        "missing": (
+            {"unreadable": True}
+            if unreadable
+            else {"stored_copy_behind": True, "retry_after_seconds": 10}
+        ),
+    }
+
+
+def test_missing_keyword_state_respects_mode_and_scope(monkeypatch):
+    reconciliation = {"keyword_search_state": "recent_writes", "runtime_mode": "watch"}
+    monkeypatch.setattr(
+        search_cli, "fetch_daemon_status", lambda _: {"reconciliation": reconciliation}
+    )
+    monkeypatch.setattr(search_cli, "rpc_call_or_error", lambda *args, **kwargs: [])
+
+    def missing(*options):
+        result = CliRunner().invoke(app, ["search", "needle", "--json", "--with-missing", *options])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)["missing"]
+
+    assert missing() == {"keyword_search_state": "recent_writes", "retry_after_seconds": 10}
+    assert missing("--project", "alpha") == {}
+    reconciliation["keyword_search_state"] = "unready"
+    assert missing("--mode", "vector") == {}
+    assert missing() == {"keyword_search_state": "unready"}
+
+
+@pytest.mark.parametrize(
+    "options", [["--json", "--fleet"], ["--format", "jsonl"], ["--format", "text"]]
+)
+def test_missing_requires_local_json(options):
+    result = CliRunner().invoke(app, ["search", "needle", "--with-missing", *options])
+    assert result.exit_code == 2
+    assert "--with-missing requires local JSON" in result.output
