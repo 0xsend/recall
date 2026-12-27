@@ -26,7 +26,8 @@ dependencies = [
   # Embedding support (ONNX — cross-platform CPU baseline)
   "onnxruntime>=1.30.0",
   "huggingface-hub>=0.20",
-  "tokenizers>=0.20",
+  # tokenizers 1.0 removed Tokenizer.enable_truncation and encode_batch, which both embedding backends call.
+  "tokenizers>=0.20,<1",
   "backports-zstd>=1.8.0 ; python_full_version < '3.14'",
 ]
 
