@@ -41,10 +41,14 @@ class _LifecycleGate:
             if self._readers == 0:
                 self._condition.notify_all()
 
-    def acquire_write(self) -> None:
+    def acquire_write(self, on_wait: Callable[[], None] | None = None) -> None:
         with self._condition:
             self._writers_waiting += 1
             try:
+                # Stop new readers before interrupting optional work so no
+                # estimate can slip in between the interrupt and recovery.
+                if on_wait is not None and self._readers:
+                    on_wait()
                 while self._writer_active or self._readers > 0:
                     self._condition.wait()
                 self._writer_active = True
@@ -61,7 +65,8 @@ class _LifecycleGate:
 class ReadToken:
     """Cancellation and timing only; the read owner keeps its cursor private."""
 
-    def __init__(self, cancel: Callable[[], None]) -> None:
+    def __init__(self, cancel: Callable[[], None], *, yield_to_recovery: bool = False) -> None:
+        self.yield_to_recovery = yield_to_recovery
         self.started_at = time.monotonic()
         self.cancel = cancel
 
@@ -232,7 +237,7 @@ class ConnectionOwner:
             failure = self._jobs.pending_completion
             if failure is not None:
                 try:
-                    with self.exclusive():
+                    with self.exclusive(on_wait=self._interrupt_optional_reads):
                         if (
                             self._jobs.pending_completion is failure
                             and self._resolution_attempted is not failure
@@ -303,8 +308,14 @@ class ConnectionOwner:
             with self._writing(), self._jobs.lease(self._connection) as lease:
                 return lease.cleanup_call(operation, work)
 
+    def _interrupt_optional_reads(self) -> None:
+        with self._reads_lock:
+            tokens = [token for token in self._reads if token.yield_to_recovery]
+        for token in tokens:
+            token.cancel()
+
     def recover(self, *, discard: bool) -> str:
-        with self.exclusive():
+        with self.exclusive(on_wait=self._interrupt_optional_reads):
             with self._write_gen_lock:
                 self._write_generation += 2
             connection = self._connection
@@ -337,8 +348,10 @@ class ConnectionOwner:
             return "close_clear"
 
     @contextmanager
-    def exclusive(self) -> Generator[ExclusiveDatabase, None, None]:
-        self._gate.acquire_write()
+    def exclusive(
+        self, *, on_wait: Callable[[], None] | None = None
+    ) -> Generator[ExclusiveDatabase, None, None]:
+        self._gate.acquire_write(on_wait)
         database = ExclusiveDatabase(self)
         try:
             assert not self._closed, "connection lifetime is closed"
@@ -347,9 +360,12 @@ class ConnectionOwner:
             database._active = False
             self._gate.release_write()
 
-    def prepare_read(self) -> ReadToken:
+    def prepare_read(self, *, yield_to_recovery: bool = False) -> ReadToken:
         execution = _ReadExecution()
-        token = ReadToken(lambda: self._observed("read_interrupt", execution.cancel))
+        token = ReadToken(
+            lambda: self._observed("read_interrupt", execution.cancel),
+            yield_to_recovery=yield_to_recovery,
+        )
         with self._reads_lock:
             assert not self._closed, "connection lifetime is closed"
             assert len(self._reads) < 72, "read admission capacity exceeded"

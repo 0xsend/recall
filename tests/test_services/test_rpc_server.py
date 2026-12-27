@@ -886,7 +886,9 @@ class TestAutoCompactMonitor:
             invoked = asyncio.Event()
             calls: list[tuple[RpcServer, AppConfig]] = []
 
-            def compact_spy(state: RpcServer, cfg: AppConfig) -> None:
+            async def compact_spy(
+                state: RpcServer, cfg: AppConfig, *, index_held: bool = False
+            ) -> None:
                 calls.append((state, cfg))
                 loop.call_soon_threadsafe(invoked.set)
 
@@ -912,7 +914,7 @@ class TestAutoCompactMonitor:
         self._stub_start_dependencies(server, monkeypatch)
         calls = 0
 
-        def compact_spy(_state: RpcServer, _cfg: AppConfig) -> None:
+        async def compact_spy(_state: RpcServer, _cfg: AppConfig) -> None:
             nonlocal calls
             calls += 1
 
@@ -953,7 +955,9 @@ class TestAutoCompactMonitor:
             lambda *_args, **_kwargs: None,
         )
 
-        def compact_spy(state: RpcServer, cfg: AppConfig) -> None:
+        async def compact_spy(
+            state: RpcServer, cfg: AppConfig, *, index_held: bool = False
+        ) -> None:
             calls.append((state, cfg))
 
         monkeypatch.setattr("recall.services.daemon._maybe_run_auto_compact", compact_spy)
@@ -1054,7 +1058,9 @@ class TestWatchModeConfigReload:
             "recall.services.runtime_state.record_run_success",
             lambda *_args, **_kwargs: None,
         )
-        monkeypatch.setattr("recall.services.daemon._maybe_run_auto_compact", lambda *_args: None)
+        monkeypatch.setattr(
+            "recall.services.daemon._maybe_run_auto_compact", AsyncMock(return_value=None)
+        )
 
         async def capture_index_session(**kwargs: Any) -> IndexSummary:
             captured_modes.append(kwargs["config"].embedding.context.mode)
@@ -1328,7 +1334,7 @@ class TestSharedConnRecovery:
         events: list[str] = []
 
         gate = cast(Any, server._database._gate)
-        gate.acquire_write = Mock(side_effect=lambda: events.append("acquire"))
+        gate.acquire_write = Mock(side_effect=lambda on_wait=None: events.append("acquire"))
         gate.release_write = Mock(side_effect=lambda: events.append("release"))
         conn.on_execute = lambda sql: events.append(sql) or None
 
@@ -1342,7 +1348,7 @@ class TestSharedConnRecovery:
         events: list[str] = []
 
         gate = cast(Any, server._database._gate)
-        gate.acquire_write = Mock(side_effect=lambda: events.append("acquire"))
+        gate.acquire_write = Mock(side_effect=lambda on_wait=None: events.append("acquire"))
         gate.release_write = Mock(side_effect=lambda: events.append("release"))
 
         def on_execute(sql: str) -> None:
@@ -1362,7 +1368,7 @@ class TestSharedConnRecovery:
         events: list[str] = []
 
         gate = cast(Any, server._database._gate)
-        gate.acquire_write = Mock(side_effect=lambda: events.append("acquire"))
+        gate.acquire_write = Mock(side_effect=lambda on_wait=None: events.append("acquire"))
         gate.release_write = Mock(side_effect=lambda: events.append("release"))
 
         def on_execute(sql: str) -> None:

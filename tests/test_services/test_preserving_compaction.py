@@ -55,7 +55,7 @@ def test_preserving_compact_checks_files_before_any_engine_open(
         asyncio.run(server.stop())
 
 
-@pytest.mark.parametrize("site", ["estimate", "copy", "fresh_verification"])
+@pytest.mark.parametrize("site", ["estimate", "confirmation", "copy", "fresh_verification"])
 def test_automatic_private_failure_is_owned_before_reopen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
 ) -> None:
@@ -67,18 +67,19 @@ def test_automatic_private_failure_is_owned_before_reopen(
     server._database.call("fixture", lambda conn: conn.execute("SELECT 1").fetchone())
     original = duckdb.FatalException(f"Failed to delete all rows from index in {site}")
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise original
 
     target = {
         "estimate": "_estimate_live_bytes",
+        "confirmation": "estimate_bloat_ratio_owned",
         "copy": "_verify_table_count",
         "fresh_verification": "_verify_compact_database",
     }[site]
-    monkeypatch.setattr(compaction, target, fail)
+    monkeypatch.setattr(daemon if site == "confirmation" else compaction, target, fail)
     try:
-        with pytest.raises(BaseExceptionGroup):
-            daemon._maybe_run_auto_compact(server, config)
+        with pytest.raises(duckdb.FatalException if site == "estimate" else BaseExceptionGroup):
+            asyncio.run(daemon._maybe_run_auto_compact(server, config))
         observation = server._jobs.first_fatal
         assert observation is not None and observation.graph.failure is original
         batch = read_events(tmp_path)

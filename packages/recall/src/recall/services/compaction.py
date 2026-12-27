@@ -18,6 +18,7 @@ import duckdb
 from recall import _native
 from recall.core.config import AppConfig
 from recall.core.durability import sync_directory
+from recall.core.read_cancellation import check_read_cancelled
 from recall.db import advisory_lock
 from recall.db.connection import (
     STORAGE_VERSION,
@@ -504,41 +505,22 @@ def _estimate_live_bytes(conn: duckdb.DuckDBPyConnection, block_size: int) -> in
     its live footprint so the file:live ratio crosses the compaction threshold.
     """
     total = 0.0
+    check_read_cancelled()
     for table in _main_tables(conn):
-        blocks = _table_referenced_blocks(conn, table)
+        check_read_cancelled()
+        blocks, physical = _table_storage(conn, table)
         if blocks == 0:
             continue
-        live, physical = _table_live_and_physical_rows(conn, table)
+        check_read_cancelled()
+        live = _count_rows(conn, f"main.{_sql_identifier(table)}")
         live_fraction = 1.0 if physical <= 0 else min(1.0, live / physical)
         total += blocks * block_size * live_fraction
+    check_read_cancelled()
     return int(total)
 
 
-def _table_referenced_blocks(conn: duckdb.DuckDBPyConnection, table: str) -> int:
-    # DuckDB reports -1 for non-file pseudo blocks; excluding it avoids inflating
-    # live bytes by whole blocks and hiding real compaction candidates.
-    row = conn.execute(
-        f"""
-        SELECT COUNT(DISTINCT block_id) FROM (
-            SELECT block_id
-            FROM pragma_storage_info({_sql_string(f"main.{table}")})
-            WHERE block_id IS NOT NULL AND block_id >= 0
-            UNION
-            SELECT block_id
-            FROM (
-                SELECT UNNEST(additional_block_ids) AS block_id
-                FROM pragma_storage_info({_sql_string(f"main.{table}")})
-                WHERE additional_block_ids IS NOT NULL
-            )
-            WHERE block_id IS NOT NULL AND block_id >= 0
-        )
-        """
-    ).fetchone()
-    return int(row[0]) if row and row[0] is not None else 0
-
-
-def _table_live_and_physical_rows(conn: duckdb.DuckDBPyConnection, table: str) -> tuple[int, int]:
-    """Return (live_rows, physical_row_versions) for a main table.
+def _table_storage(conn: duckdb.DuckDBPyConnection, table: str) -> tuple[int, int]:
+    """Return distinct file blocks and physical row versions from one segment scan.
 
     `physical_row_versions` is the MIN over columns of each column's summed
     data-segment row counts. A scalar column stores one value per physical row
@@ -549,20 +531,27 @@ def _table_live_and_physical_rows(conn: duckdb.DuckDBPyConnection, table: str) -
     row-count, so summing them alongside the data segments doubles every count
     and would make a pristine table look 2x bloated (a spurious 0.5 fraction).
     """
-    live_row = conn.execute(f'SELECT count(*) FROM main."{table}"').fetchone()
-    live = int(live_row[0]) if live_row and live_row[0] is not None else 0
-    physical_row = conn.execute(
+    # Count segments before exploding overflow blocks. Pseudo blocks (-1)
+    # contribute rows but occupy no disk space.
+    row = conn.execute(
         f"""
-        SELECT MIN(column_rows) FROM (
-            SELECT SUM(count) AS column_rows
+        WITH segments AS MATERIALIZED (
+            SELECT block_id, additional_block_ids, column_name, segment_type, count
             FROM pragma_storage_info({_sql_string(f"main.{table}")})
+        ), blocks AS (
+            SELECT unnest(list_concat([block_id], additional_block_ids)) AS id
+            FROM segments
+        ), columns AS (
+            SELECT sum(count) AS column_rows FROM segments
             WHERE segment_type != 'VALIDITY'
             GROUP BY column_name
         )
+        SELECT (SELECT count(DISTINCT id) FROM blocks WHERE id >= 0),
+               (SELECT coalesce(min(column_rows), 0) FROM columns)
         """
     ).fetchone()
-    physical = int(physical_row[0]) if physical_row and physical_row[0] is not None else 0
-    return live, physical
+    assert row is not None
+    return int(row[0]), int(row[1])
 
 
 def _main_tables(conn: duckdb.DuckDBPyConnection) -> list[str]:

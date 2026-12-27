@@ -162,6 +162,10 @@ def test_refused_start_neither_listens_nor_estimates_bloat(
     import recall.services.compaction as compaction
 
     server = server_at(tmp_path)
+    connect(server._config).close()
+    server._config = replace(
+        server._config, compaction=replace(server._config.compaction, min_bytes=0)
+    )
     observations: list[str] = []
 
     async def refuse() -> None:
@@ -173,7 +177,7 @@ def test_refused_start_neither_listens_nor_estimates_bloat(
         raise AssertionError("bloat must follow recovery admission")
 
     monkeypatch.setattr(server, "_run_startup_self_repair", refuse)
-    monkeypatch.setattr(compaction, "estimate_bloat_ratio", estimate)
+    monkeypatch.setattr(compaction, "estimate_bloat_ratio_on", estimate)
 
     async def scenario() -> None:
         try:

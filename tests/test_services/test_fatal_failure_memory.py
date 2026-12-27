@@ -525,6 +525,7 @@ class TestStartupWiring:
         from recall.db.schema import ensure_schema
 
         config = _tmp_config(tmp_path, monkeypatch)
+        config = replace(config, compaction=replace(config.compaction, min_bytes=0))
         with _native.duckdb_connect(str(config.db_path)) as conn:
             ensure_schema(conn)
         server = RpcServer(config=config)

@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -35,12 +35,14 @@ from recall.core.daemon_status import (
     RuntimeStatus,
     SourcePage,
 )
+from recall.core.read_cancellation import ReadCancelled
 from recall.core.rpc_client import (
     RpcAdmissionBusyError,
     RpcCallError,
     RpcClient,
     RpcConnectionError,
 )
+from recall.core.rpc_types import APP_LOCKED, RpcError
 from recall.core.semantic_repair import RepairKey, SemanticRepairStatus
 from recall.core.telemetry import Stage, measured
 from recall.core.types import DaemonMode, SchedulerKind, Source
@@ -66,7 +68,15 @@ from recall.db.lease import DbLease, StandaloneLifetime
 from recall.db.ownership import DatabaseOwnershipBusyError, SnapshotUnavailable, read_offline
 from recall.db.read_snapshot import SCHEMA_MISMATCH_ERRORS
 from recall.services import service_records
-from recall.services.compaction import CompactionError, compact_owned, estimate_bloat_ratio_owned
+from recall.services.compact_schedule import CompactCheck
+from recall.services.compaction import (
+    BloatStats,
+    CompactionError,
+    compact_owned,
+    estimate_bloat_ratio_on,
+    estimate_bloat_ratio_owned,
+)
+from recall.services.connection_owner import ReadAbandoned
 from recall.services.embed_phase import PendingSplit, count_pending_split
 from recall.services.fts_sidecar_reconcile import rescope_sidecar_for_fields_on
 from recall.services.indexer import IndexSummary
@@ -725,20 +735,101 @@ def restart_daemon_durable(
     )
 
 
-def _maybe_run_auto_compact(state: RpcServer, config: AppConfig) -> None:
-    """Check bloat ratio and compact when the configured threshold is exceeded."""
+def _meets_compaction_floor(config: AppConfig) -> bool:
+    try:
+        size = config.db_path.stat().st_size
+    except FileNotFoundError:
+        return False
+    if size < config.compaction.min_bytes:
+        logger.debug(
+            "auto-compact: file_size=%d below min_bytes=%d, skipping",
+            size,
+            config.compaction.min_bytes,
+        )
+        return False
+    return True
+
+
+def _record_estimate(state: RpcServer, config: AppConfig, stats: BloatStats) -> bool:
     cfg = config.compaction
-    if not cfg.auto_trigger:
+    if stats.file_size < cfg.min_bytes:
+        state._last_bloat_ratio = None
+        return False
+    state._last_bloat_ratio = stats.ratio
+    if stats.ratio < cfg.bloat_ratio_threshold:
+        logger.debug(
+            "auto-compact: ratio=%.2f below threshold=%.2f, skipping",
+            stats.ratio,
+            cfg.bloat_ratio_threshold,
+        )
+        return False
+    return True
+
+
+async def _maybe_run_auto_compact(
+    state: RpcServer, config: AppConfig, *, index_held: bool = False
+) -> None:
+    """Check bloat ratio and compact when the configured threshold is exceeded."""
+    if not config.compaction.auto_trigger:
+        return
+    # Skip rather than wait for a running check: the monitor's check may need
+    # the index turn that a daemon_run caller already holds.
+    check = state.compact_checks.begin()
+    if check is None:
+        return
+    try:
+        await _check_and_compact(state, config, check, index_held=index_held)
+    finally:
+        state.compact_checks.finish(check)
+        if not check.decided and not state._shutdown_event.is_set():
+            logger.warning("auto-compact: check did not finish; it will be tried again")
+
+
+async def _check_and_compact(
+    state: RpcServer, config: AppConfig, check: CompactCheck, *, index_held: bool
+) -> None:
+    try:
+        if not _meets_compaction_floor(config):
+            state._last_bloat_ratio = None
+            check.decided = True
+            return
+        stats = await state._run_readonly_on(
+            lambda lease: estimate_bloat_ratio_on(lease, config.db_path),
+            yield_to_recovery=True,
+        )
+    except (ReadAbandoned, ReadCancelled, duckdb.InterruptException):
+        logger.debug("auto-compact: estimate interrupted")
+        return
+    except Exception as error:
+        if state._stop_on_fatal_db(error, "auto_compact_estimate"):
+            raise
+        logger.exception("auto-compact: failed to estimate bloat ratio")
         return
 
-    now = time.monotonic()
-    last_check = state.last_compact_check_at
-    if last_check is not None:
-        elapsed = now - last_check
-        if elapsed < cfg.check_interval_hours * 3600:
+    if not _record_estimate(state, config, stats):
+        check.decided = True
+        return
+    # daemon_run owns the index turn for the whole RPC. The monitor only
+    # joins it for maintenance. _writer_call drains active work on cancellation.
+    async with nullcontext() if index_held else state._index_request_lock:
+        if state._shutdown_event.is_set():
             return
-    state.last_compact_check_at = now
+        try:
+            await state._writer_call(
+                lambda: _confirm_and_compact(state, config, check), "auto_compact"
+            )
+        except RpcError as error:
+            if error.code != APP_LOCKED:
+                raise
+            logger.info("auto-compact: %s", error)
 
+
+def _confirm_and_compact(state: RpcServer, config: AppConfig, check: CompactCheck) -> None:
+    # The read cursor saw separate statements. Confirm after the close
+    # checkpoint, with no concurrent writes, before rebuilding the file.
+    if state._shutdown_event.is_set():
+        return
+    cfg = config.compaction
     with state.database_maintenance():
         try:
             stats = estimate_bloat_ratio_owned(config.db_path, config, lifetime=state._jobs)
@@ -748,27 +839,8 @@ def _maybe_run_auto_compact(state: RpcServer, config: AppConfig) -> None:
             logger.exception("auto-compact: failed to estimate bloat ratio")
             return
 
-        if stats.file_size < cfg.min_bytes:
-            state._last_bloat_ratio = None
-            logger.debug(
-                "auto-compact: file_size=%d below min_bytes=%d, skipping "
-                "(ratio %.2f of used_bytes=%d is block-granularity noise at this size)",
-                stats.file_size,
-                cfg.min_bytes,
-                stats.ratio,
-                stats.used_bytes,
-            )
-            return
-
-        # Cache for CLI health notices once the database clears the size floor.
-        state._last_bloat_ratio = stats.ratio
-
-        if stats.ratio < cfg.bloat_ratio_threshold:
-            logger.debug(
-                "auto-compact: ratio=%.2f below threshold=%.2f, skipping",
-                stats.ratio,
-                cfg.bloat_ratio_threshold,
-            )
+        if not _record_estimate(state, config, stats):
+            check.decided = True
             return
 
         logger.info(
@@ -783,6 +855,7 @@ def _maybe_run_auto_compact(state: RpcServer, config: AppConfig) -> None:
             # (otherwise the stale pre-compaction ratio persists until the next
             # check interval).
             state._last_bloat_ratio = result.after.ratio
+            check.decided = True
             logger.info(
                 "auto-compact: complete, %.2f -> %.2f",
                 stats.ratio,
