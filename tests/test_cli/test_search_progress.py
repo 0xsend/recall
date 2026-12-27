@@ -344,3 +344,35 @@ def test_scoped_search_flush_incomplete_reports_uninspected_waiting(monkeypatch)
         "not searchable yet, and other waiting sessions were not checked; "
         "run the search again in about 10 seconds to include them.\n"
     )
+
+
+@pytest.mark.parametrize("unreadable", [True, False])
+@pytest.mark.parametrize("waiting", [True, False])
+def test_scoped_search_warns_once_before_widening(monkeypatch, unreadable, waiting):
+    monkeypatch.setattr(search_cli, "fetch_daemon_status", lambda _config: None)
+    hits = []
+
+    def call(_method, _params, *, on_notification):
+        if waiting:
+            on_notification("flush_incomplete", {"waiting_sessions": 1, "window_seconds": 10})
+        on_notification("_search_session", {"unreadable": unreadable})
+        return hits
+
+    monkeypatch.setattr(search_cli, "rpc_call_or_error", call)
+    args = ["search", "needle", "--session", "s1", "--json"]
+    empty = CliRunner().invoke(app, args)
+    hits.append({"lexical_match": True, "snippet": ""})
+    found = CliRunner().invoke(app, args)
+    assert empty.exit_code == found.exit_code == 0
+    assert json.loads(empty.stdout) == []
+    assert json.loads(found.stdout) == hits
+    for result in (empty, found):
+        assert result.stderr.count("note:") == 1
+        assert "Widen" not in result.stderr
+        if unreadable:
+            assert "could not read" in result.stderr
+            assert "readable" in result.stderr
+        else:
+            assert "behind" in result.stderr
+            assert "recall show s1 --fresh" in result.stderr
+    assert len(found.stderr) < len(empty.stderr)
