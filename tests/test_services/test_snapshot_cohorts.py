@@ -233,7 +233,7 @@ def test_live_budget_covers_probe_wait_and_final_snapshot_with_owned_raw_work(la
     asyncio.run(scenario())
 
 
-def test_live_catch_up_stops_at_a_quarter_second_and_keeps_raw_work_owned(lane, monkeypatch):
+def test_live_catch_up_stops_at_one_second_and_keeps_raw_work_owned(lane, monkeypatch):
     server = lane.server
     lane.append(lane.watched, "capped append", uuid="capped-append")
     entered = asyncio.Event()
@@ -260,7 +260,7 @@ def test_live_catch_up_stops_at_a_quarter_second_and_keeps_raw_work_owned(lane, 
                     server._methods["recall.live"]({"all": True, "fresh": True}, None)
                 )
                 await entered.wait()
-                clock += 0.249
+                clock += 0.999
                 for _ in range(10):
                     await asyncio.sleep(0)
                 assert server.live_fresh_timeouts == 0
@@ -281,6 +281,57 @@ def test_live_catch_up_stops_at_a_quarter_second_and_keeps_raw_work_owned(lane, 
             final = await server._handle_show({"session_id": WATCHED_SESSION}, None)
             assert final["message_count"] == 3
             assert final["freshness"].current
+        finally:
+            release.set()
+            if request is not None:
+                await asyncio.gather(request, return_exceptions=True)
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_live_fresh_reaches_the_reported_size_when_saving_takes_most_of_a_second(lane, monkeypatch):
+    """`live` spends up to a second saving; the refresh its note advises does no less."""
+    server = lane.server
+    lane.append(lane.watched, "slow append", uuid="slow-append")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    serve = server._serve_raw_turn
+
+    async def slow_service():
+        entered.set()
+        await release.wait()
+        return await serve()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        clock = loop.time()
+        request = None
+
+        def watched_freshness(result):
+            return next(
+                row.freshness
+                for row in result["sessions"]
+                if row.source_session_id == WATCHED_SESSION
+            )
+
+        try:
+            reported = watched_freshness(await server._methods["recall.live"]({"all": True}, None))
+            assert reported.lag_bytes > 0
+            monkeypatch.setattr(server, "_serve_raw_turn", slow_service)
+            with monkeypatch.context() as timers:
+                timers.setattr(loop, "time", lambda: clock)
+                request = asyncio.create_task(
+                    server._methods["recall.live"]({"all": True, "fresh": True}, None)
+                )
+                await entered.wait()
+                clock += 0.9
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                release.set()
+                refreshed = watched_freshness(await request)
+            assert refreshed.indexed_size >= reported.file_size
+            assert server.live_fresh_timeouts == 0
         finally:
             release.set()
             if request is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from typing import Any, cast
 
 import typer
@@ -28,8 +29,10 @@ from recall.cli.fleet_help import FLEET_QUERY_HELP, INVENTORY_ONLY_HELP
 from recall.cli.manifest import output_fields_for
 from recall.cli.rpc import DaemonBusyError, DaemonUnreachableError, rpc_call_or_error
 from recall.cli.utils import (
+    FlushIncompleteNotice,
     format_datetime,
-    render_flush_incomplete_notice,
+    live_flush_incomplete_note,
+    parse_flush_incomplete_notice,
     source_unreadable_note,
     stale_after_fresh_note,
     with_fleet_host,
@@ -58,6 +61,7 @@ NOT_WATCHING_NOTE = (
     "note: the daemon is not running a live watcher; activity comes from periodic"
     " source observations"
 )
+_DEFAULT_LIMIT = 50
 
 
 @app.callback(invoke_without_command=True)
@@ -79,7 +83,7 @@ def command(
             "by canonical name or declared self alias"
         ),
     ),
-    limit: int = typer.Option(50, "--limit", help="Maximum sessions to return"),
+    limit: int = typer.Option(_DEFAULT_LIMIT, "--limit", help="Maximum sessions to return"),
     cursor: str | None = typer.Option(None, "--cursor", help="Continue a local live page"),
     fresh: bool = typer.Option(
         False,
@@ -220,14 +224,20 @@ def command(
 
             # A distinct method fails closed on daemons that ignore unknown filters.
             method = "recall.live" if session is None else "recall.live_by_session"
+            flush_incomplete: FlushIncompleteNotice | None = None
+
+            def on_live_notification(notif_method: str, notif_payload: dict[str, Any]) -> None:
+                nonlocal flush_incomplete
+                parsed = parse_flush_incomplete_notice(notif_method, notif_payload)
+                if parsed is not None:
+                    flush_incomplete = parsed
+
             result = cast(
                 dict[str, Any],
                 rpc_call_or_error(
                     method,
                     rpc_params,
-                    on_notification=lambda m, p: render_flush_incomplete_notice(
-                        m, p, action="live"
-                    ),
+                    on_notification=on_live_notification,
                 ),
             )
             sessions = cast(list[dict[str, Any]], result.get("sessions", []))
@@ -235,6 +245,26 @@ def command(
                 typer.echo(NOT_WATCHING_NOTE, err=True)
             if fresh:
                 note = stale_after_fresh_note(sessions)
+                if note is not None:
+                    typer.echo(note, err=True)
+            elif flush_incomplete is not None:
+                note = live_flush_incomplete_note(
+                    flush_incomplete,
+                    sum(
+                        1
+                        for row in sessions
+                        if not (row.get("freshness") or {}).get("current", False)
+                    ),
+                    refresh_command=_fresh_command(
+                        all_sessions=all_sessions,
+                        source=source,
+                        project=project,
+                        session=session,
+                        host=host,
+                        limit=limit,
+                        cursor=cursor,
+                    ),
+                )
                 if note is not None:
                     typer.echo(note, err=True)
 
@@ -312,35 +342,41 @@ def _format_lag_bytes(total: int) -> str:
     raise AssertionError("unreachable: the GiB branch always returns")
 
 
-def _format_lag_age(seconds: float) -> str:
-    if seconds < 1.0:
-        return "<1s"
-    if seconds < 60.0:
-        return f"{seconds:.0f}s"
-    if seconds < 3600.0:
-        return f"{seconds / 60.0:.0f}m"
-    if seconds < 86400.0:
-        return f"{seconds / 3600.0:.0f}h"
-    return f"{seconds / 86400.0:.0f}d"
+def _fresh_command(
+    *,
+    all_sessions: bool,
+    source: str | None,
+    project: str | None,
+    session: str | None,
+    host: str | None,
+    limit: int,
+    cursor: str | None,
+) -> str:
+    """Build the `--fresh` command that catches up the exact page just shown."""
+    parts = ["recall", "live"]
+    if all_sessions:
+        parts.append("--all")
+    if source:
+        parts.extend(["--source", shlex.quote(source)])
+    if project:
+        parts.extend(["--project", shlex.quote(project)])
+    if session is not None:
+        parts.extend(["--session", shlex.quote(session)])
+    if host:
+        parts.extend(["--host", shlex.quote(host)])
+    if limit != _DEFAULT_LIMIT:
+        parts.extend(["--limit", str(limit)])
+    if cursor is not None:
+        parts.extend(["--cursor", shlex.quote(cursor)])
+    parts.append("--fresh")
+    return " ".join(parts)
 
 
 def _format_lag(freshness: dict[str, Any]) -> str:
-    """Format behind-disk byte count and age with explicit units."""
+    """Say how many bytes the stored copy is behind the file, when known."""
     lag_bytes = freshness.get("lag_bytes")
-    lag_seconds = freshness.get("lag_seconds")
     has_bytes = isinstance(lag_bytes, int) and not isinstance(lag_bytes, bool) and lag_bytes > 0
-    has_age = (
-        isinstance(lag_seconds, int | float)
-        and not isinstance(lag_seconds, bool)
-        and lag_seconds >= 0
-    )
-    if has_bytes and has_age:
-        return f"lag={_format_lag_bytes(lag_bytes)} ({_format_lag_age(float(lag_seconds))})"
-    if has_bytes:
-        return f"lag={_format_lag_bytes(lag_bytes)}"
-    if has_age:
-        return f"lag={_format_lag_age(float(lag_seconds))}"
-    return "lag=?"
+    return f"lag={_format_lag_bytes(lag_bytes)}" if has_bytes else "lag=?"
 
 
 # A mark is enrichment (REQ-LIVE-008): the harness hook that writes one runs

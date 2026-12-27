@@ -161,7 +161,8 @@ def test_text_output_names_the_turn_and_the_running_tool(
     assert "active" in result.stdout
     assert "turn=working" in result.stdout
     assert "tool=Bash" in result.stdout
-    assert "lag=2.0KiB (1m)" in result.stdout
+    assert "lag=2.0KiB" in result.stdout
+    assert "behind" not in result.stdout
 
 
 def test_text_output_says_so_when_nothing_is_live(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,7 +479,7 @@ def test_text_live_names_unreadable_transcript(
         )
 
 
-@pytest.mark.parametrize("current, label", [(False, "lag=2.0KiB (1m)"), (True, "fresh")])
+@pytest.mark.parametrize("current, label", [(False, "lag=2.0KiB"), (True, "fresh")])
 def test_text_live_readable_transcript_keeps_output(
     monkeypatch: pytest.MonkeyPatch, current: bool, label: str
 ) -> None:
@@ -498,14 +499,14 @@ def test_text_live_readable_transcript_keeps_output(
 @pytest.mark.parametrize(
     ("freshness", "expected"),
     [
-        ({"current": False, "lag_bytes": 606, "lag_seconds": 4.2}, "lag=606B (4s)"),
-        ({"current": False, "lag_bytes": 606, "lag_seconds": 0.3}, "lag=606B (<1s)"),
+        ({"current": False, "lag_bytes": 606, "lag_seconds": 4.2}, "lag=606B"),
+        ({"current": False, "lag_bytes": 606, "lag_seconds": 0.3}, "lag=606B"),
         ({"current": False, "lag_bytes": 2048, "lag_seconds": None}, "lag=2.0KiB"),
-        ({"current": False, "lag_bytes": None, "lag_seconds": 125.0}, "lag=2m"),
+        ({"current": False, "lag_bytes": None, "lag_seconds": 125.0}, "lag=?"),
         ({"current": False, "lag_bytes": None, "lag_seconds": None}, "lag=?"),
     ],
 )
-def test_text_live_formats_lag_units_and_age(
+def test_text_live_formats_lag_bytes(
     monkeypatch: pytest.MonkeyPatch, freshness: dict[str, Any], expected: str
 ) -> None:
     row = _row()
@@ -542,9 +543,156 @@ def test_fresh_counts_overlapping_limitations_once(
     assert result.exit_code == 0, result.output
     assert result.stderr == (
         "note: 1 of 3 session(s) are still behind the transcript;"
-        " inspect freshness for remaining lag or source limitations. "
+        " run this again in about 10 seconds, and inspect freshness if any stay behind. "
         "1 of 3 session(s): transcript file could not be read; showing stored content."
         " Check that the transcript file exists and is readable."
         " These sessions are not yet indexed; live --fresh does not first-index —"
         " wait for the coordinator or use show --fresh once the session is known\n"
+    )
+
+
+def _note_for(
+    monkeypatch: pytest.MonkeyPatch, sessions: list[dict[str, Any]], notice: dict[str, Any]
+) -> str:
+    def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
+        assert on_notification is not None
+        on_notification("flush_incomplete", {"window_seconds": 10, **notice})
+        return _envelope(sessions, watching=True)
+
+    monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
+    result = CliRunner().invoke(app, ["live", "--format", "text"])
+    assert result.exit_code == 0, result.output
+    return result.stderr
+
+
+def _behind(seconds: float | None, **row: Any) -> dict[str, Any]:
+    behind = _stale(**row)
+    behind["freshness"] = {**behind["freshness"], "lag_seconds": seconds}
+    return behind
+
+
+@pytest.mark.parametrize(
+    ("seconds", "waiting", "expected"),
+    [
+        ([17.0], 1, "1 session shown has"),
+        ([17.0, 4.0, None], 3, "3 sessions shown have"),
+        ([None, None], 2, "2 sessions shown have"),
+        # The daemon counted sessions this complete page does not list as behind.
+        ([4.0], 3, "1 session shown has"),
+    ],
+)
+def test_live_note_on_a_complete_page_speaks_only_of_its_rows(
+    monkeypatch: pytest.MonkeyPatch, seconds: list[float | None], waiting: int, expected: str
+) -> None:
+    rows = [_behind(value, id=f"s{index}") for index, value in enumerate(seconds)]
+    assert _note_for(monkeypatch, [*rows, _current(id="z")], {"waiting_sessions": waiting}) == (
+        f"note: {expected} lines not saved yet; run `recall live --fresh` to catch up.\n"
+    )
+
+
+def test_live_note_is_silent_when_no_listed_session_is_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _note_for(monkeypatch, [_current(id="a")], {"waiting_sessions": 2}) == ""
+
+
+def test_live_note_speaks_only_of_the_page_while_other_pages_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An older daemon still sends a count of other pages; the note ignores it.
+    other_pages = {"waiting_sessions": 4, "on_other_pages": 3}
+    assert _note_for(monkeypatch, [_current(id="a")], other_pages) == ""
+    assert _note_for(monkeypatch, [_behind(4.0, id="a"), _current(id="b")], other_pages) == (
+        "note: 1 session shown has lines not saved yet; run `recall live --fresh` to catch up.\n"
+    )
+
+
+def test_quiet_session_that_writes_one_line_shows_bytes_only_and_no_time_in_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _stale(
+        id="quiet1",
+        freshness={"current": False, "lag_bytes": 542, "lag_seconds": 3600.0},
+    )
+
+    def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
+        assert on_notification is not None
+        on_notification("flush_incomplete", {"waiting_sessions": 1, "window_seconds": 10})
+        return _envelope([row], watching=True)
+
+    monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
+    text_res = CliRunner().invoke(app, ["live", "--format", "text"])
+    assert text_res.exit_code == 0, text_res.output
+    assert text_res.stdout.strip().endswith("lag=542B")
+    assert "behind" not in text_res.stdout
+    assert "1h" not in text_res.stdout
+    assert text_res.stderr == (
+        "note: 1 session shown has lines not saved yet; run `recall live --fresh` to catch up.\n"
+    )
+
+    json_res = CliRunner().invoke(app, ["live", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    assert json.loads(json_res.stdout)["sessions"][0]["freshness"]["lag_seconds"] == 3600.0
+
+
+@pytest.mark.parametrize(
+    ("args", "notice", "expected_cmd"),
+    [
+        ([], {"waiting_sessions": 1}, "recall live --fresh"),
+        (["--limit", "50"], {"waiting_sessions": 1}, "recall live --fresh"),
+        (
+            ["--project", "/path/with space/my repo", "--limit", "10"],
+            {"waiting_sessions": 1},
+            "recall live --project '/path/with space/my repo' --limit 10 --fresh",
+        ),
+        (
+            [
+                "--all",
+                "--source",
+                "claude-code",
+                "--project",
+                "/my repo",
+                "--session",
+                "sess'1",
+                "--host",
+                "box 1",
+                "--limit",
+                "5",
+                "--cursor",
+                "cur;2",
+            ],
+            {"waiting_sessions": 1},
+            (
+                "recall live --all --source claude-code --project '/my repo' "
+                "--session 'sess'\"'\"'1' --host 'box 1' --limit 5 --cursor 'cur;2' --fresh"
+            ),
+        ),
+        (
+            ["--project", "alpha", "--limit", "2", "--cursor", "tok"],
+            {"waiting_sessions": 1},
+            "recall live --project alpha --limit 2 --cursor tok --fresh",
+        ),
+        (
+            ["--params", '{"project": "/my repo", "limit": 15, "all": true}'],
+            {"waiting_sessions": 1},
+            "recall live --all --project '/my repo' --limit 15 --fresh",
+        ),
+    ],
+)
+def test_live_note_carries_every_row_selecting_option_with_quoting(
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    notice: dict[str, Any],
+    expected_cmd: str,
+) -> None:
+    def fake_call(_method: str, _params: dict[str, Any], *, on_notification=None):
+        assert on_notification is not None
+        on_notification("flush_incomplete", {"window_seconds": 10, **notice})
+        return _envelope([_behind(4.0, id="a")], watching=True)
+
+    monkeypatch.setattr("recall.cli.live.rpc_call_or_error", fake_call)
+    result = CliRunner().invoke(app, ["live", *args, "--format", "text"])
+    assert result.exit_code == 0, result.output
+    assert result.stderr == (
+        f"note: 1 session shown has lines not saved yet; run `{expected_cmd}` to catch up.\n"
     )

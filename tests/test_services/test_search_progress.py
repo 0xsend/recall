@@ -486,3 +486,60 @@ def test_disconnect_during_preference_leaves_no_notifier_or_claim(monkeypatch):
             await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_vector_search_skips_model_load_when_embed_disabled_and_no_vectors(monkeypatch):
+    from dataclasses import replace
+
+    async def scenario():
+        server = RpcServer()
+        server._config = replace(server._config, daemon=replace(server._config.daemon, embed=False))
+        embed_calls = 0
+
+        async def fail_if_called(_operation: object) -> list[float]:
+            nonlocal embed_calls
+            embed_calls += 1
+            raise AssertionError("model load should not be attempted when no vectors exist")
+
+        monkeypatch.setattr(server, "_prepare_query_embedding", fail_if_called)
+        writer = Writer()
+        try:
+            await asyncio.wait_for(
+                dispatch(server, writer, {"query": "harbor", "mode": "vector"}), 2
+            )
+            assert writer.frames[-1]["result"] == []
+            assert embed_calls == 0
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_vector_search_still_queries_existing_vectors_when_embed_disabled(monkeypatch):
+    from dataclasses import replace
+
+    async def scenario():
+        server = RpcServer()
+        server._config = replace(server._config, daemon=replace(server._config.daemon, embed=False))
+        embed_calls = 0
+
+        async def embed(_operation: object) -> list[float]:
+            nonlocal embed_calls
+            embed_calls += 1
+            return [0.25] * 384
+
+        monkeypatch.setattr(server, "_prepare_query_embedding", embed)
+        # Pretend stored vectors exist in DuckDB.
+        search_mod = importlib.import_module("recall.services.search")
+        monkeypatch.setattr(search_mod, "_has_embeddings", lambda _conn: True)
+        writer = Writer()
+        try:
+            await asyncio.wait_for(
+                dispatch(server, writer, {"query": "harbor", "mode": "vector"}), 2
+            )
+            assert "result" in writer.frames[-1]
+            assert embed_calls == 1
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())

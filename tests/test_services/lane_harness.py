@@ -99,6 +99,17 @@ class Lane:
     # `live.idle_window` (24 h) however long the suite has been running.
     now: datetime
 
+    def store_vector(self) -> None:
+        """Store one message vector, so vector search runs while embedding is off."""
+        self.server._database.call(
+            "fixture",
+            lambda conn: conn.execute(
+                "INSERT INTO message_embeddings (message_id, content_embedding) "
+                "SELECT id, ?::FLOAT[384] FROM messages LIMIT 1",
+                [[0.25] * self.server._config.embedding.dimensions],
+            ).fetchall(),
+        )
+
     def append(self, path: Path, text: str, *, uuid: str) -> int:
         """Append one user message the way a live harness would, returning bytes added."""
         session_id = json.loads(path.read_text(encoding="utf-8").splitlines()[0])["sessionId"]

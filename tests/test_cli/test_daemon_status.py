@@ -748,9 +748,10 @@ def test_daemon_status_distinguishes_catching_up_and_coalesced_work(
         lines[1] == "  ready: raw_indexing=catching_up keyword_search=catching_up enrichment=true"
     )
     assert (
-        lines[3] == "  reconciliation: pending=7 (6 coalesced) unobserved_writes=1 "
-        "catalog_scan_complete=true keyword_search=catching_up"
+        lines[3] == "  reconciliation: pending=7 (6 sessions waiting up to 10s to save) "
+        "unobserved_writes=1 catalog_scan_complete=true keyword_search=catching_up"
     )
+    assert "coalesced" not in lines[3]
     assert "keyword_search_state=recent_writes" in result.stdout
 
 

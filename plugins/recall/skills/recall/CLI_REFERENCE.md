@@ -274,12 +274,12 @@ Use `recall list` for older history. A filtered empty roster can exclude a
 session before its first index pass; retry unfiltered before concluding absence.
 
 `--fresh` on `live` catches up already-indexed rows on the selected page whose
-index is behind the file, then re-reads. The wait is the lesser of
-`live.fresh_timeout` and the 2 s responsive-read bound. It does not first-index
+index is behind the file, then re-reads. The wait is at most 1 s, or
+`live.fresh_timeout` when that is less. It does not first-index
 a transcript the coordinator has not committed: those rows stay
 `current: false` with limitation `not_yet_indexed`. A catch-up that blows the
-budget still comes back, and a `note:` on stderr names how many eligible rows
-are still behind. `--fresh` cannot be combined with `--fleet`: the flag is not
+budget still comes back, and a `note:` on stderr names how many rows are still
+behind and says to run it again in about 10 seconds. `--fresh` cannot be combined with `--fleet`: the flag is not
 forwarded over the SSH hop, so the combination would promise freshness it did
 not deliver.
 
@@ -300,7 +300,7 @@ inspect them. Matching a known source does not require the first parse.
 **Example output:**
 ```
 [2026-09-08 12:00] active abc123 (claude_code) /path/to/repo turn=working tool=Bash fresh
-[2026-09-08 11:40] idle def456 (codex) /path/to/other turn=awaiting_input lag=2048
+[2026-09-08 11:40] idle def456 (codex) /path/to/other turn=awaiting_input lag=2.0KiB
 ```
 
 ### recall live mark
