@@ -115,6 +115,7 @@ complete; that starts the whole suite.
 | [RECONCILIATION_QA.md](RECONCILIATION_QA.md) | Reconciliation verification procedures and benchmarks |
 | [QA.md](QA.md) | Manual host health checks |
 | [RELEASE.md](RELEASE.md) | Release process |
+| [docs/daemon-cpu.md](docs/daemon-cpu.md) | Daemon CPU measurements, and ideas not finished |
 | [docs/](docs/) | User guides: reconciliation operations, contextual retrieval, multiple hosts, storage |
 
 ## Reconciliation performance benchmark
