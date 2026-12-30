@@ -1,8 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "13 6 * * *"
   pull_request:
     types: [converted_to_draft, opened, ready_for_review, reopened, synchronize]
     branches: [main]
