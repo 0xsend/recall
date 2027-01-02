@@ -22,7 +22,7 @@ dependencies = [
   "toon-format>=1.2.0",
   # Filesystem watcher (required for active-session watch mode per REQ-DAEMON-040)
   # Linux moved-in directory watches use watchdog 6's private inotify API.
-  "watchdog>=6,<7",
+  "watchdog>=7.1.1,<8",
   # Embedding support (ONNX — cross-platform CPU baseline)
   "onnxruntime>=1.30.0",
   "huggingface-hub>=0.20",
