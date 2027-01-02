@@ -14,7 +14,7 @@ dependencies = [
   # (exit 139) when the thread that first imported it exits and another thread
   # allocates: https://github.com/apache/arrow/issues/50471. The floor is the
   # version checked against populated indexes; a new major needs that check.
-  "pyarrow>=26.0.1,<27",
+  "pyarrow>=27.0.0,<28",
   "pydantic>=2.6",
   "psutil>=7.2",
   "typer>=0.27.2",
